@@ -1,13 +1,13 @@
 """
 LifeAnalytics — RescueTime AI Live Dashboard (`@st.fragment(run_every=2)`).
 
-Combines:
-1. Real-Time RescueTime Live Tracking (2s auto-refresh via FastAPI `/api/v1/live/status`,
-   fed by `desktop_agent/rescuetime_agent.py` and `browser_extension/` Manifest V3).
-2. RescueTime 5-Level Taxonomy (`+2` Very Productive .. `-2` Very Distracting),
-   `Productivity Pulse (0–100)`, and 1-Click `⚡ FocusTime` Social Media Blocker.
-3. Official OpenAI `gpt-4o-mini` Smart Context Coach + GitHub / Calendar Sync.
-4. Zero-Install Web Focus Room & 35/30/20/15 Mathematical Focus Score Simulator.
+v4.0 Clean-Room REA Parity Edition:
+1. Real-Time 2s Live Tracking fed by Native macOS `LifeAnalytics.app` (`macos_app/`),
+   CLI `desktop_agent`, and Chrome Extension Manifest V3 (`browser_extension/`).
+2. FocusTime Shield Banner when redirected via `?focustime_blocked=1&domain=...`.
+3. 2-Level FocusTime Controller (`Level 1: -2 MXH` vs `Level 2: -2 MXH & -1 Chat/Comms`)
+   + Daily Review shift metrics (`Distraction shifts/hr`, `Comm shifts/hr`, `Goal Pace`).
+4. Official OpenAI `gpt-4o-mini` Smart Context Coach + 35/30/20/15 Simulator.
 """
 
 from __future__ import annotations
@@ -72,7 +72,6 @@ BADGE_HEX: dict[int, str] = {
 
 
 def live_fragment(run_every_sec: int = 2) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
-    """Use `@st.fragment(run_every=...)` on Streamlit 1.37+, falling back cleanly if older."""
     frag = getattr(st, "fragment", None)
     if callable(frag):
         return frag(run_every=run_every_sec)
@@ -131,10 +130,10 @@ def fetch_live_status(backend_url: str, goal_hours: float) -> dict[str, Any] | N
     return None
 
 
-def trigger_focustime(backend_url: str, start: bool, minutes: int = 30) -> None:
+def trigger_focustime(backend_url: str, start: bool, minutes: int = 30, block_level: int = 1) -> None:
     path = "/api/v1/focustime/start" if start else "/api/v1/focustime/stop"
     payload = (
-        {"user_id": "local_user", "target_minutes": minutes}
+        {"user_id": "local_user", "target_minutes": minutes, "block_level": block_level}
         if start
         else {"user_id": "local_user"}
     )
@@ -144,23 +143,32 @@ def trigger_focustime(backend_url: str, start: bool, minutes: int = 30) -> None:
         st.error("Không kết nối được FastAPI Backend để bật/tắt FocusTime.")
 
 
-# -----------------------------------------------------------------------------
-# Tab 1: RescueTime Live Dashboard (@st.fragment(run_every=2))
-# -----------------------------------------------------------------------------
-def render_rescuetime_live_tab(backend_url: str, daily_goal_hours: float) -> None:
+def render_focustime_shield_banner_if_redirected() -> None:
+    """Show bold FocusTime Shield banner when native AppleScript / Extension redirects a distracting tab."""
+    try:
+        qp = st.query_params
+        if str(qp.get("focustime_blocked", "")) == "1":
+            dom = sanitize_text(str(qp.get("domain", "trang gây xao nhãng")))
+            st.error(
+                f"🛡️ **LifeAnalytics FocusTime đã chặn `{dom}` để bảo vệ mạch tập trung của bạn!** "
+                "Hãy quay lại cửa sổ IDE hoặc tài liệu học tập để hoàn thành phiên Deep Work."
+            )
+    except Exception:
+        pass
+
+
+def render_rescuetime_live_tab(backend_url: str, daily_goal_hours: float, ft_block_level: int) -> None:
     @live_fragment(2)
     def _live_panel() -> None:
         status = fetch_live_status(backend_url, daily_goal_hours)
         if status is None:
             st.warning(
                 "⚡ **Chưa kết nối tới FastAPI Live Heartbeat Server (`http://127.0.0.1:8000`):** "
-                "Mở 2 cửa sổ Terminal để kích hoạt chế độ RescueTime theo dõi từng giây thực tế trên máy Mac/PC của bạn:"
+                "Khởi chạy Backend cùng ứng dụng Menu Bar gốc `LifeAnalytics.app` (hoặc `desktop_agent`):"
             )
             st.code(
-                "# Terminal 1 — Khởi chạy RescueTime Live Backend:\n"
-                "PYTHONPATH=. uvicorn backend.app.main:app --host 127.0.0.1 --port 8000\n\n"
-                "# Terminal 2 — Khởi chạy macOS Background Agent (Zero Permission Prompt!):\n"
-                "PYTHONPATH=. python3 -m desktop_agent.rescuetime_agent --interval 2.0",
+                "PYTHONPATH=. uvicorn backend.app.main:app --host 127.0.0.1 --port 8000\n"
+                "open macos_app/dist/LifeAnalytics.app   # Hoặc: PYTHONPATH=. python3 -m desktop_agent.rescuetime_agent",
                 language="bash",
             )
             return
@@ -169,7 +177,6 @@ def render_rescuetime_live_tab(backend_url: str, daily_goal_hours: float) -> Non
         today = status["today"]
         ft = status["focustime"]
 
-        # 1. LIVE NOW BANNER
         if cur["is_tracking"]:
             lvl = int(cur["productivity_level"])
             badge_bg = BADGE_HEX.get(lvl, "#475569")
@@ -205,11 +212,10 @@ def render_rescuetime_live_tab(backend_url: str, daily_goal_hours: float) -> Non
         else:
             st.info(
                 "📡 Backend đang chạy (`🟢 Online`), đang chờ nhịp tim đầu tiên từ "
-                "`python3 -m desktop_agent.rescuetime_agent` hoặc **Chrome Extension**..."
+                "`LifeAnalytics.app` (Menu Bar), `desktop_agent`, hoặc **Chrome Extension**..."
             )
 
-        # 2. HERO KPIs & FOCUSTIME ASSISTANT CONTROLS
-        k1, k2, k3, k4 = st.columns(4)
+        k1, k2, k3, k4, k5 = st.columns(5)
         k1.metric(
             "Productivity Pulse",
             f"{today['productivity_pulse']:.0f} / 100",
@@ -218,15 +224,20 @@ def render_rescuetime_live_tab(backend_url: str, daily_goal_hours: float) -> Non
         k2.metric(
             "Focus Work (+2 & +1)",
             fmt_duration(today["focus_work_sec"]),
-            delta=f"Mục tiêu: {daily_goal_hours:.1f}h",
+            delta=today.get("goal_pace_message", "On pace"),
         )
         k3.metric(
-            "Tổng Thời Gian Hoạt Động",
-            fmt_duration(today["total_active_sec"]),
-            delta=f"{today['context_switches']} lần đổi app/tab",
+            "Distraction Shifts / hr",
+            f"{today.get('distraction_shifts_per_hour', 0.0):.1f}/hr",
+            delta=f"{today.get('focus_sessions_completed', 0)} Focus Sessions",
         )
         k4.metric(
-            "Thời Gian Xao Nhãng (-1 & -2)",
+            "Comm Shifts / hr",
+            f"{today.get('comm_shifts_per_hour', 0.0):.1f}/hr",
+            delta=f"{today['context_switches']} tổng chuyển đổi",
+        )
+        k5.metric(
+            "Thời Gian Xao Nhãng",
             fmt_duration(today["distracting_sec"]),
             delta=f"Focus Score: {today['focus_score']:.1f}",
         )
@@ -238,28 +249,28 @@ def render_rescuetime_live_tab(backend_url: str, daily_goal_hours: float) -> Non
             st.progress(
                 prog_ratio,
                 text=(
-                    f"🎯 Tiến độ Focus Work hôm nay: **{fmt_duration(today['focus_work_sec'])}** / "
-                    f"**{daily_goal_hours:.1f}h** ({prog_ratio * 100:.1f}% — cập nhật từng giây, không trễ 5 phút!)"
+                    f"🎯 Tiến độ Focus Work: **{fmt_duration(today['focus_work_sec'])}** / "
+                    f"**{daily_goal_hours:.1f}h** ({prog_ratio * 100:.1f}% · **{today.get('goal_pace_message', 'On pace')}** — cập nhật mỗi 2 giây!)"
                 ),
             )
         with ft_col:
             if ft["is_active"]:
                 if st.button(
-                    f"⏹ Dừng FocusTime (còn {fmt_duration(ft['remaining_sec'])})",
+                    f"⏹ Dừng FocusTime L{ft.get('block_level', 1)} ({fmt_duration(ft['remaining_sec'])})",
                     type="primary",
                     use_container_width=True,
                 ):
                     trigger_focustime(backend_url, start=False)
                     st.rerun()
             else:
+                lbl = "MXH -2" if ft_block_level == 1 else "MXH & Chat -1/-2"
                 if st.button(
-                    "⚡ Bật FocusTime 30 Phút (Chặn MXH -2)",
+                    f"⚡ Bật FocusTime 30m ({lbl})",
                     use_container_width=True,
                 ):
-                    trigger_focustime(backend_url, start=True, minutes=30)
+                    trigger_focustime(backend_url, start=True, minutes=30, block_level=ft_block_level)
                     st.rerun()
 
-        # 3. GAUGE + 5-LEVEL PRODUCTIVITY BREAKDOWN
         g_col, b_col = st.columns([1.0, 1.45])
         with g_col:
             fig_pulse = go.Figure(
@@ -303,7 +314,6 @@ def render_rescuetime_live_tab(backend_url: str, daily_goal_hours: float) -> Non
             fig_lvls.update_layout(height=275, margin=dict(t=40, b=10, l=10, r=10), showlegend=False)
             st.plotly_chart(fig_lvls, use_container_width=True)
 
-        # 4. TOP APPLICATIONS & WEBSITES TABLE
         st.subheader("🏆 Top Ứng Dụng & Trang Web Thực Tế Hôm Nay")
         top_list = today["top_activities"]
         if top_list:
@@ -326,7 +336,6 @@ def render_rescuetime_live_tab(backend_url: str, daily_goal_hours: float) -> Non
 
     _live_panel()
 
-    # Inline Rule Customizer outside the 2s auto-refresh fragment so typing isn't interrupted!
     with st.expander("⚙️ Tuỳ Chỉnh Điểm Hiệu Suất Ứng Dụng / Website (-2 đến +2 Như RescueTime)"):
         rc1, rc2, rc3, rc4 = st.columns([1.6, 1.2, 1.2, 0.9])
         pat_in = rc1.text_input("Tên App hoặc Domain (ví dụ: `reddit.com`, `Slack`, `Preview`)", value="")
@@ -355,9 +364,6 @@ def render_rescuetime_live_tab(backend_url: str, daily_goal_hours: float) -> Non
                 st.error("Backend hiện đang ngoại tuyến.")
 
 
-# -----------------------------------------------------------------------------
-# Tab 2: OpenAI Smart Coach & Deep Analytics (GitHub + Calendar + Live Events)
-# -----------------------------------------------------------------------------
 def render_openai_coach_tab(
     effective_api_key: str,
     openai_model: str,
@@ -412,7 +418,7 @@ def render_openai_coach_tab(
         )
 
     if not combined_sessions:
-        st.info("Hãy bật `desktop_agent` / `browser_extension` hoặc đồng bộ GitHub / Web Focus Room để phân tích.")
+        st.info("Hãy mở `LifeAnalytics.app` / `desktop_agent` hoặc đồng bộ GitHub / Web Focus Room để phân tích.")
         return
 
     pulse_res = calculate_productivity_pulse(combined_sessions)
@@ -460,9 +466,6 @@ def render_openai_coach_tab(
         st.markdown(ins["insight_markdown"])
 
 
-# -----------------------------------------------------------------------------
-# Tab 3: Web Focus Room & 35/30/20/15 Simulator
-# -----------------------------------------------------------------------------
 def render_focus_room_and_simulator_tab(backend_url: str) -> None:
     st.subheader("⏱️ Phòng Học Trực Tuyến Trên Trình Duyệt (W3C Page Visibility API)")
     c1, c2 = st.columns([2.2, 1.0])
@@ -513,32 +516,28 @@ def render_focus_room_and_simulator_tab(backend_url: str) -> None:
     st.metric("Điểm Focus Score Mô Phỏng", f"{sim.total_score:.1f} / 100", delta=sim.band_label)
 
 
-# -----------------------------------------------------------------------------
-# Tab 4: Install Chrome Extension, Desktop Agent & Free Cloud Deploy
-# -----------------------------------------------------------------------------
 def render_setup_and_deploy_tab() -> None:
     c1, c2 = st.columns(2)
     with c1:
-        st.markdown("### 🧩 1. Cài Chrome / Edge / Brave Extension (30 giây)")
+        st.markdown("### 🍎 1. Chạy Native macOS Menu Bar App (`LifeAnalytics.app`)")
         st.markdown(
-            "1. Mở trình duyệt và truy cập `chrome://extensions`.\n"
-            "2. Bật công tắc **Developer mode** ở góc phải trên cùng.\n"
-            "3. Nhấn **Load unpacked** → Chọn thư mục `browser_extension/` trong dự án này.\n"
-            "4. Mở popup **⚡ LifeAnalytics AI** trên thanh công cụ để xem `Productivity Pulse` trực tiếp "
-            "và bật khiên **FocusTime** tự động chặn Facebook / TikTok / Netflix!"
+            "Ứng dụng Swift/SwiftUI gốc chạy trên thanh Menu Bar (`LSUIElement = true`), tích hợp "
+            "**22 trình duyệt WebKit & Chromium không cần cài Extension** và khiên **FocusTime 2 cấp độ**:"
         )
-        st.markdown("### 🖥️ 2. Chạy macOS Background Agent (Không cần quyền Accessibility)")
         st.code(
-            "PYTHONPATH=. uvicorn backend.app.main:app --port 8000\n"
-            "PYTHONPATH=. python3 -m desktop_agent.rescuetime_agent --interval 2.0",
+            "bash macos_app/build_app.sh\n"
+            "open macos_app/dist/LifeAnalytics.app",
             language="bash",
+        )
+        st.markdown("### 🧩 2. Hoặc cài Chrome / Brave / Edge Extension (`browser_extension/`)")
+        st.markdown(
+            "Mở `chrome://extensions` → Bật **Developer mode** → **Load unpacked** → Chọn `browser_extension/`."
         )
 
     with c2:
         st.markdown("### ☁️ 3. Deploy Website Công Khai Miễn Phí (Giấu Kín OpenAI Key)")
         st.markdown(
-            "- **Streamlit Cloud (`share.streamlit.io`)**: Chọn file chính `dashboard/streamlit_app.py`, "
-            "vào **Advanced settings → Secrets** dán `OPENAI_API_KEY` để mọi người truy cập đều dùng được AI Coach.\n"
+            "- **Streamlit Cloud (`share.streamlit.io`)**: Chọn `dashboard/streamlit_app.py`, dán `OPENAI_API_KEY` vào **Secrets**.\n"
             "- **Render Blueprint (`render.yaml`)**: Kết nối repo GitHub, điền `OPENAI_API_KEY` vào biến bảo mật phía server."
         )
         st.markdown("### 🛡️ 4. Kiểm Thử Bộ Lọc Ẩn Danh PII & Khoá Bí Mật")
@@ -551,16 +550,17 @@ def render_setup_and_deploy_tab() -> None:
 
 def main() -> None:
     st.set_page_config(
-        page_title="LifeAnalytics — RescueTime AI & Productivity Pulse",
+        page_title="LifeAnalytics — Native macOS & RescueTime AI",
         page_icon="⚡",
         layout="wide",
     )
     init_state()
+    render_focustime_shield_banner_if_redirected()
 
-    st.title("⚡ LifeAnalytics — RescueTime AI, Live Tracking & FocusTime")
+    st.title("⚡ LifeAnalytics — Native macOS Menu Bar Agent, RescueTime AI & FocusTime")
     st.caption(
-        "Theo dõi thời gian thực từng 2 giây (macOS Agent + Chrome Extension MV3) · "
-        "Productivity Pulse (-2..+2) · Chặn MXH FocusTime · Cố vấn OpenAI gpt-4o-mini"
+        "Native Swift Menu Bar App (22 Trình duyệt AppleScript) + Chrome Extension MV3 · "
+        "Cập nhật trực tiếp 2 giây (Không trễ 5 phút!) · 2-Level FocusTime · OpenAI gpt-4o-mini"
     )
 
     server_key = resolve_server_openai_key()
@@ -568,6 +568,16 @@ def main() -> None:
         st.header("⚙️ Điều Khiển RescueTime AI")
         backend_url = st.text_input("FastAPI Live Server URL", value=DEFAULT_BACKEND_URL).rstrip("/")
         daily_goal_hours = st.slider("Mục tiêu Focus Work mỗi ngày (giờ)", 1.0, 12.0, 4.0, 0.5)
+        ft_block_level = st.radio(
+            "Cấp độ Khiên FocusTime",
+            options=[1, 2],
+            format_func=lambda v: (
+                "Level 1: Standard — Chặn MXH (-2)"
+                if v == 1
+                else "Level 2: Strict — Chặn cả MXH & Chat (-1 & -2)"
+            ),
+            index=0,
+        )
 
         st.divider()
         if server_key:
@@ -582,12 +592,16 @@ def main() -> None:
             "🔴 RescueTime Live Dashboard & Productivity Pulse",
             "🤖 OpenAI Smart Coach & Deep Analytics",
             "⏱️ Web Focus Room & Simulator",
-            "🧩 Cài Chrome Extension, Desktop Agent & Deploy Cloud",
+            "🍎 Native macOS App, Extension & Deploy Cloud",
         ]
     )
 
     with t1:
-        render_rescuetime_live_tab(backend_url=backend_url, daily_goal_hours=daily_goal_hours)
+        render_rescuetime_live_tab(
+            backend_url=backend_url,
+            daily_goal_hours=daily_goal_hours,
+            ft_block_level=int(ft_block_level),
+        )
     with t2:
         render_openai_coach_tab(
             effective_api_key=effective_key,

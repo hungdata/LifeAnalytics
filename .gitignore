@@ -1,5 +1,5 @@
 # =============================================================================
-# LifeAnalytics (Pure-Web + OpenAI Edition) — Git Ignore
+# LifeAnalytics — Git Ignore (Web, Cloud, Python & Native macOS Build Outputs)
 # =============================================================================
 
 # --- Server Secrets & API Keys (NEVER COMMIT) ---
@@ -10,6 +10,10 @@
 *.pem
 *.key
 secrets/
+
+# --- Compiled Native macOS Bundle & Icon Intermediates ---
+macos_app/dist/
+macos_app/build/
 
 # --- Python Bytecode, Virtual Environments & Test/Lint Caches ---
 __pycache__/

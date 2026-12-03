@@ -1,11 +1,14 @@
 """
 Zero-Config macOS / Cross-Platform RescueTime Background Collector (`desktop_agent`).
 
-macOS Highlights (Zero Accessibility Permission Prompt Required!):
-1. Hardware keyboard/mouse idle seconds via `/usr/sbin/ioreg -c IOHIDSystem` (`HIDIdleTime / 1e9`).
-2. Exact active foreground application via `/usr/bin/lsappinfo front` -> `/usr/bin/lsappinfo info -only name`.
-3. Non-blocking (`timeout=0.45s`) optional browser tab URL & title enrichment for Chrome/Brave/Arc/Safari
-   that caches permission denials so it NEVER blocks or nags the user.
+Upgraded with Clean-Room REA Parity:
+1. Full 22-Browser Bundle-ID Registry (`applescript_webkit` & `applescript_chromium`)
+   queried via `tell application id "<bundle_id>"` (Chrome, Safari, Brave, Edge, Arc,
+   Opera, Vivaldi, Chromium, Yandex) without requiring any browser extension!
+2. Extension-free AppleScript `FocusTime` Tab Redirector (`redirect_macos_browser_tab`)
+   supporting both `block_level=1` (`-2` Distractions) and `block_level=2` (`-2` & `-1` Comms).
+3. Instant macOS foreground app + Bundle ID via `/usr/bin/lsappinfo` and hardware HID
+   idle seconds via `/usr/sbin/ioreg -c IOHIDSystem`.
 """
 
 from __future__ import annotations
@@ -19,15 +22,51 @@ import time
 from collections import deque
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 import requests
 
 HID_IDLE_RE = re.compile(r'"HIDIdleTime"\s*=\s*(\d+)')
 LS_DISPLAY_RE = re.compile(r'"LSDisplayName"\s*=\s*"([^"]+)"')
+LS_BUNDLE_RE = re.compile(r'"CFBundleIdentifier"\s*=\s*"([^"]+)"')
 
-CHROMIUM_APPS = {"Google Chrome", "Brave Browser", "Arc"}
-_DENIED_AUTOMATION_APPS: set[str] = set()
+WEBKIT_BROWSER_BUNDLE_IDS: frozenset[str] = frozenset(
+    {
+        "com.apple.Safari",
+        "com.apple.SafariTechnologyPreview",
+    }
+)
+
+CHROMIUM_BROWSER_BUNDLE_IDS: frozenset[str] = frozenset(
+    {
+        "com.google.Chrome",
+        "com.google.Chrome.canary",
+        "com.google.Chrome.beta",
+        "com.google.Chrome.dev",
+        "com.brave.Browser",
+        "com.brave.Browser.beta",
+        "com.brave.Browser.dev",
+        "com.brave.Browser.nightly",
+        "com.microsoft.edgemac",
+        "com.microsoft.edgemac.Beta",
+        "com.microsoft.edgemac.Canary",
+        "com.microsoft.edgemac.Dev",
+        "com.operasoftware.Opera",
+        "com.operasoftware.OperaNext",
+        "com.operasoftware.OperaDeveloper",
+        "com.vivaldi.Vivaldi",
+        "com.vivaldi.Vivaldi.snapshot",
+        "company.thebrowser.Browser",  # Arc
+        "org.chromium.Chromium",
+        "ru.yandex.desktop.yandex-browser",
+    }
+)
+
+ALL_SUPPORTED_BROWSER_BUNDLE_IDS: frozenset[str] = (
+    WEBKIT_BROWSER_BUNDLE_IDS | CHROMIUM_BROWSER_BUNDLE_IDS
+)
+
+_DENIED_AUTOMATION_BUNDLES: set[str] = set()
 
 
 @dataclass
@@ -36,6 +75,7 @@ class DesktopSnapshot:
 
     source: str
     app_name: str
+    bundle_id: str
     domain: str
     window_title: str
     url: str
@@ -53,8 +93,14 @@ def parse_ioreg_idle_seconds(ioreg_output: str) -> float:
 
 
 def parse_lsappinfo_name(lsappinfo_output: str) -> str:
-    """Extract `LSDisplayName` from `/usr/bin/lsappinfo info -only name <asn>` stdout."""
+    """Extract `LSDisplayName` from `/usr/bin/lsappinfo info` stdout."""
     match = LS_DISPLAY_RE.search(lsappinfo_output or "")
+    return match.group(1).strip() if match else ""
+
+
+def parse_lsappinfo_bundle_id(lsappinfo_output: str) -> str:
+    """Extract `CFBundleIdentifier` from `/usr/bin/lsappinfo info` stdout."""
+    match = LS_BUNDLE_RE.search(lsappinfo_output or "")
     return match.group(1).strip() if match else ""
 
 
@@ -72,7 +118,7 @@ def get_macos_idle_seconds() -> float:
         return 0.0
 
 
-def get_macos_front_app() -> str:
+def get_macos_front_app_and_bundle() -> tuple[str, str]:
     try:
         front = subprocess.run(
             ["/usr/bin/lsappinfo", "front"],
@@ -83,36 +129,36 @@ def get_macos_front_app() -> str:
         )
         asn = (front.stdout or "").strip()
         if not asn or "ASN:" not in asn:
-            return ""
+            return "", ""
         info = subprocess.run(
-            ["/usr/bin/lsappinfo", "info", "-only", "name", asn],
+            ["/usr/bin/lsappinfo", "info", "-only", "bundleid", "-only", "name", asn],
             capture_output=True,
             text=True,
             timeout=0.6,
             check=False,
         )
-        return parse_lsappinfo_name(info.stdout)
+        return parse_lsappinfo_name(info.stdout), parse_lsappinfo_bundle_id(info.stdout)
     except (OSError, subprocess.SubprocessError):
-        return ""
+        return "", ""
 
 
-def try_enrich_macos_browser_tab(app_name: str) -> tuple[str, str, str]:
+def try_enrich_macos_browser_tab(bundle_id: str) -> tuple[str, str, str]:
     """
-    Non-blocking (`0.45s` cap) optional AppleScript lookup for active browser URL & title.
-    If Automation is not granted or times out once, remembers `app_name` and skips future calls.
+    Non-blocking (`0.45s` cap) AppleScript lookup across all 22 WebKit & Chromium browsers
+    using `tell application id "<bundle_id>"`. Caches permission denials permanently per run.
     """
-    if app_name in _DENIED_AUTOMATION_APPS:
+    if not bundle_id or bundle_id in _DENIED_AUTOMATION_BUNDLES:
         return "", "", ""
 
-    if app_name in CHROMIUM_APPS:
+    if bundle_id in WEBKIT_BROWSER_BUNDLE_IDS:
         script = (
-            f'tell application "{app_name}" to if (count of windows) > 0 then '
-            'return (URL of active tab of front window) & "|||" & (title of active tab of front window)'
-        )
-    elif app_name == "Safari":
-        script = (
-            'tell application "Safari" to if (count of windows) > 0 then '
+            f'tell application id "{bundle_id}" to if (count of windows) > 0 then '
             'return (URL of current tab of front window) & "|||" & (name of current tab of front window)'
+        )
+    elif bundle_id in CHROMIUM_BROWSER_BUNDLE_IDS:
+        script = (
+            f'tell application id "{bundle_id}" to if (count of windows) > 0 then '
+            'return (URL of active tab of front window) & "|||" & (title of active tab of front window)'
         )
     else:
         return "", "", ""
@@ -126,7 +172,7 @@ def try_enrich_macos_browser_tab(app_name: str) -> tuple[str, str, str]:
             check=False,
         )
         if proc.returncode != 0:
-            _DENIED_AUTOMATION_APPS.add(app_name)
+            _DENIED_AUTOMATION_BUNDLES.add(bundle_id)
             return "", "", ""
         raw = (proc.stdout or "").strip()
         if "|||" not in raw:
@@ -135,22 +181,56 @@ def try_enrich_macos_browser_tab(app_name: str) -> tuple[str, str, str]:
         domain = (urlparse(url_str.strip()).hostname or "").lower().lstrip("www.")
         return domain, title_str.strip(), url_str.strip()
     except (OSError, subprocess.SubprocessError, ValueError):
-        _DENIED_AUTOMATION_APPS.add(app_name)
+        _DENIED_AUTOMATION_BUNDLES.add(bundle_id)
         return "", "", ""
 
 
+def redirect_macos_browser_tab(
+    bundle_id: str,
+    blocked_domain: str,
+    dashboard_url: str = "http://127.0.0.1:8501",
+) -> bool:
+    """Redirect an active distracting browser tab to the FocusTime Shield without an extension."""
+    if bundle_id not in ALL_SUPPORTED_BROWSER_BUNDLE_IDS or bundle_id in _DENIED_AUTOMATION_BUNDLES:
+        return False
+    shield_url = f"{dashboard_url.rstrip('/')}/?focustime_blocked=1&domain={quote(blocked_domain)}"
+    if bundle_id in WEBKIT_BROWSER_BUNDLE_IDS:
+        script = (
+            f'tell application id "{bundle_id}" to if (count of windows) > 0 then '
+            f'set URL of current tab of front window to "{shield_url}"'
+        )
+    else:
+        script = (
+            f'tell application id "{bundle_id}" to if (count of windows) > 0 then '
+            f'set URL of active tab of front window to "{shield_url}"'
+        )
+    try:
+        proc = subprocess.run(
+            ["/usr/bin/osascript", "-e", script],
+            capture_output=True,
+            text=True,
+            timeout=0.6,
+            check=False,
+        )
+        return proc.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def collect_desktop_snapshot(enrich_browser: bool = True) -> DesktopSnapshot:
-    """Capture current foreground OS app and hardware idle time."""
+    """Capture current foreground OS app, bundle ID, and hardware idle time."""
     now_iso = datetime.now(timezone.utc).isoformat()
     if sys.platform == "darwin":
-        app_name = get_macos_front_app() or "macOS Desktop"
+        app_name, bundle_id = get_macos_front_app_and_bundle()
+        app_name = app_name or "macOS Desktop"
         idle_sec = get_macos_idle_seconds()
         domain, title, url = ("", "", "")
-        if enrich_browser and app_name in (CHROMIUM_APPS | {"Safari"}):
-            domain, title, url = try_enrich_macos_browser_tab(app_name)
+        if enrich_browser and bundle_id in ALL_SUPPORTED_BROWSER_BUNDLE_IDS:
+            domain, title, url = try_enrich_macos_browser_tab(bundle_id)
         return DesktopSnapshot(
             source="desktop_agent",
             app_name=app_name,
+            bundle_id=bundle_id,
             domain=domain,
             window_title=title or app_name,
             url=url,
@@ -162,6 +242,7 @@ def collect_desktop_snapshot(enrich_browser: bool = True) -> DesktopSnapshot:
     return DesktopSnapshot(
         source="desktop_agent",
         app_name=f"{sys.platform}-session",
+        bundle_id="",
         domain="",
         window_title=f"{sys.platform}-session",
         url="",
@@ -177,7 +258,7 @@ def run_agent_loop(
     interval_sec: float = 2.0,
     once: bool = False,
 ) -> dict[str, object]:
-    """Poll desktop activity and stream heartbeats to FastAPI with an offline ring buffer."""
+    """Poll desktop activity and stream heartbeats to FastAPI with FocusTime enforcement."""
     endpoint = f"{backend_url.rstrip('/')}/api/v1/live/heartbeat"
     queue: deque[dict[str, object]] = deque(maxlen=250)
     http = requests.Session()
@@ -194,7 +275,14 @@ def run_agent_loop(
                 resp = http.post(endpoint, json=item, timeout=1.8)
                 if resp.ok:
                     queue.popleft()
-                    last_resp = {"snapshot": payload, "backend_delivered": True, "api": resp.json()}
+                    api_data = resp.json()
+                    last_resp = {"snapshot": payload, "backend_delivered": True, "api": api_data}
+                    ft = api_data.get("focustime") or {}
+                    if ft.get("is_active") and ft.get("should_block") and snap.bundle_id:
+                        redirect_macos_browser_tab(
+                            snap.bundle_id,
+                            snap.domain or snap.app_name,
+                        )
                 else:
                     break
             except requests.RequestException:

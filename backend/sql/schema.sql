@@ -42,7 +42,7 @@ CREATE TABLE IF NOT EXISTS raw_events (
     user_id UUID REFERENCES users(user_id) ON DELETE CASCADE,
     idempotency_key VARCHAR(128) UNIQUE NOT NULL,
     source VARCHAR(40) NOT NULL CHECK (
-        source IN ('desktop_agent', 'browser_extension', 'web_focus_room', 'github_web', 'calendar_ics', 'csv_upload', 'manual_web')
+        source IN ('macos_native_app', 'desktop_agent', 'browser_extension', 'web_focus_room', 'github_web', 'calendar_ics', 'csv_upload', 'manual_web')
     ),
     raw_payload JSONB NOT NULL,
     ingested_at TIMESTAMPTZ NOT NULL DEFAULT NOW()

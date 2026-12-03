@@ -1,13 +1,14 @@
 """
-FastAPI Service for LifeAnalytics RescueTime AI System.
+FastAPI Service for LifeAnalytics RescueTime AI System (v4.0 — REA Parity).
 
 Provides:
-- `POST /api/v1/live/heartbeat`: Real-time 2s Continuous Interval Merger (zero 5m lag!)
+- `POST /api/v1/live/heartbeat`: Real-time 2s Continuous Interval Merger (zero 300s lag!)
 - `GET  /api/v1/live/status`: Live Now banner, Productivity Pulse (0–100), 5-level breakdown,
-  Top Apps/Sites, Hourly timeline, and FocusTime blocker state
-- `POST /api/v1/focustime/start` & `POST /api/v1/focustime/stop`: RescueTime FocusTime blocker
+  Daily Review metrics (`distraction_shifts_per_hour`, `comm_shifts_per_hour`,
+  `focus_sessions_completed`, `goal_pace_message`), Top Apps/Sites, and FocusTime state
+- `POST /api/v1/focustime/start` (supports `block_level=1` Standard `-2` and `block_level=2`
+  Strict `-2` & `-1` Comms) & `POST /api/v1/focustime/stop`
 - `POST /api/v1/rules/override`: Instant `-2..+2` custom app/domain productivity rating
-- `POST /api/v1/events/ingest`, `/api/v1/analytics/daily`, `/api/v1/ai/insights`, GDPR export/erase
 """
 
 from __future__ import annotations
@@ -45,10 +46,22 @@ from ml_engine.scoring.focus_score import calculate_focus_score, calculate_produ
 
 DEFAULT_TZ = ZoneInfo(os.getenv("TIMEZONE", "Asia/Ho_Chi_Minh"))
 
+COMM_MARKERS = (
+    "zalo",
+    "telegram",
+    "messenger",
+    "discord",
+    "slack",
+    "mail",
+    "gmail",
+    "zoom",
+    "messages",
+)
+
 app = FastAPI(
     title="LifeAnalytics RescueTime AI Backend",
-    version="3.0.0",
-    description="Real-Time RescueTime Heartbeat Merger, Productivity Pulse, FocusTime Blocker & OpenAI Coach",
+    version="4.0.0",
+    description="Real-Time RescueTime Heartbeat Merger, 2-Level FocusTime Shield, Daily Review & OpenAI Coach",
 )
 
 app.add_middleware(
@@ -61,13 +74,15 @@ app.add_middleware(
 
 
 class RescueTimeStateRepository:
-    """Real-time state store managing finalized intervals, live open sessions, FocusTime & rules."""
+    """Real-time state store managing finalized intervals, live open sessions, FocusTime & shifts."""
 
     def __init__(self) -> None:
         self.events_by_key: dict[str, dict[str, Any]] = {}
         self.open_sessions: dict[str, dict[str, Any]] = {}
         self.last_heartbeat_meta: dict[str, dict[str, Any]] = {}
         self.context_switches: dict[str, int] = {}
+        self.distraction_shifts: dict[str, int] = {}
+        self.comm_shifts: dict[str, int] = {}
         self.focustime_by_user: dict[str, dict[str, Any]] = {}
         self.rule_overrides: dict[str, dict[str, dict[str, Any]]] = {}
         self.feedback: list[dict[str, Any]] = []
@@ -78,6 +93,8 @@ class RescueTimeStateRepository:
         self.open_sessions.clear()
         self.last_heartbeat_meta.clear()
         self.context_switches.clear()
+        self.distraction_shifts.clear()
+        self.comm_shifts.clear()
         self.focustime_by_user.clear()
         self.rule_overrides.clear()
         self.feedback.clear()
@@ -115,6 +132,7 @@ class RescueTimeStateRepository:
                 "is_active": False,
                 "remaining_sec": 0,
                 "target_minutes": 30,
+                "block_level": 1,
                 "blocked_domains": list(DEFAULT_BLOCKED_DOMAINS),
             }
         rem = int(round((ft["ends_at"] - now).total_seconds()))
@@ -124,12 +142,14 @@ class RescueTimeStateRepository:
                 "is_active": False,
                 "remaining_sec": 0,
                 "target_minutes": ft["target_minutes"],
+                "block_level": ft.get("block_level", 1),
                 "blocked_domains": ft["blocked_domains"],
             }
         return {
             "is_active": True,
             "remaining_sec": rem,
             "target_minutes": ft["target_minutes"],
+            "block_level": ft.get("block_level", 1),
             "blocked_domains": ft["blocked_domains"],
         }
 
@@ -145,21 +165,23 @@ def _ensure_utc(dt: datetime | None) -> datetime:
     return dt.astimezone(timezone.utc)
 
 
+def _is_comm_context(app_name: str, domain: str, title: str) -> bool:
+    hay = f"{app_name} {domain} {title}".lower()
+    return any(m in hay for m in COMM_MARKERS)
+
+
 @app.get("/health")
 def health_check() -> dict[str, Any]:
     return {
         "status": "ok",
-        "edition": "rescuetime-ai-v3",
+        "edition": "rescuetime-ai-v4-rea",
         "openai_server_key_configured": bool(os.getenv("OPENAI_API_KEY", "").strip()),
     }
 
 
 @app.post("/api/v1/live/heartbeat")
 def ingest_live_heartbeat(hb: LiveHeartbeatRequest) -> dict[str, Any]:
-    """
-    Real-time RescueTime heartbeat processor & Continuous Interval Merger.
-    Eliminates RescueTime's 5-minute batching delay by updating the open session every 2s.
-    """
+    """Real-time 2s RescueTime heartbeat processor & Continuous Interval Merger."""
     now_utc = _ensure_utc(hb.timestamp)
     ft_state = repo.get_focustime_state(hb.user_id, now_utc)
 
@@ -187,14 +209,15 @@ def ingest_live_heartbeat(hb: LiveHeartbeatRequest) -> dict[str, Any]:
     )
     prod_level = int(cls_info["productivity_level"])
     category = str(cls_info["category"])
+    is_comm = _is_comm_context(clean_app, clean_domain, clean_title)
 
-    should_block = bool(
-        ft_state["is_active"]
-        and (
-            prod_level == -2
-            or any(bd in clean_domain for bd in ft_state["blocked_domains"] if clean_domain)
-        )
-    )
+    block_lvl = int(ft_state.get("block_level", 1))
+    should_block = False
+    if ft_state["is_active"]:
+        if prod_level == -2 or any(bd in clean_domain for bd in ft_state["blocked_domains"] if clean_domain):
+            should_block = True
+        elif block_lvl >= 2 and (prod_level <= -1 or is_comm):
+            should_block = True
 
     repo.last_heartbeat_meta[hb.user_id] = {
         "seen_at": now_utc,
@@ -218,8 +241,6 @@ def ingest_live_heartbeat(hb: LiveHeartbeatRequest) -> dict[str, Any]:
             "focustime": {**ft_state, "should_block": False},
         }
 
-    # If Chrome Extension sends a rich tab heartbeat right after generic Desktop Agent Chrome heartbeat,
-    # prefer merging/upgrading cleanly by signature `(app_name, domain, title)`.
     sig = (clean_app.lower(), clean_domain, clean_title.lower())
     open_sess = repo.open_sessions.get(hb.user_id)
 
@@ -244,9 +265,14 @@ def ingest_live_heartbeat(hb: LiveHeartbeatRequest) -> dict[str, Any]:
             }
 
         prev_sig = open_sess["sig"]
+        prev_lvl = int(open_sess["productivity_level"])
         repo.finalize_open_session(hb.user_id)
         if prev_sig != sig:
             repo.context_switches[hb.user_id] = repo.context_switches.get(hb.user_id, 0) + 1
+            if prev_lvl >= 0 and prod_level < 0:
+                repo.distraction_shifts[hb.user_id] = repo.distraction_shifts.get(hb.user_id, 0) + 1
+            if is_comm:
+                repo.comm_shifts[hb.user_id] = repo.comm_shifts.get(hb.user_id, 0) + 1
 
     initial_slice = 2.0
     start_dt = now_utc - timedelta(seconds=initial_slice)
@@ -286,11 +312,11 @@ def get_live_rescuetime_status(
     user_id: str = Query(default="local_user"),
     goal_hours: float = Query(default=4.0, gt=0.0, le=16.0),
 ) -> dict[str, Any]:
-    """Return real-time Live Now activity, Today's Productivity Pulse, 5-level breakdown & FocusTime."""
+    """Return Live Now activity, Productivity Pulse, Daily Review shift rates, Goal Pace & FocusTime."""
     now_utc = datetime.now(timezone.utc)
-    today_local = now_utc.astimezone(DEFAULT_TZ).date()
+    now_local = now_utc.astimezone(DEFAULT_TZ)
+    today_local = now_local.date()
 
-    # Auto-finalize stale open session if collector stopped sending heartbeats >30s ago
     open_sess = repo.open_sessions.get(user_id)
     if open_sess and (now_utc - open_sess["last_seen_dt"]).total_seconds() >= 30.0:
         repo.finalize_open_session(user_id)
@@ -328,12 +354,26 @@ def get_live_rescuetime_status(
     pulse_info = calculate_productivity_pulse(today_events)
     switches = repo.context_switches.get(user_id, 0) + sum(int(e.get("tab_switches", 0)) for e in today_events)
 
+    active_hours_denom = max(pulse_info["total_active_sec"] / 3600.0, 0.25)
+    d_shifts_hr = round(repo.distraction_shifts.get(user_id, 0) / active_hours_denom, 2)
+    c_shifts_hr = round(repo.comm_shifts.get(user_id, 0) / active_hours_denom, 2)
+
+    prod_events = [e for e in today_events if int(e.get("productivity_level", 0)) > 0]
+    focus_sessions_completed = sum(1 for e in prod_events if float(e.get("duration_sec", 0.0)) >= 300.0)
+
     focus_work_hours = pulse_info["focus_work_sec"] / 3600.0
     distracting_hours = pulse_info["distracting_sec"] / 3600.0
-    prod_events = [e for e in today_events if int(e.get("productivity_level", 0)) > 0]
-    avg_sess_min = (
-        (pulse_info["focus_work_sec"] / 60.0 / len(prod_events)) if prod_events else 0.0
-    )
+    avg_sess_min = (pulse_info["focus_work_sec"] / 60.0 / len(prod_events)) if prod_events else 0.0
+
+    # RescueTime Goal Pace calculation
+    if focus_work_hours >= goal_hours:
+        goal_pace_message = "Goal met!"
+    else:
+        day_fraction = max(0.05, min(1.0, (now_local.hour - 7) / 14.0))
+        if focus_work_hours >= goal_hours * day_fraction * 0.85:
+            goal_pace_message = "On pace"
+        else:
+            goal_pace_message = "Tight pace"
 
     fscore = calculate_focus_score(
         study_hours=focus_work_hours,
@@ -345,7 +385,6 @@ def get_live_rescuetime_status(
         total_goals=1,
     )
 
-    # Top Applications & Websites aggregation
     grouped: dict[tuple[str, str, str, int], float] = {}
     hourly_map: dict[int, dict[str, float]] = {
         h: {"focus_min": 0.0, "neutral_min": 0.0, "distracting_min": 0.0} for h in range(24)
@@ -455,10 +494,14 @@ def get_live_rescuetime_status(
             "pulse_band": pulse_info["pulse_band"],
             "focus_score": fscore.total_score,
             "focus_band": fscore.band_label,
+            "goal_pace_message": goal_pace_message,
             "total_active_sec": pulse_info["total_active_sec"],
             "focus_work_sec": pulse_info["focus_work_sec"],
             "neutral_sec": pulse_info["neutral_sec"],
             "distracting_sec": pulse_info["distracting_sec"],
+            "distraction_shifts_per_hour": d_shifts_hr,
+            "comm_shifts_per_hour": c_shifts_hr,
+            "focus_sessions_completed": focus_sessions_completed,
             "five_level_breakdown": {
                 "level_plus_2_sec": pulse_info["level_plus_2_sec"],
                 "level_plus_1_sec": pulse_info["level_plus_1_sec"],
@@ -486,6 +529,7 @@ def start_focustime(req: FocusTimeStartRequest) -> dict[str, Any]:
     repo.focustime_by_user[req.user_id] = {
         "is_active": True,
         "target_minutes": req.target_minutes,
+        "block_level": req.block_level,
         "started_at": now_utc,
         "ends_at": now_utc + timedelta(minutes=req.target_minutes),
         "blocked_domains": domains,
@@ -502,7 +546,6 @@ def stop_focustime(req: FocusTimeStopRequest) -> dict[str, Any]:
 
 @app.post("/api/v1/rules/override")
 def set_rule_override(req: RuleOverrideRequest) -> dict[str, Any]:
-    """Customize RescueTime `-2..+2` rating for any app or website domain immediately."""
     pat = sanitize_text(req.pattern).lower().strip()
     if not pat:
         raise HTTPException(status_code=400, detail="pattern must not be empty")
@@ -513,7 +556,6 @@ def set_rule_override(req: RuleOverrideRequest) -> dict[str, Any]:
         "category": req.category,
     }
 
-    # Retroactively update today's matching events & active session so Pulse updates immediately
     for ev in repo.events_by_key.values():
         if ev["user_id"] == req.user_id:
             hay = f"{ev.get('app_name', '')} {ev.get('domain', '')} {ev.get('title', '')}".lower()

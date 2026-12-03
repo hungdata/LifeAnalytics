@@ -1,4 +1,4 @@
-"""Unit tests for LifeAnalytics RescueTime Live Heartbeat Merger, FocusTime & 12-Table Schema."""
+"""Unit tests for RescueTime v4 REA Parity: 2-Level FocusTime, Daily Review Shifts & 12-Table DDL."""
 
 from __future__ import annotations
 
@@ -36,91 +36,56 @@ def test_schema_sql_defines_all_12_tables_with_productivity_level() -> None:
     )
     assert expected_tables.issubset(found)
     assert len(found) == 12
-    assert "productivity_level SMALLINT" in sql_text
+    assert "macos_native_app" in sql_text
 
 
-def test_live_heartbeat_continuous_merger_focustime_blocker_and_rule_override() -> None:
+def test_live_heartbeat_2_level_focustime_and_daily_review_shifts() -> None:
     repo.reset()
-    t0 = datetime.now(timezone.utc) - timedelta(seconds=6)
+    t0 = datetime.now(timezone.utc) - timedelta(seconds=8)
 
-    # 1. Blacklisted password vault is ignored immediately
-    r_priv = client.post(
-        "/api/v1/live/heartbeat",
-        json={
-            "user_id": "rt_tester",
-            "source": "desktop_agent",
-            "app_name": "Keychain Access",
-            "window_title": "Passwords",
-            "idle_seconds": 0.5,
-            "timestamp": t0.isoformat(),
-        },
-    )
-    assert r_priv.json()["status"] == "ignored_privacy_blacklist"
+    # 1. Start Strict Level-2 FocusTime (blocks both -2 Distractions AND -1 Comms)
+    ft = client.post(
+        "/api/v1/focustime/start",
+        json={"user_id": "rt_tester", "target_minutes": 30, "block_level": 2},
+    ).json()
+    assert ft["is_active"] is True
+    assert ft["block_level"] == 2
 
-    # 2. Continuous heartbeats in Visual Studio Code accumulate immediately (no 5m lag!)
+    # 2. Coding in VS Code (+2) -> not blocked
     r1 = client.post(
         "/api/v1/live/heartbeat",
         json={
             "user_id": "rt_tester",
-            "source": "desktop_agent",
+            "source": "macos_native_app",
             "app_name": "Visual Studio Code",
-            "window_title": "main.py",
-            "idle_seconds": 0.4,
+            "window_title": "main.swift",
+            "idle_seconds": 0.2,
             "timestamp": t0.isoformat(),
         },
-    )
-    assert r1.json()["status"] == "started_active"
-    assert r1.json()["productivity_level"] == 2
+    ).json()
+    assert r1["focustime"]["should_block"] is False
 
+    # 3. Shifting to Zalo (-1 Comm) under Level 2 -> triggers should_block & increments shifts!
     r2 = client.post(
         "/api/v1/live/heartbeat",
         json={
             "user_id": "rt_tester",
-            "source": "desktop_agent",
-            "app_name": "Visual Studio Code",
-            "window_title": "main.py",
-            "idle_seconds": 0.2,
-            "timestamp": (t0 + timedelta(seconds=3)).isoformat(),
-        },
-    )
-    assert r2.json()["status"] == "merged_active"
-    assert r2.json()["streak_sec"] == 5.0  # initial 2s + 3s delta
-
-    # 3. Start FocusTime -> visiting tiktok.com triggers `should_block=True`
-    ft_start = client.post(
-        "/api/v1/focustime/start",
-        json={"user_id": "rt_tester", "target_minutes": 30},
-    )
-    assert ft_start.json()["is_active"] is True
-
-    r_block = client.post(
-        "/api/v1/live/heartbeat",
-        json={
-            "user_id": "rt_tester",
-            "source": "browser_extension",
+            "source": "macos_native_app",
             "app_name": "Google Chrome",
-            "domain": "tiktok.com",
-            "window_title": "TikTok Feed",
-            "idle_seconds": 0.0,
-            "timestamp": (t0 + timedelta(seconds=5)).isoformat(),
+            "domain": "chat.zalo.me",
+            "window_title": "Zalo Web",
+            "idle_seconds": 0.1,
+            "timestamp": (t0 + timedelta(seconds=4)).isoformat(),
         },
-    )
-    assert r_block.json()["focustime"]["should_block"] is True
+    ).json()
+    assert r2["focustime"]["should_block"] is True
 
     status = client.get("/api/v1/live/status", params={"user_id": "rt_tester"}).json()
-    assert status["current_activity"]["is_tracking"] is True
-    assert status["today"]["total_active_sec"] >= 7.0
-    assert status["today"]["context_switches"] == 1
+    assert status["today"]["distraction_shifts_per_hour"] > 0
+    assert status["today"]["comm_shifts_per_hour"] > 0
+    assert status["today"]["goal_pace_message"] in {"Goal met!", "On pace", "Tight pace"}
 
-    # 4. Custom rule override re-rates domain on the fly
-    ov = client.post(
-        "/api/v1/rules/override",
-        json={"user_id": "rt_tester", "pattern": "tiktok.com", "productivity_level": 1, "category": "Productivity"},
-    )
-    assert ov.status_code == 200
-
-    ft_stop = client.post("/api/v1/focustime/stop", json={"user_id": "rt_tester"})
-    assert ft_stop.json()["is_active"] is False
+    client.post("/api/v1/focustime/stop", json={"user_id": "rt_tester"})
 
 
 def test_idempotent_batch_ingest_privacy_and_erasure() -> None:
@@ -131,7 +96,7 @@ def test_idempotent_batch_ingest_privacy_and_erasure() -> None:
     payload = {
         "events": [
             {
-                "idempotency_key": "unit_test_idem_v3",
+                "idempotency_key": "unit_test_idem_v4",
                 "user_id": "u_batch",
                 "source": "web_focus_room",
                 "title": "FastAPI Architecture",

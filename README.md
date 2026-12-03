@@ -1,104 +1,101 @@
-# ⚡ LifeAnalytics — RescueTime AI, Real-Time Live Tracking & FocusTime Platform
+# ⚡ LifeAnalytics — Native macOS Menu Bar App (`LifeAnalytics.app`) & RescueTime AI Platform
 
-> **Understand Your Life Through Data — RescueTime 5-Level Productivity Pulse (`-2` to `+2`) · 2s Real-Time Live Tracking (Zero 5-Minute Lag!) · FocusTime Distraction Blocker · OpenAI `gpt-4o-mini` Smart Context**
+> **Understand Your Life Through Data — Native Swift/SwiftUI macOS Menu Bar Agent (22-Browser Extension-Free Tracking) · 2s Real-Time Sync (Zero 5-Minute Lag!) · 2-Level FocusTime Shield · OpenAI `gpt-4o-mini` Smart Context**
 
-[![CI Status](https://img.shields.io/badge/CI-5%2F5%20Pytest%20Suites%20Passing-10B981)](./.github/workflows/ci.yml)
-[![RescueTime AI](https://img.shields.io/badge/RescueTime%20Pulse-Real--Time%202s%20Sync-2563EB)](./dashboard/streamlit_app.py)
-[![Chrome Extension](https://img.shields.io/badge/Extension-Manifest%20V3%20%2B%20FocusTime-F59E0B)](./browser_extension/manifest.json)
+[![CI Status](https://img.shields.io/badge/CI-6%2F6%20Pytest%20Suites%20Passing-10B981)](./.github/workflows/ci.yml)
+[![macOS Native](https://img.shields.io/badge/macOS%20App-Swift%20%2B%20SwiftUI%20Menu%20Bar-0EA5E9)](./macos_app/Sources/main.swift)
+[![REA Analysis](https://img.shields.io/badge/Architecture-Clean--Room%20REA%20Verified-F59E0B)](./docs/REA_RESCUETIME_ANALYSIS.md)
 [![AI Engine](https://img.shields.io/badge/OpenAI-gpt--4o--mini%20Smart%20Context-8B5CF6)](./ml_engine/openai_service.py)
 
-📖 **Tài liệu Nghiên cứu & Thiết kế Kỹ thuật Toàn diện (Master Document — 16 Chương):**
-👉 **[`LIFE_ANALYTICS_MASTER_DOCUMENT.md`](./LIFE_ANALYTICS_MASTER_DOCUMENT.md)**
+📖 **Tài liệu Đặc tả Kiến trúc Tổng thể (16 Chương):** 👉 **[`LIFE_ANALYTICS_MASTER_DOCUMENT.md`](./LIFE_ANALYTICS_MASTER_DOCUMENT.md)**
+🔬 **Báo cáo Phân tích Kiến trúc `RescueTime.app` (REA) & Clean-Room Reconstruction:** 👉 **[`docs/REA_RESCUETIME_ANALYSIS.md`](./docs/REA_RESCUETIME_ANALYSIS.md)**
 
 ---
 
-## 1. Điểm Vượt Trội So Với RescueTime Truyền Thống
+## 1. So Sánh Kiến Trúc `RescueTime.app` vs. `LifeAnalytics.app` (Clean-Room v4.0)
 
-| Tính năng | RescueTime Truyền thống | ⚡ LifeAnalytics (RescueTime AI v3) |
+| Tiêu chí Kỹ thuật | `RescueTime.app` (`v3.4.2.6`) | ⚡ `LifeAnalytics.app` (Clean-Room v4.0) |
 | :--- | :--- | :--- |
-| **Độ trễ cập nhật giao diện** | Gom lô mỗi **3–5 phút** (dùng dưới 5 phút thường hiện `0m`) | **Cập nhật trực tiếp mỗi 2 giây (`@st.fragment(run_every=2)`)** — thấy ngay App/Tab đang mở và đồng hồ nhảy từng giây! |
-| **Quyền cài đặt trên macOS** | Đòi cấp quyền Accessibility phức tạp | **`desktop_agent` dùng `lsappinfo` + `ioreg`** đọc tên App & thời gian nghỉ phần cứng **tức thì, không bật hộp thoại xin quyền!** |
-| **Phân biệt ngữ cảnh thông minh** | Thường đánh đồng mọi tab YouTube / ChatGPT | **5 mức `-2` đến `+2` + OpenAI `gpt-4o-mini` (SHA-256 cached)**: phân biệt YouTube bài giảng thuật toán (`+2`) với YouTube giải trí (`-2`). |
-| **Chế độ FocusTime Chặn Xao Nhãng** | Tính năng trả phí (RescueTime Premium) | **Tích hợp miễn phí 100% trong `browser_extension/` (Manifest V3)**: bật FocusTime là tự động chặn Facebook, TikTok, Instagram, Netflix! |
-| **Quyền riêng tư & Triển khai Cloud** | Đẩy toàn bộ lịch sử lên đám mây đóng | **100% Mã nguồn mở**, lọc sạch PII/token/1Password/Keychain trước khi lưu, chạy Local hoặc Deploy Website miễn phí. |
+| **Giao diện Menu Bar macOS** | `LSUIElement=1` + `NSPopover` nhúng `WKWebView` | **Native Swift + SwiftUI `NSPopover` (`macos_app/`)** — siêu nhẹ, hiển thị trực tiếp `🔴 MM:SS` trên Menu Bar! |
+| **Độ trễ cập nhật số liệu** | Khoá cứng React Query `staleTime: 300*1e3` (**trễ 5 phút**, hiện `0m`) | **Cập nhật thời gian thực mỗi 2.0 giây** (`POST /api/v1/live/heartbeat` Continuous Merger + `@st.fragment(run_every=2)`). |
+| **Theo dõi URL Trình duyệt** | 22 trình duyệt WebKit & Chromium qua AppleEvents + WS cho Firefox | **Tái kiến thiết Clean-Room đủ 22 Bundle IDs** (Safari, Chrome, Arc, Brave, Edge, Opera, Vivaldi...) + **Manifest V3 Extension**. |
+| **Khiên Chặn FocusTime** | 2 cấp độ (`personal=1`, `personal_comm=2`) — tính năng trả phí | **Miễn phí 100% cả 2 cấp độ**: Level 1 chặn MXH (`-2`), Level 2 chặn cả Chat/Tin nhắn (`-1 & -2`) bằng AppleScript & Extension! |
+| **Chỉ số Daily Review & AI** | `Distraction shifts/hr`, `Comm shifts/hr`, `Goal Pace` | Đầy đủ bộ chỉ số Daily Review **+** **Cố vấn OpenAI `gpt-4o-mini`** hiểu ngữ cảnh học thuật vs giải trí (lọc sạch PII). |
 
 ---
 
-## 2. Kiến Trúc Hệ Thống RescueTime AI 5 Tầng
+## 2. Kiến Trúc Hệ Thống 5 Tầng (Native macOS + Extension + Live API + OpenAI)
 
 ```mermaid
 flowchart LR
-    subgraph Collectors["1. Bộ Thu Thập Thời Gian Thực (2s)"]
-        MAC["macOS / Desktop Agent (lsappinfo + ioreg)"]
-        EXT["Chrome Extension MV3 (Tab URL + FocusTime Shield)"]
-        WEB["Web Focus Room & GitHub/ICS Sync"]
+    subgraph NativeAndWeb["1. Bộ Thu Thập Thời Gian Thực (2.0s)"]
+        APP["Native macOS LifeAnalytics.app (SwiftUI + 22 Browsers)"]
+        CLI["Cross-Platform CLI Agent (desktop_agent/)"]
+        EXT["Chrome Extension MV3 (browser_extension/)"]
     end
 
-    subgraph LiveAPI["2. FastAPI Continuous Heartbeat Merger"]
-        PRIV["PII & Vault Blacklist (backend/app/privacy.py)"]
-        HB["POST /api/v1/live/heartbeat (Zero 5m Lag Merger)"]
-        FT["FocusTime Controller (/api/v1/focustime/*)"]
+    subgraph LiveBackend["2. FastAPI Continuous Heartbeat Merger"]
+        PRIV["PII & Vault Blacklist (privacy.py)"]
+        HB["POST /api/v1/live/heartbeat (Zero 300s Lag)"]
+        FT["2-Level FocusTime (/api/v1/focustime/*)"]
     end
 
-    subgraph AIEngine["3. RescueTime 5-Level & OpenAI Engine"]
-        RT5["5-Point Scale -2..+2 (ml_engine/openai_service.py)"]
-        PULSE["Productivity Pulse 0-100 & Focus Score 35/30/20/15"]
+    subgraph Intelligence["3. RescueTime 5-Level & OpenAI Coach"]
+        PULSE["Productivity Pulse 0-100 & Shifts/hr"]
+        OAI["OpenAI gpt-4o-mini Smart Context"]
     end
 
-    subgraph Storage["4. Cloud / Local PostgreSQL 16"]
-        DB["12 Chuẩn Bảng SQL (backend/sql/schema.sql)"]
+    subgraph Storage["4. PostgreSQL 16 (12 Bảng)"]
+        DB["Local / Supabase / Neon SQL (schema.sql)"]
     end
 
-    subgraph LiveUI["5. Live 2s Dashboard & Extension Popup"]
-        DASH["Streamlit Live UI (@st.fragment run_every=2)"]
-        POP["Extension Dark Popup (popup.html)"]
+    subgraph UI["5. Menu Bar Popover & Live Web UI"]
+        POP["SwiftUI Menu Bar Popover (360x500)"]
+        WEB["Streamlit Live 2s Dashboard (port 8501)"]
     end
 
-    MAC --> PRIV
+    APP --> PRIV
+    CLI --> PRIV
     EXT --> PRIV
-    WEB --> PRIV
-    PRIV --> HB --> RT5 --> PULSE --> DB
+    PRIV --> HB --> PULSE --> OAI --> DB
     HB <--> FT
-    DB --> DASH
-    FT --> EXT
-    PULSE --> POP
+    DB --> POP
+    DB --> WEB
 ```
 
 ---
 
-## 3. Đội Ngũ 5 Thành Viên & Phân Quyền Mã Nguồn
-
-| STT | Thành viên | Vai trò chuyên môn (RescueTime AI Edition) | Module sở hữu | Nhánh Git |
-| :---: | :--- | :--- | :--- | :--- |
-| **1** | **Hưng** | Team Lead, Desktop Agent & Data Pipeline | [`desktop_agent/`](./desktop_agent/), [`data_pipeline/`](./data_pipeline/) | `feat/hung-*` |
-| **2** | **Ming** | 5-Level Productivity Pulse, Focus Score & OpenAI Coach | [`ml_engine/`](./ml_engine/) | `feat/ming-*` |
-| **3** | **Khánh** | FastAPI Live Heartbeat Merger, FocusTime API & 12-Table DB | [`backend/`](./backend/) | `feat/khanh-*` |
-| **4** | **Quốc Việt** | Chrome Extension Manifest V3, FocusTime Blocker & Web Room | [`browser_extension/`](./browser_extension/), [`web_workspace/`](./web_workspace/) | `feat/quocviet-*` |
-| **5** | **Hiếu** | Real-Time 2s RescueTime Dashboard, Cloud Deploy & CI/QA | [`dashboard/`](./dashboard/), [`render.yaml`](./render.yaml), [`.github/`](./.github/) | `feat/hieu-*` |
-
----
-
-## 4. Khởi Chạy Nhanh Trong 60 Giây (MacBook / Linux / Chrome)
+## 3. Khởi Chạy Trọn Bộ Trên macOS Trong 60 Giây
 
 ```bash
 pip install -r requirements.txt
 
-# Bước 1: Bật FastAPI Live Heartbeat Server (Terminal 1)
+# 1. Biên dịch gói ứng dụng gốc macOS Menu Bar `LifeAnalytics.app`
+bash macos_app/build_app.sh
+
+# 2. Khởi chạy FastAPI Live Heartbeat Server (Terminal 1)
 PYTHONPATH=. uvicorn backend.app.main:app --host 127.0.0.1 --port 8000
 
-# Bước 2: Bật RescueTime Desktop Collector 2s/nhịp (Terminal 2)
-PYTHONPATH=. python3 -m desktop_agent.rescuetime_agent --interval 2.0
+# 3. Mở ứng dụng gốc macOS trên thanh Menu Bar (góc trên bên phải màn hình!)
+open macos_app/dist/LifeAnalytics.app
 
-# Bước 3: Mở RescueTime AI Live Dashboard (Terminal 3 -> http://localhost:8501)
+# 4. Mở Bảng điều khiển Phân tích Sâu trên Web (Terminal 2 -> http://127.0.0.1:8501)
 streamlit run dashboard/streamlit_app.py
 ```
 
-### Cài đặt Chrome / Brave / Edge Extension (`browser_extension/`)
-1. Mở `chrome://extensions` → Bật **Developer mode**.
-2. Nhấn **Load unpacked** → Chọn thư mục [`browser_extension`](./browser_extension) trong kho mã nguồn này.
-3. Nhấn biểu tượng **⚡ LifeAnalytics AI** trên thanh trình duyệt để xem `Productivity Pulse` trực tiếp và bật **⚡ Start 30m FocusTime** tự động khoá các trang `-2 Very Distracting`!
-
-### Kiểm thử Tự động Toàn Hệ thống (5 Bộ Pytest)
+### Chạy Toàn Bộ 6 Bộ Kiểm Thử Tự Động (`pytest`)
 ```bash
-PYTHONPATH=. pytest -v data_pipeline/tests ml_engine/tests backend/tests web_workspace/tests desktop_agent/tests
+PYTHONPATH=. pytest -v data_pipeline/tests ml_engine/tests backend/tests web_workspace/tests desktop_agent/tests macos_app/tests
 ```
+
+---
+
+## 4. Đội Ngũ 5 Thành Viên & Phân Quyền Mã Nguồn
+
+| STT | Thành viên | Vai trò chuyên môn | Module sở hữu |
+| :---: | :--- | :--- | :--- |
+| **1** | **Hưng** | Team Lead, Native macOS Collector & Data Pipeline | [`macos_app/`](./macos_app/), [`desktop_agent/`](./desktop_agent/), [`data_pipeline/`](./data_pipeline/) |
+| **2** | **Ming** | 5-Level Productivity Pulse, Focus Score & OpenAI Coach | [`ml_engine/`](./ml_engine/) |
+| **3** | **Khánh** | FastAPI Live Heartbeat Merger, 2-Level FocusTime & 12-Table DB | [`backend/`](./backend/) |
+| **4** | **Quốc Việt** | Chrome Extension Manifest V3, Web Focus Room & UX | [`browser_extension/`](./browser_extension/), [`web_workspace/`](./web_workspace/) |
+| **5** | **Hiếu** | Live 2s Web Dashboard, REA Verification, Cloud Deploy & CI/QA | [`dashboard/`](./dashboard/), [`docs/`](./docs/), [`.github/`](./.github/) |

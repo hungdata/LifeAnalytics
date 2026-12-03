@@ -23,6 +23,7 @@ class LiveHeartbeatRequest(BaseModel):
 class FocusTimeStartRequest(BaseModel):
     user_id: str = Field(default="local_user", max_length=64)
     target_minutes: int = Field(default=30, ge=1, le=240)
+    block_level: int = Field(default=1, ge=1, le=2)
     blocked_domains: list[str] | None = None
 
 

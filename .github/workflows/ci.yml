@@ -1,4 +1,4 @@
-name: LifeAnalytics RescueTime AI CI
+name: LifeAnalytics RescueTime AI & Native macOS CI
 
 on:
   push:
@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   lint-and-test:
-    name: Ruff Lint & Pytest Suite (Python 3.11)
+    name: Ruff Lint & 6-Suite Pytest Gate (Python 3.11)
     runs-on: ubuntu-latest
     timeout-minutes: 8
 
@@ -32,15 +32,15 @@ jobs:
 
       - name: Run Ruff syntax & undefined-name checks
         run: |
-          ruff check --select E9,F63,F7,F82 data_pipeline ml_engine backend web_workspace desktop_agent dashboard
+          ruff check --select E9,F63,F7,F82 data_pipeline ml_engine backend web_workspace desktop_agent macos_app dashboard
 
       - name: Compile Streamlit RescueTime AI dashboard
         run: |
           python -m py_compile dashboard/streamlit_app.py
 
-      - name: Run full pytest suite across all 5 modules
+      - name: Run full pytest suite across all 6 modules
         env:
           PYTHONPATH: ${{ github.workspace }}
           TIMEZONE: Asia/Ho_Chi_Minh
         run: |
-          pytest -v data_pipeline/tests ml_engine/tests backend/tests web_workspace/tests desktop_agent/tests
+          pytest -v data_pipeline/tests ml_engine/tests backend/tests web_workspace/tests desktop_agent/tests macos_app/tests
