@@ -1,0 +1,45 @@
+# =============================================================================
+# LifeAnalytics — Unified Python 3.11 Runtime Image
+# Supports both FastAPI Backend (`uvicorn`) and Streamlit Dashboard (`streamlit`)
+# =============================================================================
+FROM python:3.11-slim
+
+LABEL maintainer="Hiếu — DevOps, Frontend Dashboard & QA (LifeAnalytics Team)"
+LABEL description="LifeAnalytics Backend API & Personal Intelligence Dashboard runtime"
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PYTHONPATH=/app \
+    TZ=Asia/Ho_Chi_Minh
+
+WORKDIR /app
+
+# Install minimal OS runtime libraries for PostgreSQL (libpq) & container healthchecks
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        curl \
+        libpq5 \
+    && apt-get clean
+
+# Install Python dependencies first to maximize Docker layer cache hits
+COPY requirements.txt /app/requirements.txt
+RUN pip install --upgrade pip \
+    && pip install -r /app/requirements.txt
+
+# Copy project modules
+COPY data_pipeline/ /app/data_pipeline/
+COPY ml_engine/ /app/ml_engine/
+COPY backend/ /app/backend/
+COPY dashboard/ /app/dashboard/
+
+# Run as non-root user for defense-in-depth security
+RUN useradd --create-home --shell /bin/bash appuser \
+    && chown -R appuser:appuser /app
+USER appuser
+
+EXPOSE 8000 8501
+
+# Default entrypoint runs FastAPI Backend; override `command:` in docker-compose for Streamlit
+CMD ["uvicorn", "backend.app.main:app", "--host", "0.0.0.0", "--port", "8000"]

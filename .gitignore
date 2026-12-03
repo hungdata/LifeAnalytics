@@ -1,0 +1,88 @@
+# =============================================================================
+# LifeAnalytics — Comprehensive Git Ignore
+# Protects user privacy, local databases, secrets, and build artifacts.
+# =============================================================================
+
+# --- Environment & Secrets (CRITICAL PRIVACY) ---
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+secrets/
+credentials.json
+token.json
+
+# --- Python Bytecode, Virtual Environments & Caches ---
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+venv/
+.venv/
+env/
+ENV/
+build/
+dist/
+*.egg-info/
+.eggs/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+coverage.xml
+
+# --- Local Data, Lakehouse Storage & ML Artifacts (Never commit user data) ---
+*.db
+*.sqlite
+*.sqlite3
+*.parquet
+*.feather
+*.pkl
+*.joblib
+*.onnx
+data/local/
+minio_data/
+postgres_data/
+airflow_logs/
+logs/
+
+# --- Streamlit ---
+.streamlit/secrets.toml
+
+# --- Flutter / Dart / Android / iOS ---
+clients/flutter_app/.dart_tool/
+clients/flutter_app/.packages
+clients/flutter_app/build/
+clients/flutter_app/.flutter-plugins
+clients/flutter_app/.flutter-plugins-dependencies
+clients/flutter_app/.metadata
+clients/flutter_app/android/.gradle/
+clients/flutter_app/android/captures/
+clients/flutter_app/android/gradlew
+clients/flutter_app/android/gradlew.bat
+clients/flutter_app/android/local.properties
+clients/flutter_app/android/app/debug/
+clients/flutter_app/android/app/profile/
+clients/flutter_app/android/app/release/
+clients/flutter_app/ios/Pods/
+clients/flutter_app/ios/.symlinks/
+clients/flutter_app/ios/Flutter/Flutter.framework
+clients/flutter_app/ios/Flutter/Flutter.podspec
+*.apk
+*.aab
+*.ipa
+
+# --- Docker & OS Files ---
+.DS_Store
+.AppleDouble
+.LSOverride
+Thumbs.db
+.idea/
+.vscode/*
+!.vscode/extensions.json
+*.swp
+*.swo
+*~
