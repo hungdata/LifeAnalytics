@@ -1,5 +1,5 @@
 # =============================================================================
-# LifeAnalytics — Pure-Web + OpenAI Unified Python 3.11 Runtime Image
+# LifeAnalytics — RescueTime AI Unified Python 3.11 Runtime Image
 # =============================================================================
 FROM python:3.11-slim
 
@@ -22,6 +22,7 @@ COPY data_pipeline/ /app/data_pipeline/
 COPY ml_engine/ /app/ml_engine/
 COPY backend/ /app/backend/
 COPY web_workspace/ /app/web_workspace/
+COPY desktop_agent/ /app/desktop_agent/
 COPY dashboard/ /app/dashboard/
 COPY .streamlit/ /app/.streamlit/
 

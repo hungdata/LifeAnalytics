@@ -1,9 +1,9 @@
 """
-Web Privacy-First Sanitizer for LifeAnalytics.
+Privacy-First Sanitizer for LifeAnalytics RescueTime AI System.
 
-Strips OAuth/session tokens from URLs, redacts email/phone/API-key patterns from
-browser titles and study notes, and drops sensitive web domains before DB storage
-or OpenAI API calls.
+Strips OAuth/session tokens from URLs, redacts email/API-key patterns from window/tab
+titles, and ignores sensitive password managers (`1Password`, `Bitwarden`, `Keychain Access`)
+and banking portals before storage or OpenAI API calls.
 """
 
 from __future__ import annotations
@@ -29,10 +29,13 @@ SENSITIVE_QUERY_PARAMS = {
     "signature",
 }
 
-SENSITIVE_WEB_KEYWORDS = (
+SENSITIVE_APP_AND_DOMAIN_KEYWORDS = (
     "1password",
     "bitwarden",
+    "keychain access",
+    "keepassxc",
     "lastpass",
+    "authy",
     "internet banking",
     "vietcombank",
     "techcombank",
@@ -44,14 +47,14 @@ OPENAI_KEY_PATTERN = re.compile(r"sk-[A-Za-z0-9_-]{12,}")
 URL_PATTERN = re.compile(r"https?://[^\s]+")
 
 
-def is_excluded_web_source(title: str, url: str = "") -> bool:
-    """Return True if the web tab belongs to a password vault or banking portal."""
-    combined = f"{title} {url}".lower()
-    return any(marker in combined for marker in SENSITIVE_WEB_KEYWORDS)
+def is_excluded_web_source(title: str, url: str = "", app_name: str = "") -> bool:
+    """Return True if the app, domain, or title belongs to a password vault or banking portal."""
+    combined = f"{app_name} {title} {url}".lower()
+    return any(marker in combined for marker in SENSITIVE_APP_AND_DOMAIN_KEYWORDS)
 
 
 def sanitize_url(raw_url: str) -> str:
-    """Redact sensitive OAuth/session query values while preserving clean study URLs."""
+    """Redact sensitive OAuth/session query values while preserving clean study/coding URLs."""
     if not raw_url:
         return ""
     try:

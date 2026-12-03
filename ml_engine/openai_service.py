@@ -1,11 +1,12 @@
 """
-Official OpenAI API Service & Hybrid Rule-First Classifier for LifeAnalytics.
+RescueTime 5-Level Taxonomy (`-2` to `+2`) + Official OpenAI Context Classifier.
 
-Replaces heavy self-trained ML pipelines with:
-1. 0ms Bilingual Rule-Based Categorizer (`classify_activity_rule_based`)
-2. `OpenAIStudyCoach` (`gpt-4o-mini` via `https://api.openai.com/v1/chat/completions`)
-   with PII scrubbing, SHA-256 prompt caching, and deterministic statistical fallback
-   when `OPENAI_API_KEY` is not configured.
+Maps every Desktop Application, Website Domain, and Window/Tab Title onto:
+  +2 : Very Productive (weight 1.00) — IDEs, Terminals, GitHub, LeetCode, Coursera, Coding/Math Docs
+  +1 : Productive      (weight 0.75) — Notion, Docs, Notes, Preview, Stack Overflow, Slack, LifeAnalytics
+   0 : Neutral         (weight 0.50) — Finder, System Settings, Calendar, Blank Browser Tab
+  -1 : Distracting     (weight 0.25) — Shopping, News, Casual Messengers (Zalo, Telegram, Messenger)
+  -2 : Very Distracting(weight 0.00) — Facebook, TikTok, Instagram, Netflix, Reddit, Games, Entertainment
 """
 
 from __future__ import annotations
@@ -23,11 +24,38 @@ VALID_CATEGORIES = (
     "Coding",
     "Education",
     "Productivity",
+    "Neutral",
+    "Personal",
     "Social Media",
     "Entertainment",
-    "Personal",
     "Other",
 )
+
+LEVEL_LABELS: dict[int, str] = {
+    2: "Very Productive (+2)",
+    1: "Productive (+1)",
+    0: "Neutral (0)",
+    -1: "Distracting (-1)",
+    -2: "Very Distracting (-2)",
+}
+
+LEVEL_WEIGHTS: dict[int, float] = {
+    2: 1.00,
+    1: 0.75,
+    0: 0.50,
+    -1: 0.25,
+    -2: 0.00,
+}
+
+DEFAULT_BLOCKED_DOMAINS: list[str] = [
+    "facebook.com",
+    "tiktok.com",
+    "instagram.com",
+    "threads.net",
+    "netflix.com",
+    "reddit.com",
+    "twitch.tv",
+]
 
 _EMAIL_RE = re.compile(r"[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+")
 _URL_RE = re.compile(r"https?://[^\s]+")
@@ -43,6 +71,171 @@ _SECRET_PARAMS = {
     "code",
     "auth",
 }
+
+_PLUS_2_APPS = (
+    "visual studio code",
+    "vscode",
+    "cursor",
+    "antigravity",
+    "pycharm",
+    "intellij",
+    "webstorm",
+    "goland",
+    "clion",
+    "rustrover",
+    "xcode",
+    "android studio",
+    "terminal",
+    "iterm",
+    "iterm2",
+    "warp",
+    "alacritty",
+    "kitty",
+    "dbeaver",
+    "datagrip",
+    "pgadmin",
+    "postman",
+    "jupyter",
+)
+
+_PLUS_2_DOMAINS = (
+    "github.com",
+    "gitlab.com",
+    "leetcode.com",
+    "hackerrank.com",
+    "codeforces.com",
+    "coursera.org",
+    "edx.org",
+    "udemy.com",
+    "kaggle.com",
+    "arxiv.org",
+    "scholar.google",
+    "docs.python.org",
+    "fastapi.tiangolo.com",
+    "postgresql.org",
+    "developer.mozilla.org",
+)
+
+_ACADEMIC_CODING_KEYWORDS = (
+    "algorithm",
+    "thuật toán",
+    "lập trình",
+    "python",
+    "fastapi",
+    "sql",
+    "postgresql",
+    "docker",
+    "kubernetes",
+    "react",
+    "typescript",
+    "machine learning",
+    "deep learning",
+    "linear algebra",
+    "calculus",
+    "xác suất",
+    "thống kê",
+    "lecture",
+    "bài giảng",
+    "giáo trình",
+    "ôn thi",
+    "seminar",
+    "documentation",
+    "pull request",
+    "commit",
+    "debug",
+)
+
+_PLUS_1_MARKERS = (
+    "lifeanalytics",
+    "localhost:8501",
+    "127.0.0.1:8501",
+    "localhost:8000",
+    "127.0.0.1:8000",
+    "notion",
+    "obsidian",
+    "preview",
+    "notes",
+    "linear",
+    "jira",
+    "docs.google.com",
+    "google docs",
+    "sheets",
+    "slides",
+    "stackoverflow.com",
+    "stack overflow",
+    "slack",
+    "zoom",
+    "anki",
+    "word",
+    "excel",
+    "powerpoint",
+)
+
+_MINUS_2_MARKERS = (
+    "facebook.com",
+    "facebook",
+    "tiktok.com",
+    "tiktok",
+    "instagram.com",
+    "instagram",
+    "threads.net",
+    "netflix.com",
+    "netflix",
+    "reddit.com",
+    "reddit",
+    "twitch.tv",
+    "twitch",
+    "steam",
+    "valorant",
+    "league of legends",
+    "genshin",
+    "xem phim",
+    "music video",
+    "mv ",
+    "gaming",
+)
+
+_MINUS_1_MARKERS = (
+    "shopee.vn",
+    "shopee",
+    "lazada.vn",
+    "lazada",
+    "tiki.vn",
+    "amazon.com",
+    "zalo",
+    "telegram",
+    "messenger.com",
+    "messenger",
+    "discord",
+    "vnexpress",
+    "kenh14",
+    "dantri",
+    "tuoitre",
+    "mua sắm",
+    "du lịch",
+)
+
+_NEUTRAL_APPS = (
+    "finder",
+    "system settings",
+    "system preferences",
+    "activity monitor",
+    "calendar",
+    "rescuetime",
+    "loginwindow",
+    "dock",
+    "spotlight",
+)
+
+_BROWSERS = (
+    "google chrome",
+    "chrome",
+    "safari",
+    "brave browser",
+    "arc",
+    "microsoft edge",
+    "firefox",
+)
 
 
 def scrub_prompt_pii(text: str) -> str:
@@ -68,101 +261,109 @@ def scrub_prompt_pii(text: str) -> str:
     return _EMAIL_RE.sub("[REDACTED_EMAIL]", cleaned)
 
 
+def _pack_classification(
+    category: str,
+    level: int,
+    confidence: float,
+    source: str = "rule_based",
+) -> dict[str, Any]:
+    clamped = max(-2, min(2, int(level)))
+    return {
+        "category": category,
+        "productivity_level": clamped,
+        "level_label": LEVEL_LABELS[clamped],
+        "weight": LEVEL_WEIGHTS[clamped],
+        "confidence": round(float(confidence), 2),
+        "source": source,
+    }
+
+
+def classify_rescuetime_activity(
+    app_name: str = "",
+    domain: str = "",
+    title: str = "",
+    custom_overrides: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """
+    Map `(app_name, domain, title)` onto RescueTime's 5-level scale (`-2`..`+2`)
+    and 8 semantic categories in <0.1ms.
+    """
+    app_l = (app_name or "").strip().lower()
+    dom_l = (domain or "").strip().lower()
+    tit_l = (title or "").strip().lower()
+    combined = f"{app_l} {dom_l} {tit_l}".strip()
+
+    if not combined:
+        return _pack_classification("Neutral", 0, 0.60)
+
+    # 1. User custom rules override everything
+    if custom_overrides:
+        for pattern, spec in custom_overrides.items():
+            pat_l = pattern.strip().lower()
+            if pat_l and pat_l in combined:
+                lvl = int(spec.get("productivity_level", 0))
+                cat = str(spec.get("category") or ("Productivity" if lvl > 0 else "Other"))
+                return _pack_classification(cat, lvl, 1.0, source="user_override")
+
+    # 2. LifeAnalytics dashboard / local dev server -> +1 Productive
+    if any(k in combined for k in ("lifeanalytics", "localhost:8501", "127.0.0.1:8501", "localhost:8000", "127.0.0.1:8000")):
+        return _pack_classification("Productivity", 1, 0.96)
+
+    # 3. Exact IDE / Terminal match -> +2 Very Productive
+    if app_l == "code" or any(ide in app_l for ide in _PLUS_2_APPS):
+        return _pack_classification("Coding", 2, 0.96)
+
+    # 4. Very Distracting (-2) social / video entertainment
+    if "youtube.com" in combined or "youtu.be" in combined:
+        if any(kw in combined for kw in _ACADEMIC_CODING_KEYWORDS):
+            return _pack_classification("Education", 2, 0.90)
+        return _pack_classification("Entertainment", -2, 0.88)
+
+    if any(m in combined for m in _MINUS_2_MARKERS):
+        cat = "Social Media" if any(s in combined for s in ("facebook", "tiktok", "instagram", "threads", "reddit")) else "Entertainment"
+        return _pack_classification(cat, -2, 0.94)
+
+    # 5. +2 Domains & Academic/Coding context (including ChatGPT/Claude/Docs used for study/code)
+    if any(d in dom_l or d in combined for d in _PLUS_2_DOMAINS):
+        cat = "Coding" if any(c in combined for c in ("github", "gitlab", "leetcode", "hackerrank", "python", "fastapi", "postgresql", "mozilla")) else "Education"
+        return _pack_classification(cat, 2, 0.93)
+
+    if any(kw in combined for kw in _ACADEMIC_CODING_KEYWORDS):
+        cat = "Coding" if any(c in combined for c in ("python", "fastapi", "sql", "docker", "react", "typescript", "lập trình", "thuật toán", "commit", "pull request", "debug")) else "Education"
+        return _pack_classification(cat, 2, 0.88)
+
+    # 6. +1 Productive Workspace / Docs / Collaboration
+    if any(m in combined for m in _PLUS_1_MARKERS):
+        return _pack_classification("Productivity", 1, 0.88)
+
+    if any(ai in combined for ai in ("chatgpt.com", "openai.com", "claude.ai", "gemini.google")):
+        return _pack_classification("Productivity", 1, 0.82)
+
+    # 7. -1 Distracting Shopping / News / Casual Chat
+    if any(m in combined for m in _MINUS_1_MARKERS):
+        cat = "Social Media" if any(c in combined for c in ("zalo", "telegram", "messenger", "discord")) else "Personal"
+        return _pack_classification(cat, -1, 0.86)
+
+    # 8. 0 Neutral OS utilities or Browser with blank/new-tab context
+    if any(na in app_l for na in _NEUTRAL_APPS):
+        return _pack_classification("Neutral", 0, 0.90)
+
+    if any(b in app_l for b in _BROWSERS) and (not dom_l or dom_l in ("newtab", "extensions", "blank")) and (
+        not tit_l or tit_l in ("new tab", "tab mới", "google chrome", "safari", "untitled")
+    ):
+        return _pack_classification("Neutral", 0, 0.85)
+
+    return _pack_classification("Other", 0, 0.45)
+
+
 def classify_activity_rule_based(title: str, notes: str = "") -> dict[str, Any]:
-    """Fast 0ms bilingual (Vietnamese + English) deterministic rule categorizer."""
-    text = f"{title} {notes}".lower().strip()
-    if not text:
-        return {"category": "Other", "confidence": 0.5, "source": "rule_based"}
-
-    rules: list[tuple[str, float, tuple[str, ...]]] = [
-        (
-            "Coding",
-            0.92,
-            (
-                "github",
-                "gitlab",
-                "commit",
-                "pull request",
-                "fastapi",
-                "python",
-                "sql",
-                "docker",
-                "leetcode",
-                "hackerrank",
-                "debug",
-                "lập trình",
-                "thuật toán",
-                "code",
-                "api",
-                "react",
-                "nextjs",
-            ),
-        ),
-        (
-            "Education",
-            0.90,
-            (
-                "coursera",
-                "edx",
-                "udemy",
-                "arxiv",
-                "kaggle",
-                "lecture",
-                "bài giảng",
-                "ôn thi",
-                "giáo trình",
-                "học",
-                "study",
-                "paper",
-                "calculus",
-                "linear algebra",
-                "xác suất",
-                "thống kê",
-                "seminar",
-            ),
-        ),
-        (
-            "Social Media",
-            0.94,
-            (
-                "facebook",
-                "tiktok",
-                "instagram",
-                "threads",
-                "twitter",
-                "x.com",
-                "reddit",
-                "zalo",
-                "messenger",
-            ),
-        ),
-        (
-            "Entertainment",
-            0.90,
-            ("netflix", "gaming", "valorant", "steam", "twitch", "spotify", "xem phim", "nhạc"),
-        ),
-        (
-            "Productivity",
-            0.85,
-            ("notion", "obsidian", "google docs", "sheets", "calendar", "lập kế hoạch", "kanban", "anki"),
-        ),
-        (
-            "Personal",
-            0.84,
-            ("du lịch", "mua sắm", "shopee", "lazada", "ngân sách", "sức khoẻ", "gym"),
-        ),
-    ]
-
-    for category, conf, keywords in rules:
-        if any(kw in text for kw in keywords):
-            return {"category": category, "confidence": conf, "source": "rule_based"}
-
-    return {"category": "Other", "confidence": 0.45, "source": "rule_based"}
+    """Backward-compatible rule classifier returning category + 5-level RescueTime rating."""
+    return classify_rescuetime_activity(app_name="", domain="", title=f"{title} {notes}".strip())
 
 
 class OpenAIStudyCoach:
     """
-    Production OpenAI Study Coach & Hybrid Classifier (`gpt-4o-mini` by default).
+    Production OpenAI Smart Context Classifier & RescueTime Coach (`gpt-4o-mini`).
     Reads `OPENAI_API_KEY` from constructor argument or environment — never hardcoded.
     """
 
@@ -187,23 +388,35 @@ class OpenAIStudyCoach:
     def _cache_key(self, namespace: str, payload: str) -> str:
         return hashlib.sha256(f"{namespace}|{self.model}|{payload}".encode("utf-8")).hexdigest()
 
-    def classify_activity(self, title: str, notes: str = "") -> dict[str, Any]:
-        """Classify a Web task using 0ms rules first, falling back to OpenAI for ambiguous titles."""
-        rule_res = classify_activity_rule_based(title, notes)
+    def classify_activity(
+        self,
+        title: str,
+        notes: str = "",
+        app_name: str = "",
+        domain: str = "",
+        custom_overrides: dict[str, dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Classify using <0.1ms RescueTime rules first; call OpenAI once (cached) if ambiguous."""
+        rule_res = classify_rescuetime_activity(
+            app_name=app_name,
+            domain=domain,
+            title=f"{title} {notes}".strip(),
+            custom_overrides=custom_overrides,
+        )
         if rule_res["confidence"] >= 0.80 or not self.is_configured:
             return rule_res
 
-        safe_title = scrub_prompt_pii(title)[:200]
-        safe_notes = scrub_prompt_pii(notes)[:300]
-        ckey = self._cache_key("classify", f"{safe_title}|{safe_notes}")
+        safe_ctx = scrub_prompt_pii(f"App={app_name} | Domain={domain} | Title={title} {notes}")[:320]
+        ckey = self._cache_key("rt_classify_v3", safe_ctx)
         if ckey in self._cache:
             return dict(self._cache[ckey])
 
         prompt = (
-            "Phân loại hoạt động Web sau vào ĐÚNG 1 danh mục trong danh sách: "
-            f"{', '.join(VALID_CATEGORIES)}. "
-            'Trả về JSON dạng {"category": "...", "confidence": 0.0-1.0}.\n'
-            f"Tiêu đề: {safe_title}\nGhi chú: {safe_notes}"
+            "Phân loại hoạt động máy tính/trình duyệt theo thang RescueTime:\n"
+            f"- category thuộc: {', '.join(VALID_CATEGORIES)}\n"
+            "- productivity_level thuộc [-2, -1, 0, 1, 2] (+2 Rất hiệu quả, +1 Hiệu quả, 0 Trung tính, -1 Xao nhãng, -2 Rất xao nhãng).\n"
+            'Trả về JSON: {"category": "...", "productivity_level": 0, "confidence": 0.85}\n'
+            f"Ngữ cảnh: {safe_ctx}"
         )
         try:
             resp = requests.post(
@@ -217,23 +430,24 @@ class OpenAIStudyCoach:
                     "temperature": 0.1,
                     "response_format": {"type": "json_object"},
                     "messages": [
-                        {"role": "system", "content": "You are a precise JSON activity classifier."},
+                        {"role": "system", "content": "You are a RescueTime JSON activity classifier."},
                         {"role": "user", "content": prompt},
                     ],
                 },
                 timeout=self.timeout_sec,
             )
             resp.raise_for_status()
-            content = resp.json()["choices"][0]["message"]["content"]
-            parsed = json.loads(content)
+            parsed = json.loads(resp.json()["choices"][0]["message"]["content"])
             cat = parsed.get("category", "Other")
             if cat not in VALID_CATEGORIES:
                 cat = "Other"
-            result = {
-                "category": cat,
-                "confidence": float(parsed.get("confidence", 0.85)),
-                "source": f"openai:{self.model}",
-            }
+            lvl = int(parsed.get("productivity_level", 0))
+            result = _pack_classification(
+                category=cat,
+                level=lvl,
+                confidence=float(parsed.get("confidence", 0.85)),
+                source=f"openai:{self.model}",
+            )
             self._cache[ckey] = result
             return dict(result)
         except (requests.RequestException, ValueError, KeyError, TypeError):
@@ -245,63 +459,66 @@ class OpenAIStudyCoach:
         focus_breakdown: dict[str, Any],
         sessions: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
-        """
-        Generate personalized Vietnamese study advice grounded strictly in observed metrics.
-        Falls back cleanly to deterministic statistical insights if no OpenAI key is configured.
-        """
+        """Generate RescueTime + Focus Score coaching in Vietnamese grounded in real metrics."""
         study_h = float(metrics_summary.get("study_hours", 0.0))
         goal_h = float(metrics_summary.get("study_goal_hours", 4.0))
-        tab_switches = int(metrics_summary.get("tab_switches", 0))
+        pulse = float(metrics_summary.get("productivity_pulse", focus_breakdown.get("total_score", 0.0)))
+        switches = int(metrics_summary.get("tab_switches", metrics_summary.get("context_switches", 0)))
         peak_window = str(metrics_summary.get("peak_window", "Chưa xác định"))
         score = float(focus_breakdown.get("total_score", 0.0))
         band = str(focus_breakdown.get("band_label", "Trung bình"))
 
         safe_sessions = [
             {
+                "app": scrub_prompt_pii(str(s.get("app_name") or s.get("source") or "Web"))[:40],
                 "title": scrub_prompt_pii(str(s.get("title", "")))[:80],
-                "category": str(s.get("category", "Education")),
+                "category": str(s.get("category", "Productivity")),
+                "level": int(s.get("productivity_level", 0)),
                 "minutes": round(float(s.get("duration_sec", 0.0)) / 60.0, 1),
-                "tab_switches": int(s.get("tab_switches", 0)),
             }
-            for s in (sessions or [])[:12]
+            for s in (sessions or [])[:15]
         ]
 
         fallback_advice = (
-            f"📊 **Tổng hợp thực nghiệm ({len(safe_sessions)} phiên Web):** Bạn đã tích luỹ "
-            f"**{study_h:.2f}/{goal_h:.1f} giờ** học tập & lập trình, đạt **Focus Score {score:.1f}/100 ({band})** "
-            f"với **{tab_switches} lần chuyển tab** và khung giờ tập trung tốt nhất tại **{peak_window}**.\n\n"
-            "- **Khuyến nghị 1:** Giữ các phiên Deep Work liên tục tối thiểu 45–50 phút và đóng sẵn các tab mạng xã hội trước khi bấm giờ.\n"
-            "- **Khuyến nghị 2:** Ưu tiên xếp môn khó hoặc bài tập thuật toán vào đúng khung giờ vàng đã ghi nhận.\n"
-            "*(Lưu ý khoa học: Nhận định phản ánh mối tương quan thống kê quan sát được — Correlation ≠ Causation.)*"
+            f"📊 **Báo cáo RescueTime thực nghiệm ({len(safe_sessions)} hoạt động):** "
+            f"**Productivity Pulse = {pulse:.1f}/100**, **Focus Score = {score:.1f}/100 ({band})**, "
+            f"**Focus Work = {study_h:.2f}/{goal_h:.1f} giờ**, **{switches} lần chuyển ngữ cảnh**, "
+            f"khung giờ hiệu suất đỉnh tại **{peak_window}**.\n\n"
+            "- **Hành động 1:** Bật chế độ **⚡ FocusTime** trong khung giờ vàng để tự động chặn các trang `-2 Very Distracting`.\n"
+            "- **Hành động 2:** Gom các lần kiểm tra tin nhắn (`-1`) vào cuối mỗi chu kỳ Deep Work 50 phút.\n"
+            "*(Lưu ý khoa học: Phân tích phản ánh tương quan hành vi quan sát được — Correlation ≠ Causation.)*"
         )
 
         if not self.is_configured:
             return {
                 "provider": "deterministic_statistical_fallback",
-                "model": "rule_stats_v2",
+                "model": "rescuetime_stats_v3",
                 "insight_markdown": fallback_advice,
-                "disclaimer": "Correlation != Causation (Thống kê mô tả, chưa cấu hình OPENAI_API_KEY).",
+                "disclaimer": "Correlation != Causation",
             }
 
-        payload_obj = {
-            "study_hours": round(study_h, 2),
-            "study_goal_hours": round(goal_h, 2),
-            "tab_switches": tab_switches,
-            "peak_window": peak_window,
-            "focus_score": score,
-            "band": band,
-            "recent_sessions": safe_sessions,
-        }
-        serialized = json.dumps(payload_obj, ensure_ascii=False, sort_keys=True)
-        ckey = self._cache_key("insights", serialized)
+        serialized = json.dumps(
+            {
+                "productivity_pulse": round(pulse, 1),
+                "focus_score": score,
+                "focus_work_hours": round(study_h, 2),
+                "goal_hours": round(goal_h, 2),
+                "context_switches": switches,
+                "peak_window": peak_window,
+                "top_activities": safe_sessions,
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+        )
+        ckey = self._cache_key("rt_insights_v3", serialized)
         if ckey in self._cache:
             return dict(self._cache[ckey])
 
         system_msg = (
-            "Bạn là Cố vấn Hiệu suất Học tập Cá nhân của nền tảng Web LifeAnalytics. "
-            "Chỉ phân tích dựa trên con số thực tế được cung cấp (tuyệt đối không bịa số liệu). "
-            "Viết bằng tiếng Việt súc tích (3 gạch đầu dòng hành động cụ thể) và luôn kết thúc bằng "
-            "lưu ý khoa học: Tương quan thống kê không đồng nghĩa với quan hệ nhân quả (Correlation != Causation)."
+            "Bạn là Cố vấn Hiệu suất Cá nhân của hệ thống LifeAnalytics RescueTime AI. "
+            "Chỉ phân tích dựa trên số liệu thực tế được cung cấp (không bịa đặt số liệu). "
+            "Đưa ra 3 khuyến nghị hành động ngắn gọn bằng tiếng Việt (tối ưu Productivity Pulse, FocusTime, "
+            "giảm chuyển đổi ngữ cảnh) và kết thúc bằng lưu ý: Correlation != Causation."
         )
         try:
             resp = requests.post(
@@ -316,7 +533,7 @@ class OpenAIStudyCoach:
                     "max_tokens": 450,
                     "messages": [
                         {"role": "system", "content": system_msg},
-                        {"role": "user", "content": f"Dữ liệu hành vi Web thực tế:\n{serialized}"},
+                        {"role": "user", "content": f"Số liệu RescueTime thực tế hôm nay:\n{serialized}"},
                     ],
                 },
                 timeout=self.timeout_sec,

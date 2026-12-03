@@ -1,4 +1,4 @@
-"""Pydantic v2 Request & Response Schemas for LifeAnalytics Pure-Web Backend."""
+"""Pydantic v2 Schemas for LifeAnalytics RescueTime Live Heartbeat, FocusTime & Analytics API."""
 
 from __future__ import annotations
 
@@ -8,12 +8,44 @@ from typing import Any
 from pydantic import BaseModel, Field, model_validator
 
 
+class LiveHeartbeatRequest(BaseModel):
+    user_id: str = Field(default="local_user", max_length=64)
+    source: str = Field(default="desktop_agent", max_length=40)
+    app_name: str = Field(default="", max_length=120)
+    domain: str = Field(default="", max_length=180)
+    window_title: str = Field(default="", max_length=300)
+    url: str = Field(default="", max_length=1024)
+    idle_seconds: float = Field(default=0.0, ge=0.0)
+    is_audible: bool = False
+    timestamp: datetime | None = None
+
+
+class FocusTimeStartRequest(BaseModel):
+    user_id: str = Field(default="local_user", max_length=64)
+    target_minutes: int = Field(default=30, ge=1, le=240)
+    blocked_domains: list[str] | None = None
+
+
+class FocusTimeStopRequest(BaseModel):
+    user_id: str = Field(default="local_user", max_length=64)
+
+
+class RuleOverrideRequest(BaseModel):
+    user_id: str = Field(default="local_user", max_length=64)
+    pattern: str = Field(..., min_length=1, max_length=180)
+    productivity_level: int = Field(..., ge=-2, le=2)
+    category: str = Field(default="Productivity", max_length=50)
+
+
 class WebEventItem(BaseModel):
     idempotency_key: str = Field(..., min_length=4, max_length=128)
-    user_id: str = Field(default="anonymous_web_user", max_length=64)
+    user_id: str = Field(default="local_user", max_length=64)
     source: str = Field(default="web_focus_room", max_length=40)
+    app_name: str = Field(default="Browser", max_length=120)
+    domain: str = Field(default="", max_length=180)
     title: str = Field(..., min_length=1, max_length=255)
     category: str = Field(default="Education", max_length=50)
+    productivity_level: int | None = Field(default=None, ge=-2, le=2)
     url: str = Field(default="", max_length=1024)
     start_time: datetime
     end_time: datetime
@@ -40,23 +72,25 @@ class BatchEventIngestResponse(BaseModel):
 
 
 class FeedbackRequest(BaseModel):
-    user_id: str = "anonymous_web_user"
+    user_id: str = "local_user"
     pattern_text: str = Field(..., min_length=1, max_length=255)
     predicted_category: str = "Other"
     corrected_category: str = Field(..., min_length=1, max_length=50)
+    productivity_level: int = Field(default=1, ge=-2, le=2)
 
 
 class UserGoalRequest(BaseModel):
-    user_id: str = "anonymous_web_user"
+    user_id: str = "local_user"
     title: str = Field(..., min_length=1, max_length=200)
     target_study_hours: float = Field(default=4.0, gt=0.0, le=16.0)
     is_completed: bool = False
 
 
 class AIInsightsRequest(BaseModel):
-    user_id: str = "anonymous_web_user"
+    user_id: str = "local_user"
     study_hours: float = Field(default=0.0, ge=0.0)
     study_goal_hours: float = Field(default=4.0, gt=0.0)
+    productivity_pulse: float = Field(default=0.0, ge=0.0, le=100.0)
     social_media_hours: float = Field(default=0.0, ge=0.0)
     avg_session_min: float = Field(default=45.0, ge=0.0)
     tab_switches: int = Field(default=0, ge=0)

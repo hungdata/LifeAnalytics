@@ -1,18 +1,20 @@
 """
-LifeAnalytics — 100% Pure-Web Personal Data Intelligence & OpenAI Study Coach.
+LifeAnalytics — RescueTime AI Live Dashboard (`@st.fragment(run_every=2)`).
 
-Zero Desktop/Mobile App Installation Required:
-- Runs directly in any browser (Streamlit Community Cloud, Render, Docker, or Local Web).
-- Collects real Web Focus Room sessions (`Page Visibility API`), real GitHub Public Coding
-  Events (`api.github.com`), and real uploaded `.ics` / `.csv` study schedules.
-- Integrates official OpenAI API (`gpt-4o-mini`) via server-side `OPENAI_API_KEY` or
-  masked user session key, with strict PII scrubbing and zero hardcoded secrets.
+Combines:
+1. Real-Time RescueTime Live Tracking (2s auto-refresh via FastAPI `/api/v1/live/status`,
+   fed by `desktop_agent/rescuetime_agent.py` and `browser_extension/` Manifest V3).
+2. RescueTime 5-Level Taxonomy (`+2` Very Productive .. `-2` Very Distracting),
+   `Productivity Pulse (0–100)`, and 1-Click `⚡ FocusTime` Social Media Blocker.
+3. Official OpenAI `gpt-4o-mini` Smart Context Coach + GitHub / Calendar Sync.
+4. Zero-Install Web Focus Room & 35/30/20/15 Mathematical Focus Score Simulator.
 """
 
 from __future__ import annotations
 
 import os
 import sys
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -36,33 +38,48 @@ from data_pipeline.collector.web_sources_client import (  # noqa: E402
     parse_calendar_ics,
     parse_study_csv,
 )
-from data_pipeline.fusion.interval_merger import merge_web_intervals  # noqa: E402
 from ml_engine.analytics.web_stats import (  # noqa: E402
     build_7x24_study_heatmap,
     summarize_web_behavior,
 )
 from ml_engine.insights.insight_generator import generate_non_causal_insights  # noqa: E402
-from ml_engine.openai_service import OpenAIStudyCoach  # noqa: E402
-from ml_engine.scoring.focus_score import calculate_focus_score  # noqa: E402
+from ml_engine.openai_service import LEVEL_LABELS, VALID_CATEGORIES  # noqa: E402
+from ml_engine.scoring.focus_score import (  # noqa: E402
+    calculate_focus_score,
+    calculate_productivity_pulse,
+)
 from web_workspace.focus_room import build_focus_room_html  # noqa: E402
 
-DEFAULT_BACKEND_URL = os.getenv("BACKEND_URL", "http://localhost:8000").rstrip("/")
+DEFAULT_BACKEND_URL = os.getenv("BACKEND_URL", "http://127.0.0.1:8000").rstrip("/")
 DEFAULT_TIMEZONE = os.getenv("TIMEZONE", "Asia/Ho_Chi_Minh")
 DEFAULT_OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
 
-CATEGORY_COLORS: dict[str, str] = {
-    "Coding": "#2563EB",
-    "Education": "#10B981",
-    "Productivity": "#06B6D4",
-    "Social Media": "#EF4444",
-    "Entertainment": "#F59E0B",
-    "Personal": "#8B5CF6",
-    "Other": "#64748B",
+LEVEL_COLORS: dict[str, str] = {
+    "+2 Rất Hiệu Quả (Very Productive)": "#2563EB",
+    "+1 Hiệu Quả (Productive)": "#06B6D4",
+    "0 Trung Tính (Neutral)": "#64748B",
+    "-1 Xao Nhãng (Distracting)": "#F59E0B",
+    "-2 Rất Xao Nhãng (Very Distracting)": "#EF4444",
+}
+
+BADGE_HEX: dict[int, str] = {
+    2: "#2563EB",
+    1: "#0891B2",
+    0: "#475569",
+    -1: "#D97706",
+    -2: "#DC2626",
 }
 
 
+def live_fragment(run_every_sec: int = 2) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+    """Use `@st.fragment(run_every=...)` on Streamlit 1.37+, falling back cleanly if older."""
+    frag = getattr(st, "fragment", None)
+    if callable(frag):
+        return frag(run_every=run_every_sec)
+    return lambda fn: fn
+
+
 def resolve_server_openai_key() -> str:
-    """Load `OPENAI_API_KEY` from server environment or Streamlit Cloud Secrets safely."""
     env_key = os.getenv("OPENAI_API_KEY", "").strip()
     if env_key:
         return env_key
@@ -75,459 +92,513 @@ def resolve_server_openai_key() -> str:
     return ""
 
 
-def init_web_state() -> None:
+def fmt_duration(seconds: float) -> str:
+    sec = int(round(max(0.0, seconds)))
+    if sec < 60:
+        return f"{sec}s"
+    mins, rem_s = divmod(sec, 60)
+    hrs, rem_m = divmod(mins, 60)
+    if hrs > 0:
+        return f"{hrs}h {rem_m:02d}m {rem_s:02d}s"
+    return f"{mins}m {rem_s:02d}s"
+
+
+def fmt_clock_hms(seconds: float) -> str:
+    sec = int(round(max(0.0, seconds)))
+    hrs, rem = divmod(sec, 3600)
+    mins, rem_s = divmod(rem, 60)
+    return f"{hrs:02d}:{mins:02d}:{rem_s:02d}"
+
+
+def init_state() -> None:
     if "web_events" not in st.session_state:
         st.session_state["web_events"] = []
     if "last_ai_insight" not in st.session_state:
         st.session_state["last_ai_insight"] = None
 
 
-def append_deduplicated_events(new_events: list[dict[str, Any]], backend_url: str = "") -> int:
-    """Clean and merge new real Web events into session state (and optional FastAPI backend)."""
-    if not new_events:
-        return 0
-    existing: list[dict[str, Any]] = st.session_state["web_events"]
-    combined = clean_web_events(existing + new_events, tz_name=DEFAULT_TIMEZONE)
-    added = max(0, len(combined) - len(existing))
-    st.session_state["web_events"] = combined
+def fetch_live_status(backend_url: str, goal_hours: float) -> dict[str, Any] | None:
+    try:
+        resp = requests.get(
+            f"{backend_url}/api/v1/live/status",
+            params={"user_id": "local_user", "goal_hours": goal_hours},
+            timeout=1.8,
+        )
+        if resp.ok:
+            return resp.json()
+    except requests.RequestException:
+        pass
+    return None
 
-    if backend_url and added > 0:
-        try:
-            api_events = [
-                {
-                    "idempotency_key": ev["idempotency_key"],
-                    "source": ev.get("source", "web_focus_room"),
-                    "title": ev.get("title", "Web Study"),
-                    "category": ev.get("category", "Education"),
-                    "url": ev.get("url", ""),
-                    "start_time": ev["start_ts"],
-                    "end_time": ev["end_ts"],
-                    "duration_sec": float(ev["duration_sec"]),
-                    "hidden_duration_sec": float(ev.get("hidden_duration_sec", 0.0)),
-                    "tab_switches": int(ev.get("tab_switches", 0)),
-                    "is_passive_reading": bool(ev.get("is_passive_reading", False)),
-                }
-                for ev in new_events[:200]
-            ]
-            requests.post(
-                f"{backend_url}/api/v1/events/ingest",
-                json={"events": api_events},
-                timeout=2.5,
+
+def trigger_focustime(backend_url: str, start: bool, minutes: int = 30) -> None:
+    path = "/api/v1/focustime/start" if start else "/api/v1/focustime/stop"
+    payload = (
+        {"user_id": "local_user", "target_minutes": minutes}
+        if start
+        else {"user_id": "local_user"}
+    )
+    try:
+        requests.post(f"{backend_url}{path}", json=payload, timeout=2.0)
+    except requests.RequestException:
+        st.error("Không kết nối được FastAPI Backend để bật/tắt FocusTime.")
+
+
+# -----------------------------------------------------------------------------
+# Tab 1: RescueTime Live Dashboard (@st.fragment(run_every=2))
+# -----------------------------------------------------------------------------
+def render_rescuetime_live_tab(backend_url: str, daily_goal_hours: float) -> None:
+    @live_fragment(2)
+    def _live_panel() -> None:
+        status = fetch_live_status(backend_url, daily_goal_hours)
+        if status is None:
+            st.warning(
+                "⚡ **Chưa kết nối tới FastAPI Live Heartbeat Server (`http://127.0.0.1:8000`):** "
+                "Mở 2 cửa sổ Terminal để kích hoạt chế độ RescueTime theo dõi từng giây thực tế trên máy Mac/PC của bạn:"
             )
-        except requests.RequestException:
-            pass
+            st.code(
+                "# Terminal 1 — Khởi chạy RescueTime Live Backend:\n"
+                "PYTHONPATH=. uvicorn backend.app.main:app --host 127.0.0.1 --port 8000\n\n"
+                "# Terminal 2 — Khởi chạy macOS Background Agent (Zero Permission Prompt!):\n"
+                "PYTHONPATH=. python3 -m desktop_agent.rescuetime_agent --interval 2.0",
+                language="bash",
+            )
+            return
 
-    return added
+        cur = status["current_activity"]
+        today = status["today"]
+        ft = status["focustime"]
+
+        # 1. LIVE NOW BANNER
+        if cur["is_tracking"]:
+            lvl = int(cur["productivity_level"])
+            badge_bg = BADGE_HEX.get(lvl, "#475569")
+            state_icon = "💤 ĐANG NGHỈ (IDLE)" if cur["is_idle"] else "🔴 LIVE NOW"
+            app_disp = cur["app_name"] or "Desktop"
+            ctx_disp = f"{cur['domain']} — {cur['title']}" if cur["domain"] else cur["title"]
+            streak_hms = fmt_clock_hms(float(cur["streak_sec"]))
+            st.markdown(
+                f"""
+                <div style="background:linear-gradient(90deg,#0f172a,#1e293b);border:1px solid #334155;
+                            border-radius:14px;padding:16px 20px;margin-bottom:14px;
+                            display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;">
+                  <div>
+                    <div style="font-size:12px;color:#94a3b8;font-weight:700;">
+                      {state_icon} · Nguồn: <code>{cur['source']}</code> · Idle phần cứng: {cur['idle_seconds']}s
+                    </div>
+                    <div style="font-size:20px;font-weight:800;color:#f8fafc;margin-top:4px;">
+                      🖥️ {app_disp} <span style="color:#38bdf8;font-weight:600;">· {ctx_disp[:85]}</span>
+                    </div>
+                  </div>
+                  <div style="display:flex;align-items:center;gap:12px;">
+                    <span style="background:{badge_bg};color:#fff;padding:6px 12px;border-radius:999px;font-weight:700;font-size:13px;">
+                      {cur['level_label']} · {cur['category']}
+                    </span>
+                    <span style="font-family:monospace;font-size:22px;font-weight:800;color:#fbbf24;">
+                      ⏱ {streak_hms}
+                    </span>
+                  </div>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+        else:
+            st.info(
+                "📡 Backend đang chạy (`🟢 Online`), đang chờ nhịp tim đầu tiên từ "
+                "`python3 -m desktop_agent.rescuetime_agent` hoặc **Chrome Extension**..."
+            )
+
+        # 2. HERO KPIs & FOCUSTIME ASSISTANT CONTROLS
+        k1, k2, k3, k4 = st.columns(4)
+        k1.metric(
+            "Productivity Pulse",
+            f"{today['productivity_pulse']:.0f} / 100",
+            delta=today["pulse_band"],
+        )
+        k2.metric(
+            "Focus Work (+2 & +1)",
+            fmt_duration(today["focus_work_sec"]),
+            delta=f"Mục tiêu: {daily_goal_hours:.1f}h",
+        )
+        k3.metric(
+            "Tổng Thời Gian Hoạt Động",
+            fmt_duration(today["total_active_sec"]),
+            delta=f"{today['context_switches']} lần đổi app/tab",
+        )
+        k4.metric(
+            "Thời Gian Xao Nhãng (-1 & -2)",
+            fmt_duration(today["distracting_sec"]),
+            delta=f"Focus Score: {today['focus_score']:.1f}",
+        )
+
+        goal_sec = max(1.0, daily_goal_hours * 3600.0)
+        prog_ratio = min(1.0, float(today["focus_work_sec"]) / goal_sec)
+        prog_col, ft_col = st.columns([2.2, 1.0])
+        with prog_col:
+            st.progress(
+                prog_ratio,
+                text=(
+                    f"🎯 Tiến độ Focus Work hôm nay: **{fmt_duration(today['focus_work_sec'])}** / "
+                    f"**{daily_goal_hours:.1f}h** ({prog_ratio * 100:.1f}% — cập nhật từng giây, không trễ 5 phút!)"
+                ),
+            )
+        with ft_col:
+            if ft["is_active"]:
+                if st.button(
+                    f"⏹ Dừng FocusTime (còn {fmt_duration(ft['remaining_sec'])})",
+                    type="primary",
+                    use_container_width=True,
+                ):
+                    trigger_focustime(backend_url, start=False)
+                    st.rerun()
+            else:
+                if st.button(
+                    "⚡ Bật FocusTime 30 Phút (Chặn MXH -2)",
+                    use_container_width=True,
+                ):
+                    trigger_focustime(backend_url, start=True, minutes=30)
+                    st.rerun()
+
+        # 3. GAUGE + 5-LEVEL PRODUCTIVITY BREAKDOWN
+        g_col, b_col = st.columns([1.0, 1.45])
+        with g_col:
+            fig_pulse = go.Figure(
+                go.Indicator(
+                    mode="gauge+number",
+                    value=today["productivity_pulse"],
+                    title={"text": f"Productivity Pulse · {today['pulse_band']}"},
+                    gauge={
+                        "axis": {"range": [0, 100]},
+                        "bar": {"color": "#2563EB"},
+                        "steps": [
+                            {"range": [0, 45], "color": "#FEE2E2"},
+                            {"range": [45, 60], "color": "#FEF3C7"},
+                            {"range": [60, 75], "color": "#DBEAFE"},
+                            {"range": [75, 100], "color": "#D1FAE5"},
+                        ],
+                    },
+                )
+            )
+            fig_pulse.update_layout(height=275, margin=dict(t=40, b=10, l=20, r=20))
+            st.plotly_chart(fig_pulse, use_container_width=True)
+
+        with b_col:
+            fl = today["five_level_breakdown"]
+            lvl_rows = [
+                {"Mức RescueTime": "+2 Rất Hiệu Quả (Very Productive)", "Phút": round(fl["level_plus_2_sec"] / 60.0, 2)},
+                {"Mức RescueTime": "+1 Hiệu Quả (Productive)", "Phút": round(fl["level_plus_1_sec"] / 60.0, 2)},
+                {"Mức RescueTime": "0 Trung Tính (Neutral)", "Phút": round(fl["level_0_sec"] / 60.0, 2)},
+                {"Mức RescueTime": "-1 Xao Nhãng (Distracting)", "Phút": round(fl["level_minus_1_sec"] / 60.0, 2)},
+                {"Mức RescueTime": "-2 Rất Xao Nhãng (Very Distracting)", "Phút": round(fl["level_minus_2_sec"] / 60.0, 2)},
+            ]
+            fig_lvls = px.bar(
+                pd.DataFrame(lvl_rows),
+                x="Phút",
+                y="Mức RescueTime",
+                orientation="h",
+                color="Mức RescueTime",
+                color_discrete_map=LEVEL_COLORS,
+                title="Phân Bổ 5 Mức Hiệu Suất RescueTime (+2 đến -2)",
+            )
+            fig_lvls.update_layout(height=275, margin=dict(t=40, b=10, l=10, r=10), showlegend=False)
+            st.plotly_chart(fig_lvls, use_container_width=True)
+
+        # 4. TOP APPLICATIONS & WEBSITES TABLE
+        st.subheader("🏆 Top Ứng Dụng & Trang Web Thực Tế Hôm Nay")
+        top_list = today["top_activities"]
+        if top_list:
+            top_df = pd.DataFrame(
+                [
+                    {
+                        "Ứng dụng / Website": item["name"],
+                        "Nguồn App": item["app_name"],
+                        "Danh mục": item["category"],
+                        "Điểm RescueTime": item["level_label"],
+                        "Thời lượng": fmt_duration(item["duration_sec"]),
+                        "Tỷ trọng (%)": item["share_pct"],
+                    }
+                    for item in top_list
+                ]
+            )
+            st.dataframe(top_df, use_container_width=True, hide_index=True)
+        else:
+            st.caption("Chưa có ứng dụng nào được ghi nhận trong ngày hôm nay.")
+
+    _live_panel()
+
+    # Inline Rule Customizer outside the 2s auto-refresh fragment so typing isn't interrupted!
+    with st.expander("⚙️ Tuỳ Chỉnh Điểm Hiệu Suất Ứng Dụng / Website (-2 đến +2 Như RescueTime)"):
+        rc1, rc2, rc3, rc4 = st.columns([1.6, 1.2, 1.2, 0.9])
+        pat_in = rc1.text_input("Tên App hoặc Domain (ví dụ: `reddit.com`, `Slack`, `Preview`)", value="")
+        lvl_in = rc2.selectbox(
+            "Mức RescueTime",
+            options=[2, 1, 0, -1, -2],
+            format_func=lambda v: LEVEL_LABELS[v],
+            index=1,
+        )
+        cat_in = rc3.selectbox("Danh mục", options=list(VALID_CATEGORIES), index=2)
+        if rc4.button("💾 Lưu Quy Tắc", use_container_width=True) and pat_in.strip():
+            try:
+                r = requests.post(
+                    f"{backend_url}/api/v1/rules/override",
+                    json={
+                        "user_id": "local_user",
+                        "pattern": pat_in.strip(),
+                        "productivity_level": int(lvl_in),
+                        "category": cat_in,
+                    },
+                    timeout=2.5,
+                )
+                if r.ok:
+                    st.success(f"Đã cập nhật `{pat_in.strip()}` → **{LEVEL_LABELS[int(lvl_in)]}**!")
+            except requests.RequestException:
+                st.error("Backend hiện đang ngoại tuyến.")
 
 
-def render_focus_room_and_sources_tab(
+# -----------------------------------------------------------------------------
+# Tab 2: OpenAI Smart Coach & Deep Analytics (GitHub + Calendar + Live Events)
+# -----------------------------------------------------------------------------
+def render_openai_coach_tab(
     effective_api_key: str,
     openai_model: str,
     backend_url: str,
-) -> None:
-    """Render Tab 1: Live Browser Focus Room + 1-Click GitHub Sync + ICS/CSV Upload."""
-    st.subheader("⏱️ Phòng Học Trực Tuyến Ngay Trên Trình Duyệt (Zero-Install Web Focus Room)")
-    st.caption(
-        "Sử dụng chuẩn W3C `Page Visibility API` (`visibilitychange` & `blur`/`focus`) để tự động đếm "
-        "thời gian tập trung thực tế và số lần bạn chuyển sang tab khác ngay trên Chrome / Safari / Edge."
-    )
-
-    cfg_c1, cfg_c2, cfg_c3 = st.columns([2.0, 1.0, 1.0])
-    live_title = cfg_c1.text_input(
-        "Tên đầu việc đang tập trung",
-        value="Thiết kế Hệ thống Web & Giải thuật",
-    )
-    live_cat = cfg_c2.selectbox(
-        "Danh mục dự kiến",
-        options=list(CATEGORY_COLORS.keys()),
-        index=1,
-    )
-    live_target_min = cfg_c3.number_input(
-        "Thời lượng mục tiêu (phút)",
-        min_value=5,
-        max_value=180,
-        value=25,
-        step=5,
-    )
-
-    components.html(
-        build_focus_room_html(
-            task_title=live_title,
-            category=live_cat,
-            target_minutes=int(live_target_min),
-            backend_url=backend_url,
-        ),
-        height=305,
-    )
-
-    with st.expander("➕ Ghi nhận nhanh phiên học Web vừa hoàn thành vào Bảng phân tích", expanded=True):
-        f1, f2, f3, f4 = st.columns([1.2, 1.0, 1.0, 1.1])
-        rec_active_min = f1.number_input("Số phút tập trung thực tế", min_value=1, max_value=300, value=25)
-        rec_hidden_min = f2.number_input("Số phút khuất tab (Idle)", min_value=0, max_value=120, value=0)
-        rec_switches = f3.number_input("Số lần rời tab", min_value=0, max_value=100, value=1)
-        rec_passive = f4.checkbox("Đọc PDF / Xem bài giảng", value=False)
-
-        if st.button("✅ Ghi nhận phiên học vừa hoàn thành", use_container_width=True):
-            coach = OpenAIStudyCoach(api_key=effective_api_key, model=openai_model)
-            auto_cat = coach.classify_activity(live_title)["category"]
-            chosen_cat = live_cat if live_cat != "Other" else auto_cat
-            norm_ev = normalize_web_focus_session(
-                {
-                    "task_title": sanitize_text(live_title),
-                    "category": chosen_cat,
-                    "active_duration_sec": float(rec_active_min) * 60.0,
-                    "hidden_duration_sec": float(rec_hidden_min) * 60.0,
-                    "tab_switches": int(rec_switches),
-                    "is_passive_reading": rec_passive,
-                    "end_ts": datetime.now(timezone.utc).isoformat(),
-                }
-            )
-            added = append_deduplicated_events([norm_ev], backend_url=backend_url)
-            if added:
-                st.success(f"Đã lưu phiên học **{live_title}** ({chosen_cat}) vào phiên Web hiện tại!")
-            else:
-                st.info("Phiên học này đã tồn tại (được chống trùng bởi `idempotency_key`).")
-
-    st.divider()
-    col_gh, col_up = st.columns(2)
-
-    with col_gh:
-        st.markdown("### 🐙 Đồng Bộ Hoạt Động Lập Trình Thực Từ GitHub Web API")
-        gh_user = st.text_input(
-            "Nhập GitHub Username công khai (ví dụ: `hungdata` hoặc tài khoản của bạn)",
-            placeholder="hungdata",
-        )
-        if st.button("🔄 Đồng bộ sự kiện Coding thật từ GitHub", use_container_width=True):
-            if not gh_user.strip():
-                st.warning("Vui lòng nhập GitHub Username trước khi đồng bộ.")
-            else:
-                with st.spinner(f"Đang tải sự kiện thực từ api.github.com/users/{gh_user.strip()}..."):
-                    gh_events = fetch_github_coding_events(gh_user.strip())
-                if not gh_events:
-                    st.info(
-                        f"Không tìm thấy Push/PR công khai gần đây cho `{gh_user.strip()}` "
-                        "(hoặc chạm giới hạn rate-limit GitHub API). Tuyệt đối không sinh dữ liệu giả."
-                    )
-                else:
-                    added = append_deduplicated_events(gh_events, backend_url=backend_url)
-                    st.success(
-                        f"Đã nạp **{len(gh_events)}** sự kiện GitHub thực tế (**+{added}** sự kiện mới)!"
-                    )
-
-    with col_up:
-        st.markdown("### 📅 Tải Lên Lịch Học Thực Tế (`.ics` Google Calendar / `.csv`)")
-        uploaded = st.file_uploader(
-            "Chọn file `.ics` xuất từ Google Calendar hoặc `.csv` nhật ký học tập",
-            type=["ics", "csv"],
-        )
-        if uploaded is not None:
-            raw_text = uploaded.getvalue().decode("utf-8", errors="ignore")
-            parsed = (
-                parse_calendar_ics(raw_text)
-                if uploaded.name.lower().endswith(".ics")
-                else parse_study_csv(raw_text)
-            )
-            if parsed:
-                added = append_deduplicated_events(parsed, backend_url=backend_url)
-                st.success(f"Đã phân tích **{len(parsed)}** bản ghi thực tế (**+{added}** sự kiện mới)!")
-            else:
-                st.warning("File chưa có sự kiện hợp lệ theo chuẩn `.ics` (`VEVENT`) hoặc `.csv`.")
-
-
-def render_analytics_and_openai_tab(
-    effective_api_key: str,
-    openai_model: str,
     daily_goal_hours: float,
 ) -> None:
-    """Render Tab 2: Real Web Behavioral Analytics & Personalized OpenAI Study Coach."""
-    events: list[dict[str, Any]] = st.session_state["web_events"]
-    if not events:
-        st.info(
-            "**Chưa có phiên học nào trong phiên trình duyệt hiện tại (Strict Real-Data Policy):** "
-            "Hãy sang **Tab 1 (Phòng Học Trực Tuyến)** để ghi nhận 1 phiên học, đồng bộ GitHub Username thật, "
-            "hoặc tải lên lịch học `.ics`/`.csv` để mở khoá toàn bộ biểu đồ và Cố vấn OpenAI!"
+    st.subheader("🤖 Cố Vấn Hiệu Suất OpenAI (`gpt-4o-mini`) & Đồng Bộ Đa Nguồn")
+
+    live_status = fetch_live_status(backend_url, daily_goal_hours)
+    live_top = live_status["today"]["top_activities"] if live_status else []
+
+    col_gh, col_up = st.columns(2)
+    with col_gh:
+        gh_user = st.text_input("🐙 Đồng bộ thêm sự kiện Coding thật từ GitHub Username", placeholder="hungdata")
+        if st.button("🔄 Nạp GitHub Public Events", use_container_width=True) and gh_user.strip():
+            gh_evs = fetch_github_coding_events(gh_user.strip())
+            if gh_evs:
+                st.session_state["web_events"] = clean_web_events(
+                    st.session_state["web_events"] + gh_evs, tz_name=DEFAULT_TIMEZONE
+                )
+                st.success(f"Đã nạp {len(gh_evs)} sự kiện GitHub thực tế!")
+            else:
+                st.info("Không tìm thấy sự kiện Push/PR công khai mới.")
+
+    with col_up:
+        uploaded = st.file_uploader("📅 Hoặc tải lên lịch học `.ics` / `.csv`", type=["ics", "csv"])
+        if uploaded is not None:
+            raw_txt = uploaded.getvalue().decode("utf-8", errors="ignore")
+            parsed = (
+                parse_calendar_ics(raw_txt)
+                if uploaded.name.lower().endswith(".ics")
+                else parse_study_csv(raw_txt)
+            )
+            if parsed:
+                st.session_state["web_events"] = clean_web_events(
+                    st.session_state["web_events"] + parsed, tz_name=DEFAULT_TIMEZONE
+                )
+                st.success(f"Đã nạp {len(parsed)} sự kiện lịch học!")
+
+    combined_sessions: list[dict[str, Any]] = list(st.session_state["web_events"])
+    for item in live_top:
+        combined_sessions.append(
+            {
+                "app_name": item["app_name"],
+                "title": item["name"],
+                "category": item["category"],
+                "productivity_level": item["productivity_level"],
+                "duration_sec": item["duration_sec"],
+                "start_ts": datetime.now(timezone.utc).isoformat(),
+                "tab_switches": 0,
+            }
         )
+
+    if not combined_sessions:
+        st.info("Hãy bật `desktop_agent` / `browser_extension` hoặc đồng bộ GitHub / Web Focus Room để phân tích.")
         return
 
-    fused = merge_web_intervals(events)
-    summary = summarize_web_behavior(events, tz_name=DEFAULT_TIMEZONE)
-    prod_events = [e for e in events if e.get("category") in ("Coding", "Education", "Productivity")]
-    avg_sess_min = (
-        (sum(float(e["duration_sec"]) for e in prod_events) / 60.0 / len(prod_events))
-        if prod_events
-        else 0.0
-    )
-
+    pulse_res = calculate_productivity_pulse(combined_sessions)
+    summary = summarize_web_behavior(combined_sessions, tz_name=DEFAULT_TIMEZONE)
     score_res = calculate_focus_score(
-        study_hours=summary["study_hours"],
+        study_hours=pulse_res["focus_work_sec"] / 3600.0,
         study_goal_hours=daily_goal_hours,
-        avg_session_min=avg_sess_min,
-        social_media_hours=summary["social_media_hours"],
+        avg_session_min=45.0,
+        social_media_hours=pulse_res["distracting_sec"] / 3600.0,
         tab_switches=summary["tab_switches"],
-        completed_goals=1 if summary["study_hours"] >= daily_goal_hours else 0,
-        total_goals=1,
     )
 
-    k1, k2, k3, k4 = st.columns(4)
-    k1.metric(
-        "Giờ Học & Code Thực Tế",
-        f"{summary['study_hours']:.2f} giờ",
-        delta=f"Mục tiêu: {daily_goal_hours:.1f}h",
-    )
-    k2.metric(
-        "Web Focus Score",
-        f"{score_res.total_score:.1f} / 100",
-        delta=score_res.band_label,
-    )
-    k3.metric(
-        "Khung Giờ Vàng",
-        summary["peak_window"],
-        delta=f"{summary['session_count']} sự kiện Web",
-    )
-    k4.metric(
-        "Chuyển Tab & Chồng Lấn",
-        f"{summary['tab_switches']} lần rời tab",
-        delta=f"Gộp trùng: {fused['overlap_sec'] / 60.0:.1f} phút",
-    )
-
-    c_left, c_right = st.columns([1.05, 1.35])
-    df = pd.DataFrame(events)
-    df["minutes"] = df["duration_sec"].astype(float) / 60.0
-
-    with c_left:
-        st.subheader("Phân Bổ Danh Mục Hoạt Động Web")
-        cat_df = df.groupby("category", as_index=False)["minutes"].sum()
-        fig_pie = px.pie(
-            cat_df,
-            names="category",
-            values="minutes",
-            hole=0.52,
-            color="category",
-            color_discrete_map=CATEGORY_COLORS,
+    heatmap = build_7x24_study_heatmap(combined_sessions, tz_name=DEFAULT_TIMEZONE)
+    fig_heat = go.Figure(
+        go.Heatmap(
+            z=heatmap,
+            x=[f"{h:02d}h" for h in range(24)],
+            y=["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"],
+            colorscale="YlGnBu",
+            colorbar=dict(title="Phút"),
         )
-        fig_pie.update_layout(height=320, margin=dict(t=20, b=20, l=10, r=10), showlegend=False)
-        fig_pie.update_traces(textinfo="percent+label")
-        st.plotly_chart(fig_pie, use_container_width=True)
+    )
+    fig_heat.update_layout(title="Bản Đồ Nhiệt Học Tập & Lập Trình (7 Ngày × 24 Giờ)", height=290, margin=dict(t=40, b=15))
+    st.plotly_chart(fig_heat, use_container_width=True)
 
-    with c_right:
-        st.subheader("Bản Đồ Nhiệt Học Tập & Lập Trình Trên Web (7 × 24)")
-        heatmap = build_7x24_study_heatmap(events, tz_name=DEFAULT_TIMEZONE)
-        fig_heat = go.Figure(
-            go.Heatmap(
-                z=heatmap,
-                x=[f"{h:02d}h" for h in range(24)],
-                y=["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"],
-                colorscale="YlGnBu",
-                colorbar=dict(title="Phút"),
-            )
-        )
-        fig_heat.update_layout(height=320, margin=dict(t=20, b=20, l=10, r=10))
-        st.plotly_chart(fig_heat, use_container_width=True)
-
-    st.divider()
-    st.subheader("🤖 Cố Vấn Học Tập Cá Nhân Hóa Bằng OpenAI (`gpt-4o-mini`)")
     if st.button("✨ Phân Tích Cá Nhân Hóa Bằng OpenAI", type="primary", use_container_width=True):
-        with st.spinner("Đang ẩn danh hoá PII và tổng hợp khuyến nghị từ dữ liệu thực tế..."):
+        with st.spinner("Đang lọc PII và gửi tóm tắt RescueTime tới OpenAI..."):
             st.session_state["last_ai_insight"] = generate_non_causal_insights(
-                metrics_summary={**summary, "study_goal_hours": daily_goal_hours},
+                metrics_summary={
+                    "study_hours": round(pulse_res["focus_work_sec"] / 3600.0, 2),
+                    "study_goal_hours": daily_goal_hours,
+                    "productivity_pulse": pulse_res["pulse_score"],
+                    "tab_switches": summary["tab_switches"],
+                    "peak_window": summary["peak_window"],
+                },
                 focus_breakdown=score_res.to_dict(),
-                sessions=events,
+                sessions=combined_sessions,
                 api_key=effective_api_key,
                 model=openai_model,
             )
 
     if st.session_state["last_ai_insight"]:
         ins = st.session_state["last_ai_insight"]
-        st.success(f"**Nguồn phân tích:** `{ins['provider']}` (`{ins['model']}`)")
+        st.success(f"Nguồn cố vấn: `{ins['provider']}` (`{ins['model']}`)")
         st.markdown(ins["insight_markdown"])
 
-    with st.expander("Xem danh sách sự kiện Web thực tế đã qua làm sạch & gộp khoảng"):
-        show_cols = ["start_ts", "source", "category", "title", "minutes", "tab_switches"]
-        st.dataframe(df[show_cols].sort_values("start_ts", ascending=False), use_container_width=True)
 
-
-def render_focus_score_simulator_tab() -> None:
-    """Render Tab 3: Interactive 35/30/20/15 Focus Score Mathematical Explorer."""
-    st.warning(
-        "🧮 **Trình Mô Phỏng Công Thức Toán Học (Mathematical Formula Explorer):** "
-        "Dùng để khảo sát độ nhạy của công thức **Focus Score (35% / 30% / 20% / 15%)** — "
-        "mọi thông số do bạn kéo thanh trượt, tách biệt hoàn toàn với dữ liệu phiên học thực."
+# -----------------------------------------------------------------------------
+# Tab 3: Web Focus Room & 35/30/20/15 Simulator
+# -----------------------------------------------------------------------------
+def render_focus_room_and_simulator_tab(backend_url: str) -> None:
+    st.subheader("⏱️ Phòng Học Trực Tuyến Trên Trình Duyệt (W3C Page Visibility API)")
+    c1, c2 = st.columns([2.2, 1.0])
+    task_name = c1.text_input("Đầu việc cần tập trung", value="Giải thuật & Thiết kế Hệ thống")
+    target_m = c2.number_input("Thời lượng Pomodoro (phút)", min_value=5, max_value=180, value=25, step=5)
+    components.html(
+        build_focus_room_html(
+            task_title=task_name,
+            category="Coding",
+            target_minutes=int(target_m),
+            backend_url=backend_url,
+        ),
+        height=300,
     )
-    st.latex(
-        r"\text{FocusScore} = w_1 S_{\text{study}} + w_2 S_{\text{continuity}} "
-        r"+ w_3 S_{\text{discipline}} + w_4 S_{\text{goals}} \in [0, 100]"
-    )
+    if st.button("➕ Lưu nhanh phiên 25 phút vào danh sách phân tích"):
+        ev = normalize_web_focus_session(
+            {
+                "task_title": sanitize_text(task_name),
+                "category": "Coding",
+                "active_duration_sec": float(target_m) * 60.0,
+            }
+        )
+        st.session_state["web_events"] = clean_web_events(st.session_state["web_events"] + [ev])
+        st.success("Đã ghi nhận phiên học!")
 
-    c1, c2 = st.columns([1.2, 1.0])
-    with c1:
-        sim_study = st.slider("Giờ học & code trên Web (giờ)", 0.0, 14.0, 4.5, 0.25)
-        sim_goal = st.slider("Mục tiêu giờ học ngày (giờ)", 0.5, 12.0, 5.0, 0.5)
-        sim_sess = st.slider("Thời lượng TB mỗi phiên không rời tab (phút)", 5, 120, 45, 5)
-        sim_social = st.slider("Giờ mở tab mạng xã hội / giải trí (giờ)", 0.0, 8.0, 0.75, 0.25)
-        sim_switches = st.slider("Tổng số lần chuyển tab gây xao nhãng (lần)", 0, 40, 4, 1)
-    with c2:
+    st.divider()
+    st.subheader("🧮 Mô Phỏng Toán Học Focus Score (35% / 30% / 20% / 15%)")
+    s1, s2 = st.columns(2)
+    with s1:
+        sim_study = st.slider("Giờ Focus Work thực tế (giờ)", 0.0, 12.0, 4.5, 0.25)
+        sim_goal = st.slider("Mục tiêu ngày (giờ)", 0.5, 12.0, 5.0, 0.5)
+        sim_sess = st.slider("Phiên tập trung liên tục TB (phút)", 5, 120, 45, 5)
+        sim_switches = st.slider("Số lần chuyển ngữ cảnh / mở MXH", 0, 40, 4, 1)
+    with s2:
         w1 = st.slider("w1 — Đạt mục tiêu giờ học (%)", 0, 100, 35, 5)
-        w2 = st.slider("w2 — Độ liền mạch phiên tập trung (%)", 0, 100, 30, 5)
-        w3 = st.slider("w3 — Kỷ luật hạn chế chuyển tab (%)", 0, 100, 20, 5)
-        w4 = st.slider("w4 — Hoàn thành mục tiêu ngày (%)", 0, 100, 15, 5)
+        w2 = st.slider("w2 — Độ liền mạch Deep Work (%)", 0, 100, 30, 5)
+        w3 = st.slider("w3 — Kỷ luật chống xao nhãng (%)", 0, 100, 20, 5)
+        w4 = st.slider("w4 — Hoàn thành đầu việc (%)", 0, 100, 15, 5)
 
-    sim_res = calculate_focus_score(
+    sim = calculate_focus_score(
         study_hours=sim_study,
         study_goal_hours=sim_goal,
         avg_session_min=float(sim_sess),
-        social_media_hours=sim_social,
+        social_media_hours=0.5,
         tab_switches=sim_switches,
-        completed_goals=3,
-        total_goals=4,
         weights=(w1 / 100.0, w2 / 100.0, w3 / 100.0, w4 / 100.0),
     )
-
-    g_col, curve_col = st.columns([1.0, 1.25])
-    with g_col:
-        fig_gauge = go.Figure(
-            go.Indicator(
-                mode="gauge+number",
-                value=sim_res.total_score,
-                title={"text": f"Focus Score — {sim_res.band_label}"},
-                gauge={
-                    "axis": {"range": [0, 100]},
-                    "bar": {"color": "#2563EB"},
-                    "steps": [
-                        {"range": [0, 50], "color": "#FEE2E2"},
-                        {"range": [50, 70], "color": "#FEF3C7"},
-                        {"range": [70, 85], "color": "#DBEAFE"},
-                        {"range": [85, 100], "color": "#D1FAE5"},
-                    ],
-                },
-            )
-        )
-        fig_gauge.update_layout(height=290, margin=dict(t=40, b=10, l=20, r=20))
-        st.plotly_chart(fig_gauge, use_container_width=True)
-
-    with curve_col:
-        xs = list(range(0, 31, 2))
-        ys = [
-            calculate_focus_score(
-                study_hours=sim_study,
-                study_goal_hours=sim_goal,
-                avg_session_min=float(sim_sess),
-                social_media_hours=sim_social,
-                tab_switches=val,
-                completed_goals=3,
-                total_goals=4,
-                weights=(w1 / 100.0, w2 / 100.0, w3 / 100.0, w4 / 100.0),
-            ).total_score
-            for val in xs
-        ]
-        fig_line = px.line(
-            pd.DataFrame({"Số lần rời tab": xs, "Focus Score": ys}),
-            x="Số lần rời tab",
-            y="Focus Score",
-            markers=True,
-            title="Đường cong suy giảm điểm số khi chuyển tab liên tục",
-        )
-        fig_line.update_yaxes(range=[0, 105])
-        fig_line.update_layout(height=290, margin=dict(t=40, b=10, l=10, r=10))
-        st.plotly_chart(fig_line, use_container_width=True)
+    st.metric("Điểm Focus Score Mô Phỏng", f"{sim.total_score:.1f} / 100", delta=sim.band_label)
 
 
-def render_cloud_deploy_and_privacy_tab() -> None:
-    """Render Tab 4: 3-Click Free Website Deployment Guide & Live PII Scrubber."""
-    st.subheader("🌐 Đưa LifeAnalytics Lên Website Công Khai Miễn Phí (0 VNĐ — Giấu Kín OpenAI Key)")
-    d1, d2 = st.columns(2)
-    with d1:
-        st.markdown("#### Cách 1: Streamlit Community Cloud (`share.streamlit.io` — Khuyên dùng, 2 phút)")
+# -----------------------------------------------------------------------------
+# Tab 4: Install Chrome Extension, Desktop Agent & Free Cloud Deploy
+# -----------------------------------------------------------------------------
+def render_setup_and_deploy_tab() -> None:
+    c1, c2 = st.columns(2)
+    with c1:
+        st.markdown("### 🧩 1. Cài Chrome / Edge / Brave Extension (30 giây)")
         st.markdown(
-            "1. Đẩy mã nguồn lên GitHub (`https://github.com/hungdata/LifeAnalytics`).\n"
-            "2. Đăng nhập `https://share.streamlit.io` → Nhấn **Create app**.\n"
-            "3. Chọn Repo `hungdata/LifeAnalytics`, Branch `main`, Main file path: `dashboard/streamlit_app.py`.\n"
-            "4. Mở **Advanced settings → Secrets**, dán biến môi trường phía server (không bao giờ lộ trên GitHub):"
+            "1. Mở trình duyệt và truy cập `chrome://extensions`.\n"
+            "2. Bật công tắc **Developer mode** ở góc phải trên cùng.\n"
+            "3. Nhấn **Load unpacked** → Chọn thư mục `browser_extension/` trong dự án này.\n"
+            "4. Mở popup **⚡ LifeAnalytics AI** trên thanh công cụ để xem `Productivity Pulse` trực tiếp "
+            "và bật khiên **FocusTime** tự động chặn Facebook / TikTok / Netflix!"
         )
-        st.code('OPENAI_API_KEY = "nhap-khoa-openai-cua-ban-tai-day"\nOPENAI_MODEL = "gpt-4o-mini"', language="toml")
-    with d2:
-        st.markdown("#### Cách 2: Render Cloud Blueprint (`render.yaml` — Full Web + FastAPI)")
-        st.markdown(
-            "1. Kho mã nguồn đã tích hợp sẵn file `render.yaml` ở thư mục gốc.\n"
-            "2. Vào `https://dashboard.render.com` → **New → Blueprint** → Kết nối repo `LifeAnalytics`.\n"
-            "3. Điền `OPENAI_API_KEY` vào ô biến môi trường bảo mật (`sync: false`) trên giao diện Render.\n"
-            "4. Hệ thống tự động cấp tên miền HTTPS công khai `https://lifeanalytics-web.onrender.com`!"
+        st.markdown("### 🖥️ 2. Chạy macOS Background Agent (Không cần quyền Accessibility)")
+        st.code(
+            "PYTHONPATH=. uvicorn backend.app.main:app --port 8000\n"
+            "PYTHONPATH=. python3 -m desktop_agent.rescuetime_agent --interval 2.0",
+            language="bash",
         )
 
-    st.divider()
-    st.subheader("🛡️ Kiểm Thử Bộ Lọc Bảo Mật PII Trước Khi Gửi Lên OpenAI / Cloud DB")
-    raw_sample = st.text_input(
-        "Nhập thử URL bài học hoặc ghi chú có chứa email / OAuth token:",
-        value="Ôn bài https://coursera.org/learn/nlp?access_token=mysecret999&module=3 cùng sv@hust.edu.vn",
-    )
-    st.markdown("**Chuỗi an toàn sau khi qua `sanitize_text()`:**")
-    st.code(sanitize_text(raw_sample), language="text")
+    with c2:
+        st.markdown("### ☁️ 3. Deploy Website Công Khai Miễn Phí (Giấu Kín OpenAI Key)")
+        st.markdown(
+            "- **Streamlit Cloud (`share.streamlit.io`)**: Chọn file chính `dashboard/streamlit_app.py`, "
+            "vào **Advanced settings → Secrets** dán `OPENAI_API_KEY` để mọi người truy cập đều dùng được AI Coach.\n"
+            "- **Render Blueprint (`render.yaml`)**: Kết nối repo GitHub, điền `OPENAI_API_KEY` vào biến bảo mật phía server."
+        )
+        st.markdown("### 🛡️ 4. Kiểm Thử Bộ Lọc Ẩn Danh PII & Khoá Bí Mật")
+        sample = st.text_input(
+            "Chuỗi kiểm thử:",
+            value="https://github.com/login/oauth?access_token=gho_secret999 user@university.edu.vn",
+        )
+        st.code(sanitize_text(sample), language="text")
 
 
 def main() -> None:
     st.set_page_config(
-        page_title="LifeAnalytics Web — Understand Your Life Through Data",
-        page_icon="🌐",
+        page_title="LifeAnalytics — RescueTime AI & Productivity Pulse",
+        page_icon="⚡",
         layout="wide",
     )
-    init_web_state()
+    init_state()
 
-    st.title("🌐 LifeAnalytics — Pure-Web Personal Data Intelligence & OpenAI Coach")
+    st.title("⚡ LifeAnalytics — RescueTime AI, Live Tracking & FocusTime")
     st.caption(
-        "100% Trực tuyến trên Trình duyệt · Không cần cài App Điện thoại hay Phần mềm Máy tính · Tích hợp OpenAI API"
+        "Theo dõi thời gian thực từng 2 giây (macOS Agent + Chrome Extension MV3) · "
+        "Productivity Pulse (-2..+2) · Chặn MXH FocusTime · Cố vấn OpenAI gpt-4o-mini"
     )
 
     server_key = resolve_server_openai_key()
     with st.sidebar:
-        st.header("🔑 Cấu Hình OpenAI & Mục Tiêu")
-        if server_key:
-            st.success("🟢 OpenAI API: Đã cấu hình sẵn trên Server")
-        else:
-            st.info("⚪ Server chưa đặt sẵn `OPENAI_API_KEY` (có thể nhập tạm bên dưới)")
-
-        user_key_input = st.text_input(
-            "🔑 OpenAI API Key (gpt-4o-mini)",
-            value="",
-            type="password",
-            help="Chỉ lưu trong RAM phiên trình duyệt hiện tại của bạn; không bao giờ ghi xuống mã nguồn.",
-        ).strip()
-        openai_model = st.selectbox(
-            "Mô hình OpenAI",
-            options=[DEFAULT_OPENAI_MODEL, "gpt-4o"],
-            index=0,
-        )
-        daily_goal_hours = st.slider("Mục tiêu Học & Code mỗi ngày (giờ)", 1.0, 12.0, 4.0, 0.5)
-        backend_url = st.text_input("FastAPI Cloud/Local URL (Tuỳ chọn)", value=DEFAULT_BACKEND_URL).rstrip("/")
+        st.header("⚙️ Điều Khiển RescueTime AI")
+        backend_url = st.text_input("FastAPI Live Server URL", value=DEFAULT_BACKEND_URL).rstrip("/")
+        daily_goal_hours = st.slider("Mục tiêu Focus Work mỗi ngày (giờ)", 1.0, 12.0, 4.0, 0.5)
 
         st.divider()
-        st.caption(f"Số sự kiện Web trong phiên: **{len(st.session_state['web_events'])}**")
+        if server_key:
+            st.success("🟢 OpenAI Key: Đã cấu hình sẵn trên Server")
+        user_key = st.text_input("🔑 OpenAI API Key (gpt-4o-mini)", value="", type="password").strip()
+        openai_model = st.selectbox("Mô hình OpenAI", options=[DEFAULT_OPENAI_MODEL, "gpt-4o"], index=0)
 
-    effective_key = user_key_input or server_key
+    effective_key = user_key or server_key
 
     t1, t2, t3, t4 = st.tabs(
         [
-            "⏱️ Phòng Học Trực Tuyến (Web Focus Room)",
-            "📊 Phân Tích Hành Vi & Cố Vấn OpenAI (AI Coach)",
-            "🧮 Mô Phỏng Công Thức Focus Score (35/30/20/15)",
-            "🌐 Deploy Lên Website Miễn Phí & Bảo Mật PII",
+            "🔴 RescueTime Live Dashboard & Productivity Pulse",
+            "🤖 OpenAI Smart Coach & Deep Analytics",
+            "⏱️ Web Focus Room & Simulator",
+            "🧩 Cài Chrome Extension, Desktop Agent & Deploy Cloud",
         ]
     )
 
     with t1:
-        render_focus_room_and_sources_tab(
+        render_rescuetime_live_tab(backend_url=backend_url, daily_goal_hours=daily_goal_hours)
+    with t2:
+        render_openai_coach_tab(
             effective_api_key=effective_key,
             openai_model=openai_model,
             backend_url=backend_url,
-        )
-    with t2:
-        render_analytics_and_openai_tab(
-            effective_api_key=effective_key,
-            openai_model=openai_model,
             daily_goal_hours=daily_goal_hours,
         )
     with t3:
-        render_focus_score_simulator_tab()
+        render_focus_room_and_simulator_tab(backend_url=backend_url)
     with t4:
-        render_cloud_deploy_and_privacy_tab()
+        render_setup_and_deploy_tab()
 
 
 if __name__ == "__main__":

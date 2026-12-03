@@ -1,12 +1,12 @@
 """
-Mathematical Focus Score (0–100) Calculator for LifeAnalytics Pure-Web Edition.
+RescueTime Productivity Pulse (0–100) & Mathematical Focus Score (35/30/20/15) Engine.
 
-Weights (default 35% / 30% / 20% / 15%):
-- 35%: Study/Coding Goal Achievement Ratio (`S_study`)
-- 30%: Deep Focus Session Continuity (`S_continuity`, benchmark 50 min uninterrupted)
-- 20%: Browser Tab-Switch & Distraction Discipline (`S_discipline`)
-- 15%: Daily Goal Completion Rate (`S_goals`)
-Zero heavy ML dependencies — pure Python + NumPy.
+1. `calculate_productivity_pulse(events)`:
+   Maps RescueTime's 5-level scale (`+2`->1.0, `+1`->0.75, `0`->0.50, `-1`->0.25, `-2`->0.0)
+   weighted by active duration into `pulse_score` in `[0, 100]`, plus exact 5-level breakdown.
+2. `calculate_focus_score(...)`:
+   4-pillar behavioral Focus Score (35% Goal Ratio, 30% Session Continuity,
+   20% Context-Switch Discipline, 15% Daily Goal Completion).
 """
 
 from __future__ import annotations
@@ -15,6 +15,8 @@ from dataclasses import asdict, dataclass
 from typing import Any
 
 import numpy as np
+
+from ml_engine.openai_service import LEVEL_WEIGHTS, classify_rescuetime_activity
 
 
 @dataclass
@@ -33,6 +35,64 @@ class FocusScoreResult:
         return asdict(self)
 
 
+def calculate_productivity_pulse(events: list[dict[str, Any]]) -> dict[str, Any]:
+    """
+    Compute RescueTime `Productivity Pulse (0–100)` and 5-level time breakdown.
+    Updates smoothly from the very first second of activity (zero 5-minute lag).
+    """
+    buckets: dict[int, float] = {2: 0.0, 1: 0.0, 0: 0.0, -1: 0.0, -2: 0.0}
+
+    for ev in events:
+        dur = max(0.0, float(ev.get("duration_sec", 0.0)))
+        if dur <= 0.0:
+            continue
+        if "productivity_level" in ev and ev["productivity_level"] is not None:
+            lvl = max(-2, min(2, int(ev["productivity_level"])))
+        else:
+            inferred = classify_rescuetime_activity(
+                app_name=str(ev.get("app_name", "")),
+                domain=str(ev.get("domain", "")),
+                title=str(ev.get("title", "")),
+            )
+            lvl = int(inferred["productivity_level"])
+        buckets[lvl] += dur
+
+    total_sec = sum(buckets.values())
+    if total_sec <= 0.0:
+        pulse = 0.0
+    else:
+        weighted_sum = sum(sec * LEVEL_WEIGHTS[lvl] for lvl, sec in buckets.items())
+        pulse = round((weighted_sum / total_sec) * 100.0, 1)
+
+    focus_work_sec = buckets[2] + buckets[1]
+    distracting_sec = buckets[-1] + buckets[-2]
+
+    if total_sec <= 0.0:
+        pulse_band = "Chưa ghi nhận"
+    elif pulse >= 75.0:
+        pulse_band = "Very Productive"
+    elif pulse >= 60.0:
+        pulse_band = "Productive"
+    elif pulse >= 45.0:
+        pulse_band = "Neutral"
+    else:
+        pulse_band = "Distracted"
+
+    return {
+        "pulse_score": float(np.clip(pulse, 0.0, 100.0)),
+        "pulse_band": pulse_band,
+        "total_active_sec": round(total_sec, 1),
+        "focus_work_sec": round(focus_work_sec, 1),
+        "neutral_sec": round(buckets[0], 1),
+        "distracting_sec": round(distracting_sec, 1),
+        "level_plus_2_sec": round(buckets[2], 1),
+        "level_plus_1_sec": round(buckets[1], 1),
+        "level_0_sec": round(buckets[0], 1),
+        "level_minus_1_sec": round(buckets[-1], 1),
+        "level_minus_2_sec": round(buckets[-2], 1),
+    }
+
+
 def calculate_focus_score(
     study_hours: float,
     study_goal_hours: float = 4.0,
@@ -44,7 +104,7 @@ def calculate_focus_score(
     weights: tuple[float, float, float, float] = (0.35, 0.30, 0.20, 0.15),
     target_session_min: float = 50.0,
 ) -> FocusScoreResult:
-    """Compute bounded Focus Score in `[0, 100]` from Web session metrics."""
+    """Compute bounded Focus Score in `[0, 100]` from RescueTime / Web session metrics."""
     w_arr = np.maximum(np.asarray(weights, dtype=float), 0.0)
     w_sum = float(w_arr.sum())
     if w_sum <= 0.0:

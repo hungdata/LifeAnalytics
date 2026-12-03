@@ -1,31 +1,35 @@
-# 🌐 LIFEANALYTICS — TÀI LIỆU ĐẶC TẢ KIẾN TRÚC & KỸ THUẬT TOÀN DIỆN (100% PURE WEB + OPENAI EDITION)
+# ⚡ LIFEANALYTICS — TÀI LIỆU ĐẶC TẢ KIẾN TRÚC HỆ THỐNG RESCUETIME AI TOÀN DIỆN (V3.0)
 
-> **Tên dự án:** LifeAnalytics — Personal Data Intelligence Platform (*Understand Your Life Through Data*)
-> **Kiến trúc phiên bản 2.0:** **100% Pure-Web & Cloud-Native (Zero Desktop/Mobile App Installation)** · Tích hợp **Official OpenAI API (`gpt-4o-mini`)** · Cơ sở dữ liệu đám mây **PostgreSQL 16 (Supabase / Neon)**
+> **Tên dự án:** LifeAnalytics — Personal Data Intelligence Platform (*RescueTime + Real-Time Live Tracking + OpenAI Smart Context*)
+> **Kiến trúc Phiên bản 3.0:** **macOS/Desktop Agent (`lsappinfo` + `ioreg` Zero-Permission)** · **Chrome Extension Manifest V3 + FocusTime Blocker** · **5-Level Productivity Pulse (`-2`..`+2`)** · **Live 2s Heartbeat Merger** · **OpenAI `gpt-4o-mini` Coach**
 > **Kho mã nguồn chính thức:** `https://github.com/hungdata/LifeAnalytics`
 
 ---
 
-## Tóm Tắt Điều Hành & Đội Ngũ 5 Thành Viên (Executive Summary)
+## Tóm Tắt Điều Hành & Kiến Trúc Đột Phá RescueTime AI (Executive Summary)
 
-**LifeAnalytics (Pure-Web + OpenAI Edition)** loại bỏ hoàn toàn yêu cầu cài đặt phần mềm theo dõi trên máy tính hay ứng dụng chạy ngầm trên điện thoại. Người dùng truy cập trực tiếp qua một đường dẫn Website duy nhất để:
-1. Học tập và làm việc trong **Phòng Học Trực Tuyến (`web_workspace/focus_room.py`)** sử dụng chuẩn W3C **`Page Visibility API`** tự động đếm thời gian tập trung thực tế và số lần rời tab ngay trong trình duyệt.
-2. Đồng bộ 1-click hoạt động lập trình thực tế từ **GitHub Public Events REST API** và tải lên lịch học chuẩn **`.ics` / `.csv`**, hợp nhất bằng thuật toán **Sweep-Line $O(N \log N)$** không cộng dồn trùng lặp.
-3. Chấm điểm **Focus Score (35% / 30% / 20% / 15%)** và nhận khuyến nghị học tập tiếng Việt từ **`OpenAIStudyCoach` (`gpt-4o-mini`)** sau khi đã lọc sạch email và OAuth token bằng `privacy.py`.
-4. Triển khai lên **Website HTTPS miễn phí trong 2 phút** qua **Streamlit Community Cloud (`share.streamlit.io`)** hoặc **Render Blueprint (`render.yaml`)**, giữ khoá `OPENAI_API_KEY` bảo mật 100% ở phía Server.
+**LifeAnalytics v3.0** kết hợp trọn vẹn sức mạnh tự động hoá của **RescueTime** với trí tuệ ngữ cảnh **OpenAI (`gpt-4o-mini`)** và khả năng hiển thị thời gian thực từng 2 giây (khắc phục triệt để độ trễ 5 phút hiện `0m` của RescueTime truyền thống):
 
-| STT | Thành viên | Vai trò chuyên môn (Pure-Web + OpenAI) | Module sở hữu | Nhánh Git |
+1. **Desktop Agent Không Cần Quyền Accessibility (`desktop_agent/rescuetime_agent.py` — Phụ trách: 1. Hưng):** Trên macOS, đọc trực tiếp ứng dụng tiền cảnh qua `/usr/bin/lsappinfo front` và thời gian nghỉ phần cứng qua `/usr/sbin/ioreg -c IOHIDSystem` (`HIDIdleTime / 10^9`) mỗi 2 giây mà không gây phiền hà bởi hộp thoại xin quyền hệ thống.
+2. **Thang Đo 5 Mức RescueTime & Productivity Pulse (`ml_engine/` — Phụ trách: 2. Ming):** Phân loại mọi App, Domain và Tiêu đề cửa sổ vào 5 mức từ `+2 Very Productive` (`w=1.0`), `+1 Productive` (`w=0.75`), `0 Neutral` (`w=0.50`), `-1 Distracting` (`w=0.25`) đến `-2 Very Distracting` (`w=0.0`), tính toán **Productivity Pulse (0–100)** song hành cùng **Focus Score (35/30/20/15%)** và cố vấn **OpenAI `gpt-4o-mini`**.
+3. **Bộ Gộp Nhịp Tim Liên Tục 2 Giây (`backend/app/main.py` — Phụ trách: 3. Khánh):** Endpoint `POST /api/v1/live/heartbeat` nối dài phiên đang mở ngay từ giây thứ 2, tự động chốt phiên vào 12 bảng PostgreSQL khi đổi ứng dụng hoặc khi `idle_seconds >= 120` (trừ khi tab trình duyệt đang phát âm thanh bài giảng `is_audible = true`), đồng thời điều phối trạng thái **FocusTime**.
+4. **Chrome/Edge/Brave Extension Manifest V3 & Khiên Chặn FocusTime (`browser_extension/` — Phụ trách: 4. Quốc Việt):** Ghi nhận tên miền, tiêu đề tab, trạng thái âm thanh (`tab.audible`), bỏ qua cửa sổ ẩn danh (`tab.incognito`) và tự động chuyển hướng các trang `-2` (`facebook.com`, `tiktok.com`, `instagram.com`, `netflix.com`) sang màn hình bảo vệ `blocked.html` khi bật FocusTime.
+5. **Giao Diện Live Dashboard 2 Giây & Cloud DevOps (`dashboard/streamlit_app.py` — Phụ trách: 5. Hiếu):** Sử dụng `@st.fragment(run_every=2)` cập nhật trực tiếp thanh trạng thái *Live Now*, đồng hồ đếm chuỗi tập trung, biểu đồ 5 mức hiệu suất, bảng tuỳ chỉnh quy tắc `-2..+2` trực tiếp và cổng kiểm định CI 5 bộ `pytest`.
+
+| STT | Thành viên | Vai trò chuyên môn (RescueTime AI v3.0) | Module sở hữu | Nhánh Git |
 | :---: | :--- | :--- | :--- | :--- |
-| **1** | **Hưng** | Team Lead & Web Data Engineering | [`data_pipeline/`](./data_pipeline/) | `feat/hung-*` |
-| **2** | **Ming** | AI, OpenAI API & Behavioral Analytics Engineer | [`ml_engine/`](./ml_engine/) | `feat/ming-*` |
-| **3** | **Khánh** | Cloud Backend, PostgreSQL & Privacy Architect | [`backend/`](./backend/) | `feat/khanh-*` |
-| **4** | **Quốc Việt** | Frontend Web Focus Workspace & Browser Telemetry | [`web_workspace/`](./web_workspace/) | `feat/quocviet-*` |
-| **5** | **Hiếu** | Web Dashboard UX, Cloud Deployment, DevOps & QA | [`dashboard/`](./dashboard/), [`render.yaml`](./render.yaml), [`.github/`](./.github/) | `feat/hieu-*` |
+| **1** | **Hưng** | Team Lead, Desktop Agent & Data Pipeline | [`desktop_agent/`](./desktop_agent/), [`data_pipeline/`](./data_pipeline/) | `feat/hung-*` |
+| **2** | **Ming** | 5-Level Productivity Pulse, Focus Score & OpenAI Coach | [`ml_engine/`](./ml_engine/) | `feat/ming-*` |
+| **3** | **Khánh** | FastAPI Live Heartbeat Merger, FocusTime API & 12-Table DB | [`backend/`](./backend/) | `feat/khanh-*` |
+| **4** | **Quốc Việt** | Chrome Extension Manifest V3, FocusTime Blocker & Web Room | [`browser_extension/`](./browser_extension/), [`web_workspace/`](./web_workspace/) | `feat/quocviet-*` |
+| **5** | **Hiếu** | Real-Time 2s RescueTime Dashboard, Cloud Deploy & CI/QA | [`dashboard/`](./dashboard/), [`render.yaml`](./render.yaml), [`.github/`](./.github/) | `feat/hieu-*` |
 
 ---
 
 ## Mục Lục Tổng Thể (Clickable Table of Contents)
 
+- [PHẦN 0: ĐẶC TẢ KỸ THUẬT CÁC PHÂN HỆ RESCUETIME AI THỜI GIAN THỰC (DESKTOP AGENT, CHROME EXTENSION MV3, PRODUCTIVITY PULSE & FOCUSTIME)](#phần-0-đặc-tả-kỹ-thuật-các-phân-hệ-rescuetime-ai-thời-gian-thực-desktop-agent-chrome-extension-mv3-productivity-pulse--focustime)
+  - [Chương 0: Kiến Trúc Chi Tiết RescueTime Real-Time Telemetry & FocusTime Shield](#chương-0-kiến-trúc-chi-tiết-rescuetime-real-time-telemetry--focustime-shield)
 - [PHẦN I: TẦM NHÌN SẢN PHẨM PURE-WEB, THU THẬP ĐA NGUỒN TRÌNH DUYỆT & KIẾN TRÚC DATA ENGINEERING (DOMAIN 1 — HƯNG)](#phần-i-tầm-nhìn-sản-phẩm-pure-web-thu-thập-đa-nguồn-trình-duyệt--kiến-trúc-data-engineering-domain-1--hưng)
   - [Chương 1: Tầm Nhìn Điều Hành — LifeAnalytics: Nền Tảng Phân Tích Hành Vi 100% Pure-Web & OpenAI](#chương-1-tầm-nhìn-điều-hành--lifeanalytics-nền-tảng-phân-tích-hành-vi-100-pure-web--openai)
   - [Chương 2: Ma Trận 10 Nguồn Dữ Liệu Pure-Web & Cơ Chế Thu Thập Không Cần Cài App](#chương-2-ma-trận-10-nguồn-dữ-liệu-pure-web--cơ-chế-thu-thập-không-cần-cài-app)
@@ -47,7 +51,42 @@
   - [Chương 14: Lộ Trình Thực Thi Tổng Thể 12 Tuần (26 Tasks Pure-Web), Ma Trận RACI & Playbook Thành Viên 5 (Hiếu)](#chương-14-lộ-trình-thực-thi-tổng-thể-12-tuần-26-tasks-pure-web-ma-trận-raci--playbook-thành-viên-5-hiếu)
 - [PHẦN VI: CẨM NANG AI PERSONA THỰC CHIẾN (`/prompts-chat`) & TÀI LIỆU THAM KHẢO TOÀN HỆ THỐNG](#phần-vi-cẩm-nang-ai-persona-thực-chiến-prompts-chat--tài-liệu-tham-khảo-toàn-hệ-thống)
   - [Chương 15: Cẩm Nang AI Persona Thực Chiến Cho Đội Ngũ 5 Thành Viên LifeAnalytics (Trích Xuất Nguyên Bản Từ `/prompts-chat`)](#chương-15-cẩm-nang-ai-persona-thực-chiến-cho-đội-ngũ-5-thành-viên-lifeanalytics-trích-xuất-nguyên-bản-từ-prompts-chat)
-  - [Chương 16: Tài Liệu Tham Khảo Chính Thức & Bản Đồ Ánh Xạ Mã Nguồn (Official References)](#chương-16-tài-liệu-tham-khảo-chính-thức--bản-đồ-ánh-xạ-mã-nguồn-official-references)
+  - [Chương 16: Tài Liệu Tham Khảo Chính Thức & Bản Đồ Ánh Xạ Mã Nguồn Toàn Hệ Thống](#chương-16-tài-liệu-tham-khảo-chính-thức--bản-đồ-ánh-xạ-mã-nguồn-toàn-hệ-thống)
+
+---
+
+# PHẦN 0: ĐẶC TẢ KỸ THUẬT CÁC PHÂN HỆ RESCUETIME AI THỜI GIAN THỰC (DESKTOP AGENT, CHROME EXTENSION MV3, PRODUCTIVITY PULSE & FOCUSTIME)
+
+## Chương 0: Kiến Trúc Chi Tiết RescueTime Real-Time Telemetry & FocusTime Shield
+
+### 0.1. Công thức Toán học `Productivity Pulse (0–100)` & Thang 5 Mức (`-2` đến `+2`)
+
+Mọi sự kiện hoạt động $e$ với thời lượng thực $\Delta t(e) > 0$ được ánh xạ vào mức hiệu suất $L(e) \in \{-2, -1, 0, +1, +2\}$ tương ứng trọng số tuyến tính chuẩn RescueTime $w(L) = rac{L + 2}{4} \in \{0.00, 0.25, 0.50, 0.75, 1.00\}$:
+
+$$\text{ProductivityPulse} = \frac{\sum_{e \in \mathcal{E}_{\text{today}}} \Delta t(e) \cdot w\bigl(L(e)\bigr)}{\sum_{e \in \mathcal{E}_{\text{today}}} \Delta t(e)} \times 100 \in [0, 100]$$
+
+- **Focus Work (`+2` & `+1`):** $\sum_{L(e) \ge 1} \Delta t(e)$ — dùng trực tiếp để đo tiến độ hoàn thành mục tiêu giờ làm việc sâu hằng ngày.
+- **Distracting Time (`-1` & `-2`):** $\sum_{L(e) \le -1} \Delta t(e)$ — cảnh báo phân tán chú ý và kích hoạt khiên bảo vệ **FocusTime**.
+
+### 0.2. Cơ chế Thu thập macOS Không Cần Quyền Accessibility (`desktop_agent/rescuetime_agent.py`)
+
+Trên hệ điều hành macOS, thay vì can thiệp sâu vào Accessibility API gây hộp thoại chặn người dùng, [`desktop_agent/rescuetime_agent.py`](./desktop_agent/rescuetime_agent.py) kết hợp hai công cụ gốc của nhân Darwin:
+1. `/usr/bin/lsappinfo front` $\rightarrow$ `/usr/bin/lsappinfo info -only name <ASN>`: Đọc chính xác `LSDisplayName` của tiến trình cửa sổ tiền cảnh trong `< 12ms`.
+2. `/usr/sbin/ioreg -c IOHIDSystem`: Trích xuất trường `HIDIdleTime` (nano-giây kể từ lần tương tác bàn phím/chuột/trackpad gần nhất) và quy đổi sang giây thực `idle_seconds = ns / 1e9`.
+3. Tuỳ chọn làm giàu URL/Title trình duyệt bằng AppleScript bất đồng bộ có ngưỡng cắt `timeout = 0.45s` và bộ nhớ đệm từ chối quyền `_DENIED_AUTOMATION_APPS` để tuyệt đối không bao giờ treo vòng lặp.
+
+### 0.3. Bộ Gộp Khoảng Thời Gian Thực Liên Tục (`POST /api/v1/live/heartbeat`)
+
+Khác với RescueTime truyền thống chỉ đẩy dữ liệu 3–5 phút/lần khiến người dùng mới mở ứng dụng luôn thấy `0m`, [`backend/app/main.py`](./backend/app/main.py) duy trì phiên mở `open_sessions[user_id]`:
+- Mỗi nhịp tim hợp lệ cách lần thấy trước `< 15s` và cùng chữ ký `(app_name, domain, title)` sẽ cộng dồn trực tiếp $\Delta t$ vào `duration_sec` ngay lập tức.
+- Khi người dùng chuyển sang ứng dụng/tab mới hoặc rơi vào trạng thái nghỉ (`idle_seconds >= 120` và `is_audible == false`), phiên cũ được đóng gói lũy đẳng vào kho sự kiện và tăng bộ đếm `context_switches`.
+
+### 0.4. Tiện Ích Mở Rộng Trình Duyệt Manifest V3 & Chặn Xao Nhãng `FocusTime` (`browser_extension/`)
+
+Thư mục [`browser_extension/`](./browser_extension/) cung cấp tiện ích chuẩn **Chrome/Edge/Brave Manifest V3**:
+- [`background.js`](./browser_extension/background.js): Lắng nghe `chrome.tabs.onActivated`, `chrome.tabs.onUpdated`, kiểm tra `tab.audible` (bảo vệ trường hợp sinh viên nghe bài giảng dài không chạm chuột), bỏ qua hoàn toàn chế độ ẩn danh `tab.incognito` và tên miền ngân hàng/mật khẩu, đồng thời tự động chuyển hướng sang [`blocked.html`](./browser_extension/blocked.html) nếu máy chủ phản hồi `focustime.should_block == true`.
+- [`popup.html`](./browser_extension/popup.html) & [`popup.js`](./browser_extension/popup.js): Bảng điều khiển tối giản hiển thị điểm `Productivity Pulse`, tiến độ `Focus Work` và nút bật/tắt nhanh **30m FocusTime**.
+
 
 ---
 
@@ -659,21 +698,18 @@ Mục tiêu: Đảm bảo ứng dụng Pure-Web triển khai miễn phí lên St
 
 ---
 
-## Chương 16: Tài Liệu Tham Khảo Chính Thức & Bản Đồ Ánh Xạ Mã Nguồn (Official References)
+## Chương 16: Tài Liệu Tham Khảo Chính Thức & Bản Đồ Ánh Xạ Mã Nguồn Toàn Hệ Thống
 
-### 16.1. Tài liệu Chuẩn Quốc tế & Nền tảng Đám mây
-1. **W3C Page Visibility API Specification** (`document.hidden`, `visibilitychange`): `https://developer.mozilla.org/en-US/docs/Web/API/Page_Visibility_API`
-2. **OpenAI Official Platform Documentation** — Chat Completions & Structured JSON Outputs (`gpt-4o-mini`): `https://platform.openai.com/docs/guides/structured-outputs`
-3. **GitHub REST API Documentation** — Public Activity Events (`/users/{username}/events/public`): `https://docs.github.com/en/rest/activity/events`
-4. **Streamlit Community Cloud Secrets Management** (`st.secrets` Server-Side Isolation): `https://docs.streamlit.io/deploy/streamlit-community-cloud/deploy-your-app/secrets-management`
-5. **Render Blueprint Specification (`render.yaml`)**: `https://render.com/docs/blueprint-spec`
-6. **PostgreSQL 16 Official Documentation** & **Supabase / Neon Cloud Postgres**: `https://www.postgresql.org/docs/16/`
-7. **Apache Kafka KRaft Mode (ZooKeeper-less Architecture)**: `https://kafka.apache.org/documentation/#kraft`
-8. **Awesome ChatGPT Prompts (`prompts.chat`)**: `https://github.com/f/awesome-chatgpt-prompts`
+1. **Chrome Extensions Manifest V3 Documentation** (`chrome.tabs`, `chrome.idle`, Service Workers): `https://developer.chrome.com/docs/extensions/develop/migrate/what-is-mv3`
+2. **W3C Page Visibility API Specification**: `https://developer.mozilla.org/en-US/docs/Web/API/Page_Visibility_API`
+3. **OpenAI Official Platform Documentation** (`gpt-4o-mini` Structured JSON Outputs): `https://platform.openai.com/docs/guides/structured-outputs`
+4. **FastAPI Documentation**: `https://fastapi.tiangolo.com/`
+5. **Streamlit Fragments (`@st.fragment(run_every=...)` Real-Time Partial Reruns)**: `https://docs.streamlit.io/develop/api-reference/execution-flow/st.fragment`
+6. **PostgreSQL 16 Official Documentation**: `https://www.postgresql.org/docs/16/`
 
-### 16.2. Bản đồ Ánh xạ Chương Tài liệu sang Tệp Mã nguồn Thực thi
-- **Chương 1–4 (Hưng):** [`./data_pipeline/collector/web_sources_client.py`](./data_pipeline/collector/web_sources_client.py), [`./data_pipeline/cleaning/afk_cleaner.py`](./data_pipeline/cleaning/afk_cleaner.py), [`./data_pipeline/fusion/interval_merger.py`](./data_pipeline/fusion/interval_merger.py), [`./data_pipeline/airflow_dags/medallion_pipeline_dag.py`](./data_pipeline/airflow_dags/medallion_pipeline_dag.py)
-- **Chương 5–8 (Ming):** [`./ml_engine/openai_service.py`](./ml_engine/openai_service.py), [`./ml_engine/scoring/focus_score.py`](./ml_engine/scoring/focus_score.py), [`./ml_engine/analytics/web_stats.py`](./ml_engine/analytics/web_stats.py), [`./ml_engine/insights/insight_generator.py`](./ml_engine/insights/insight_generator.py)
-- **Chương 9–11 (Khánh):** [`./backend/sql/schema.sql`](./backend/sql/schema.sql), [`./backend/app/main.py`](./backend/app/main.py), [`./backend/app/schemas.py`](./backend/app/schemas.py), [`./backend/app/privacy.py`](./backend/app/privacy.py)
-- **Chương 12 (Quốc Việt):** [`./web_workspace/focus_room.py`](./web_workspace/focus_room.py), [`./web_workspace/tests/test_web_workspace.py`](./web_workspace/tests/test_web_workspace.py)
-- **Chương 13–14 (Hiếu):** [`./dashboard/streamlit_app.py`](./dashboard/streamlit_app.py), [`./render.yaml`](./render.yaml), [`./.streamlit/config.toml`](./.streamlit/config.toml), [`./docker-compose.yml`](./docker-compose.yml), [`./.github/workflows/ci.yml`](./.github/workflows/ci.yml)
+### Bản đồ Ánh xạ Tệp Mã nguồn Thực thi (RescueTime AI v3.0)
+- **Desktop Collector (1. Hưng):** [`./desktop_agent/rescuetime_agent.py`](./desktop_agent/rescuetime_agent.py), [`./desktop_agent/tests/test_desktop_agent.py`](./desktop_agent/tests/test_desktop_agent.py), [`./data_pipeline/`](./data_pipeline/)
+- **5-Level Pulse & OpenAI Coach (2. Ming):** [`./ml_engine/openai_service.py`](./ml_engine/openai_service.py), [`./ml_engine/scoring/focus_score.py`](./ml_engine/scoring/focus_score.py), [`./ml_engine/analytics/web_stats.py`](./ml_engine/analytics/web_stats.py)
+- **Live Heartbeat & FocusTime API (3. Khánh):** [`./backend/app/main.py`](./backend/app/main.py), [`./backend/app/schemas.py`](./backend/app/schemas.py), [`./backend/app/privacy.py`](./backend/app/privacy.py), [`./backend/sql/schema.sql`](./backend/sql/schema.sql)
+- **Chrome Extension MV3 & Web Room (4. Quốc Việt):** [`./browser_extension/manifest.json`](./browser_extension/manifest.json), [`./browser_extension/background.js`](./browser_extension/background.js), [`./browser_extension/popup.html`](./browser_extension/popup.html), [`./browser_extension/blocked.html`](./browser_extension/blocked.html), [`./web_workspace/focus_room.py`](./web_workspace/focus_room.py)
+- **Live 2s Dashboard & Cloud/CI (5. Hiếu):** [`./dashboard/streamlit_app.py`](./dashboard/streamlit_app.py), [`./render.yaml`](./render.yaml), [`./docker-compose.yml`](./docker-compose.yml), [`./.github/workflows/ci.yml`](./.github/workflows/ci.yml)

@@ -1,4 +1,4 @@
-name: LifeAnalytics Pure-Web & OpenAI CI
+name: LifeAnalytics RescueTime AI CI
 
 on:
   push:
@@ -32,15 +32,15 @@ jobs:
 
       - name: Run Ruff syntax & undefined-name checks
         run: |
-          ruff check --select E9,F63,F7,F82 data_pipeline ml_engine backend web_workspace dashboard
+          ruff check --select E9,F63,F7,F82 data_pipeline ml_engine backend web_workspace desktop_agent dashboard
 
-      - name: Compile Streamlit Pure-Web application
+      - name: Compile Streamlit RescueTime AI dashboard
         run: |
           python -m py_compile dashboard/streamlit_app.py
 
-      - name: Run full pytest suite across all 4 backend/web/AI modules
+      - name: Run full pytest suite across all 5 modules
         env:
           PYTHONPATH: ${{ github.workspace }}
           TIMEZONE: Asia/Ho_Chi_Minh
         run: |
-          pytest -v data_pipeline/tests ml_engine/tests backend/tests web_workspace/tests
+          pytest -v data_pipeline/tests ml_engine/tests backend/tests web_workspace/tests desktop_agent/tests

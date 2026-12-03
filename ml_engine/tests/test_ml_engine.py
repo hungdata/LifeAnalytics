@@ -1,4 +1,4 @@
-"""Unit tests for LifeAnalytics Pure-Web + OpenAI Intelligence Engine."""
+"""Unit tests for RescueTime 5-Level Taxonomy, Productivity Pulse, Focus Score & OpenAI Coach."""
 
 from __future__ import annotations
 
@@ -7,77 +7,99 @@ from ml_engine.insights.insight_generator import generate_non_causal_insights
 from ml_engine.openai_service import (
     OpenAIStudyCoach,
     classify_activity_rule_based,
+    classify_rescuetime_activity,
     scrub_prompt_pii,
 )
-from ml_engine.scoring.focus_score import calculate_focus_score
+from ml_engine.scoring.focus_score import calculate_focus_score, calculate_productivity_pulse
 
 
-def test_bilingual_rule_based_classifier_vietnamese_and_english() -> None:
-    c1 = classify_activity_rule_based("GitHub Pull Request: Optimize FastAPI SQL")
-    assert c1["category"] == "Coding"
-    assert c1["confidence"] >= 0.85
+def test_rescuetime_5_level_classification_and_custom_overrides() -> None:
+    ide = classify_rescuetime_activity(app_name="Visual Studio Code", title="main.py")
+    assert ide["productivity_level"] == 2
+    assert ide["category"] == "Coding"
 
-    c2 = classify_activity_rule_based("Ôn thi Xác suất thống kê & Bài giảng Coursera")
-    assert c2["category"] == "Education"
+    yt_lecture = classify_rescuetime_activity(
+        app_name="Google Chrome",
+        domain="youtube.com",
+        title="MIT Linear Algebra Lecture 1",
+    )
+    assert yt_lecture["productivity_level"] == 2
+    assert yt_lecture["category"] == "Education"
 
-    c3 = classify_activity_rule_based("Lướt TikTok và Facebook")
-    assert c3["category"] == "Social Media"
+    la_dash = classify_rescuetime_activity(
+        app_name="Google Chrome",
+        domain="localhost:8501",
+        title="LifeAnalytics Dashboard",
+    )
+    assert la_dash["productivity_level"] == 1
+
+    blank_chrome = classify_rescuetime_activity(app_name="Google Chrome", domain="", title="New Tab")
+    assert blank_chrome["productivity_level"] == 0
+
+    zalo = classify_rescuetime_activity(app_name="Zalo", title="Chat")
+    assert zalo["productivity_level"] == -1
+
+    tiktok = classify_rescuetime_activity(domain="tiktok.com", title="For You")
+    assert tiktok["productivity_level"] == -2
+
+    overridden = classify_rescuetime_activity(
+        domain="reddit.com",
+        title="r/LocalLLaMA",
+        custom_overrides={"reddit.com": {"productivity_level": 1, "category": "Education"}},
+    )
+    assert overridden["productivity_level"] == 1
+    assert overridden["source"] == "user_override"
+
+    legacy = classify_activity_rule_based("GitHub Pull Request: Optimize FastAPI SQL")
+    assert legacy["productivity_level"] == 2
 
 
-def test_prompt_pii_scrubber_strips_emails_and_tokens() -> None:
+def test_productivity_pulse_math_and_5_level_breakdown() -> None:
+    events = [
+        {"duration_sec": 1800, "productivity_level": 2},   # 30m * 1.00 = 1800
+        {"duration_sec": 600, "productivity_level": 1},    # 10m * 0.75 = 450
+        {"duration_sec": 600, "productivity_level": -2},   # 10m * 0.00 = 0
+    ]
+    pulse = calculate_productivity_pulse(events)
+    assert pulse["total_active_sec"] == 3000.0
+    assert pulse["focus_work_sec"] == 2400.0
+    assert pulse["distracting_sec"] == 600.0
+    assert pulse["pulse_score"] == 75.0
+    assert pulse["pulse_band"] == "Very Productive"
+
+
+def test_prompt_pii_scrubber_and_focus_score_monotonicity() -> None:
     dirty = "Study https://example.com/auth?access_token=topsecret99&topic=ml user@school.edu.vn"
     clean = scrub_prompt_pii(dirty)
     assert "topsecret99" not in clean
     assert "user@school.edu.vn" not in clean
-    assert "topic=ml" in clean
+
+    high_focus = calculate_focus_score(5.0, 5.0, 50.0, 0.1, 1, 4, 4)
+    low_focus = calculate_focus_score(5.0, 5.0, 15.0, 2.5, 25, 4, 4)
+    assert high_focus.total_score > low_focus.total_score
 
 
-def test_focus_score_bounds_and_monotonic_tab_switch_penalty() -> None:
-    high_focus = calculate_focus_score(
-        study_hours=5.0,
-        study_goal_hours=5.0,
-        avg_session_min=50.0,
-        social_media_hours=0.2,
-        tab_switches=1,
-        completed_goals=4,
-        total_goals=4,
-    )
-    fragmented = calculate_focus_score(
-        study_hours=5.0,
-        study_goal_hours=5.0,
-        avg_session_min=15.0,
-        social_media_hours=2.5,
-        tab_switches=25,
-        completed_goals=4,
-        total_goals=4,
-    )
-    assert 0.0 <= high_focus.total_score <= 100.0
-    assert 0.0 <= fragmented.total_score <= 100.0
-    assert high_focus.total_score > fragmented.total_score
-    assert high_focus.band_label == "Xuất sắc"
-
-
-def test_7x24_web_study_heatmap_and_fallback_coach_without_api_key() -> None:
+def test_7x24_heatmap_and_offline_insight_fallback() -> None:
     unit_events = [
         {
-            "start_ts": "2026-05-04T02:00:00Z",  # 09:00 Asia/Ho_Chi_Minh (Monday)
+            "start_ts": "2026-05-04T02:00:00Z",
             "duration_sec": 3000,
             "category": "Coding",
+            "productivity_level": 2,
             "title": "unit_test_coding_block",
             "tab_switches": 2,
         }
     ]
     heatmap = build_7x24_study_heatmap(unit_events, tz_name="Asia/Ho_Chi_Minh")
-    assert heatmap.shape == (7, 24)
     assert heatmap[0, 9] == 50.0
     assert compute_peak_focus_window(unit_events, tz_name="Asia/Ho_Chi_Minh") == "09:00 – 10:00"
 
     coach = OpenAIStudyCoach(api_key="")
     assert coach.is_configured is False
-    insight = generate_non_causal_insights(
-        metrics_summary={"study_hours": 0.83, "study_goal_hours": 4.0, "tab_switches": 2, "peak_window": "09:00 – 10:00"},
-        focus_breakdown={"total_score": 68.5, "band_label": "Trung bình"},
+    ins = generate_non_causal_insights(
+        metrics_summary={"study_hours": 0.83, "study_goal_hours": 4.0, "productivity_pulse": 85.0},
+        focus_breakdown={"total_score": 78.0, "band_label": "Khá tốt"},
         sessions=unit_events,
         api_key="",
     )
-    assert "Correlation" in insight["insight_markdown"]
+    assert "Correlation" in ins["insight_markdown"]

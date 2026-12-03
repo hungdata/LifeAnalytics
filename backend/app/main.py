@@ -1,24 +1,25 @@
 """
-FastAPI Service for LifeAnalytics (100% Pure Web + OpenAI API Edition).
+FastAPI Service for LifeAnalytics RescueTime AI System.
 
-Endpoints:
-- `GET  /health`
-- `POST /api/v1/events/ingest` (idempotent Web session / GitHub / CSV batch ingestion)
-- `POST /api/v1/feedback`
-- `POST /api/v1/goals` & `GET /api/v1/goals`
-- `GET  /api/v1/analytics/daily`
-- `POST /api/v1/ai/insights` (server-side `OPENAI_API_KEY` or `X-OpenAI-Api-Key` header)
-- `GET  /api/v1/privacy/export`
-- `POST /api/v1/privacy/erase-user-data`
+Provides:
+- `POST /api/v1/live/heartbeat`: Real-time 2s Continuous Interval Merger (zero 5m lag!)
+- `GET  /api/v1/live/status`: Live Now banner, Productivity Pulse (0–100), 5-level breakdown,
+  Top Apps/Sites, Hourly timeline, and FocusTime blocker state
+- `POST /api/v1/focustime/start` & `POST /api/v1/focustime/stop`: RescueTime FocusTime blocker
+- `POST /api/v1/rules/override`: Instant `-2..+2` custom app/domain productivity rating
+- `POST /api/v1/events/ingest`, `/api/v1/analytics/daily`, `/api/v1/ai/insights`, GDPR export/erase
 """
 
 from __future__ import annotations
 
+import hashlib
 import os
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from fastapi import FastAPI, Header, HTTPException, Query
+from fastapi.middleware.cors import CORSMiddleware
 
 from backend.app.privacy import is_excluded_web_source, sanitize_text, sanitize_url
 from backend.app.schemas import (
@@ -27,41 +28,512 @@ from backend.app.schemas import (
     BatchEventIngestResponse,
     EraseUserDataRequest,
     FeedbackRequest,
+    FocusTimeStartRequest,
+    FocusTimeStopRequest,
+    LiveHeartbeatRequest,
+    RuleOverrideRequest,
     UserGoalRequest,
 )
 from ml_engine.insights.insight_generator import generate_non_causal_insights
-from ml_engine.scoring.focus_score import calculate_focus_score
+from ml_engine.openai_service import (
+    DEFAULT_BLOCKED_DOMAINS,
+    LEVEL_LABELS,
+    OpenAIStudyCoach,
+    classify_rescuetime_activity,
+)
+from ml_engine.scoring.focus_score import calculate_focus_score, calculate_productivity_pulse
+
+DEFAULT_TZ = ZoneInfo(os.getenv("TIMEZONE", "Asia/Ho_Chi_Minh"))
 
 app = FastAPI(
-    title="LifeAnalytics Pure-Web & OpenAI API",
-    version="2.0.0",
-    description="Zero-Install Web Behavioral Analytics & OpenAI Study Coach Backend",
+    title="LifeAnalytics RescueTime AI Backend",
+    version="3.0.0",
+    description="Real-Time RescueTime Heartbeat Merger, Productivity Pulse, FocusTime Blocker & OpenAI Coach",
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
 )
 
 
-class InMemoryWebRepository:
-    """Clean pluggable repository (used when Cloud PostgreSQL DSN is not attached in tests/MVP)."""
+class RescueTimeStateRepository:
+    """Real-time state store managing finalized intervals, live open sessions, FocusTime & rules."""
 
     def __init__(self) -> None:
         self.events_by_key: dict[str, dict[str, Any]] = {}
+        self.open_sessions: dict[str, dict[str, Any]] = {}
+        self.last_heartbeat_meta: dict[str, dict[str, Any]] = {}
+        self.context_switches: dict[str, int] = {}
+        self.focustime_by_user: dict[str, dict[str, Any]] = {}
+        self.rule_overrides: dict[str, dict[str, dict[str, Any]]] = {}
         self.feedback: list[dict[str, Any]] = []
         self.goals: list[dict[str, Any]] = []
 
     def reset(self) -> None:
         self.events_by_key.clear()
+        self.open_sessions.clear()
+        self.last_heartbeat_meta.clear()
+        self.context_switches.clear()
+        self.focustime_by_user.clear()
+        self.rule_overrides.clear()
         self.feedback.clear()
         self.goals.clear()
 
+    def finalize_open_session(self, user_id: str) -> dict[str, Any] | None:
+        sess = self.open_sessions.pop(user_id, None)
+        if not sess:
+            return None
+        idem = sess["idempotency_key"]
+        self.events_by_key[idem] = {
+            "idempotency_key": idem,
+            "user_id": user_id,
+            "source": sess["source"],
+            "app_name": sess["app_name"],
+            "domain": sess["domain"],
+            "title": sess["title"],
+            "category": sess["category"],
+            "productivity_level": sess["productivity_level"],
+            "url": sess["url"],
+            "start_time": sess["start_dt"].isoformat(),
+            "end_time": sess["end_dt"].isoformat(),
+            "duration_sec": round(float(sess["duration_sec"]), 2),
+            "hidden_duration_sec": 0.0,
+            "tab_switches": 0,
+            "is_passive_reading": False,
+        }
+        return self.events_by_key[idem]
 
-repo = InMemoryWebRepository()
+    def get_focustime_state(self, user_id: str, now_utc: datetime | None = None) -> dict[str, Any]:
+        now = now_utc or datetime.now(timezone.utc)
+        ft = self.focustime_by_user.get(user_id)
+        if not ft or not ft.get("is_active"):
+            return {
+                "is_active": False,
+                "remaining_sec": 0,
+                "target_minutes": 30,
+                "blocked_domains": list(DEFAULT_BLOCKED_DOMAINS),
+            }
+        rem = int(round((ft["ends_at"] - now).total_seconds()))
+        if rem <= 0:
+            ft["is_active"] = False
+            return {
+                "is_active": False,
+                "remaining_sec": 0,
+                "target_minutes": ft["target_minutes"],
+                "blocked_domains": ft["blocked_domains"],
+            }
+        return {
+            "is_active": True,
+            "remaining_sec": rem,
+            "target_minutes": ft["target_minutes"],
+            "blocked_domains": ft["blocked_domains"],
+        }
+
+
+repo = RescueTimeStateRepository()
+
+
+def _ensure_utc(dt: datetime | None) -> datetime:
+    if dt is None:
+        return datetime.now(timezone.utc)
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
 
 
 @app.get("/health")
 def health_check() -> dict[str, Any]:
     return {
         "status": "ok",
-        "edition": "pure-web-openai-v2",
+        "edition": "rescuetime-ai-v3",
         "openai_server_key_configured": bool(os.getenv("OPENAI_API_KEY", "").strip()),
+    }
+
+
+@app.post("/api/v1/live/heartbeat")
+def ingest_live_heartbeat(hb: LiveHeartbeatRequest) -> dict[str, Any]:
+    """
+    Real-time RescueTime heartbeat processor & Continuous Interval Merger.
+    Eliminates RescueTime's 5-minute batching delay by updating the open session every 2s.
+    """
+    now_utc = _ensure_utc(hb.timestamp)
+    ft_state = repo.get_focustime_state(hb.user_id, now_utc)
+
+    if is_excluded_web_source(hb.window_title, hb.url or hb.domain, hb.app_name):
+        return {
+            "status": "ignored_privacy_blacklist",
+            "is_idle": False,
+            "focustime": {**ft_state, "should_block": False},
+        }
+
+    clean_app = sanitize_text(hb.app_name)[:120] or ("Browser" if hb.domain else "Desktop")
+    clean_domain = sanitize_text(hb.domain).lower().lstrip("www.")[:180]
+    clean_title = sanitize_text(hb.window_title)[:255] or clean_domain or clean_app
+    clean_url = sanitize_url(hb.url)
+
+    is_idle = bool(hb.idle_seconds >= 120.0 and not hb.is_audible)
+    user_overrides = repo.rule_overrides.get(hb.user_id, {})
+
+    coach = OpenAIStudyCoach()
+    cls_info = coach.classify_activity(
+        title=clean_title,
+        app_name=clean_app,
+        domain=clean_domain,
+        custom_overrides=user_overrides,
+    )
+    prod_level = int(cls_info["productivity_level"])
+    category = str(cls_info["category"])
+
+    should_block = bool(
+        ft_state["is_active"]
+        and (
+            prod_level == -2
+            or any(bd in clean_domain for bd in ft_state["blocked_domains"] if clean_domain)
+        )
+    )
+
+    repo.last_heartbeat_meta[hb.user_id] = {
+        "seen_at": now_utc,
+        "is_idle": is_idle,
+        "idle_seconds": round(float(hb.idle_seconds), 1),
+        "source": hb.source,
+        "app_name": clean_app,
+        "domain": clean_domain,
+        "title": clean_title,
+        "category": category,
+        "productivity_level": prod_level,
+    }
+
+    if is_idle:
+        repo.finalize_open_session(hb.user_id)
+        return {
+            "status": "idle",
+            "is_idle": True,
+            "productivity_level": prod_level,
+            "category": category,
+            "focustime": {**ft_state, "should_block": False},
+        }
+
+    # If Chrome Extension sends a rich tab heartbeat right after generic Desktop Agent Chrome heartbeat,
+    # prefer merging/upgrading cleanly by signature `(app_name, domain, title)`.
+    sig = (clean_app.lower(), clean_domain, clean_title.lower())
+    open_sess = repo.open_sessions.get(hb.user_id)
+
+    if open_sess is not None:
+        gap_sec = (now_utc - open_sess["last_seen_dt"]).total_seconds()
+        if open_sess["sig"] == sig and 0.0 <= gap_sec < 15.0:
+            delta_sec = max(0.5, gap_sec) if gap_sec > 0.0 else 1.0
+            open_sess["end_dt"] = now_utc
+            open_sess["last_seen_dt"] = now_utc
+            open_sess["duration_sec"] += delta_sec
+            open_sess["source"] = hb.source
+            open_sess["category"] = category
+            open_sess["productivity_level"] = prod_level
+            return {
+                "status": "merged_active",
+                "is_idle": False,
+                "streak_sec": round(open_sess["duration_sec"], 1),
+                "productivity_level": prod_level,
+                "level_label": LEVEL_LABELS[prod_level],
+                "category": category,
+                "focustime": {**ft_state, "should_block": should_block},
+            }
+
+        prev_sig = open_sess["sig"]
+        repo.finalize_open_session(hb.user_id)
+        if prev_sig != sig:
+            repo.context_switches[hb.user_id] = repo.context_switches.get(hb.user_id, 0) + 1
+
+    initial_slice = 2.0
+    start_dt = now_utc - timedelta(seconds=initial_slice)
+    idem = hashlib.sha256(
+        f"live|{hb.user_id}|{start_dt.isoformat()}|{clean_app}|{clean_domain}|{clean_title}".encode("utf-8")
+    ).hexdigest()[:32]
+
+    repo.open_sessions[hb.user_id] = {
+        "idempotency_key": idem,
+        "sig": sig,
+        "source": hb.source,
+        "app_name": clean_app,
+        "domain": clean_domain,
+        "title": clean_title,
+        "url": clean_url,
+        "category": category,
+        "productivity_level": prod_level,
+        "start_dt": start_dt,
+        "end_dt": now_utc,
+        "last_seen_dt": now_utc,
+        "duration_sec": initial_slice,
+    }
+
+    return {
+        "status": "started_active",
+        "is_idle": False,
+        "streak_sec": initial_slice,
+        "productivity_level": prod_level,
+        "level_label": LEVEL_LABELS[prod_level],
+        "category": category,
+        "focustime": {**ft_state, "should_block": should_block},
+    }
+
+
+@app.get("/api/v1/live/status")
+def get_live_rescuetime_status(
+    user_id: str = Query(default="local_user"),
+    goal_hours: float = Query(default=4.0, gt=0.0, le=16.0),
+) -> dict[str, Any]:
+    """Return real-time Live Now activity, Today's Productivity Pulse, 5-level breakdown & FocusTime."""
+    now_utc = datetime.now(timezone.utc)
+    today_local = now_utc.astimezone(DEFAULT_TZ).date()
+
+    # Auto-finalize stale open session if collector stopped sending heartbeats >30s ago
+    open_sess = repo.open_sessions.get(user_id)
+    if open_sess and (now_utc - open_sess["last_seen_dt"]).total_seconds() >= 30.0:
+        repo.finalize_open_session(user_id)
+        open_sess = None
+
+    today_events: list[dict[str, Any]] = []
+    for ev in repo.events_by_key.values():
+        if ev["user_id"] != user_id:
+            continue
+        try:
+            ev_dt = datetime.fromisoformat(ev["start_time"].replace("Z", "+00:00")).astimezone(DEFAULT_TZ)
+            if ev_dt.date() == today_local:
+                today_events.append(dict(ev))
+        except ValueError:
+            continue
+
+    if open_sess is not None:
+        today_events.append(
+            {
+                "idempotency_key": open_sess["idempotency_key"],
+                "user_id": user_id,
+                "source": open_sess["source"],
+                "app_name": open_sess["app_name"],
+                "domain": open_sess["domain"],
+                "title": open_sess["title"],
+                "category": open_sess["category"],
+                "productivity_level": open_sess["productivity_level"],
+                "start_time": open_sess["start_dt"].isoformat(),
+                "end_time": open_sess["end_dt"].isoformat(),
+                "duration_sec": round(float(open_sess["duration_sec"]), 2),
+                "tab_switches": 0,
+            }
+        )
+
+    pulse_info = calculate_productivity_pulse(today_events)
+    switches = repo.context_switches.get(user_id, 0) + sum(int(e.get("tab_switches", 0)) for e in today_events)
+
+    focus_work_hours = pulse_info["focus_work_sec"] / 3600.0
+    distracting_hours = pulse_info["distracting_sec"] / 3600.0
+    prod_events = [e for e in today_events if int(e.get("productivity_level", 0)) > 0]
+    avg_sess_min = (
+        (pulse_info["focus_work_sec"] / 60.0 / len(prod_events)) if prod_events else 0.0
+    )
+
+    fscore = calculate_focus_score(
+        study_hours=focus_work_hours,
+        study_goal_hours=goal_hours,
+        avg_session_min=max(avg_sess_min, min(focus_work_hours * 60.0, 45.0)),
+        social_media_hours=distracting_hours,
+        tab_switches=switches,
+        completed_goals=1 if focus_work_hours >= goal_hours else 0,
+        total_goals=1,
+    )
+
+    # Top Applications & Websites aggregation
+    grouped: dict[tuple[str, str, str, int], float] = {}
+    hourly_map: dict[int, dict[str, float]] = {
+        h: {"focus_min": 0.0, "neutral_min": 0.0, "distracting_min": 0.0} for h in range(24)
+    }
+
+    for ev in today_events:
+        dur = float(ev.get("duration_sec", 0.0))
+        if dur <= 0:
+            continue
+        label = str(ev.get("domain") or ev.get("app_name") or ev.get("title") or "Unknown")
+        app_n = str(ev.get("app_name") or "Web")
+        cat_n = str(ev.get("category") or "Other")
+        lvl = int(ev.get("productivity_level", 0))
+        key = (label, app_n, cat_n, lvl)
+        grouped[key] = grouped.get(key, 0.0) + dur
+
+        try:
+            hr = datetime.fromisoformat(ev["start_time"].replace("Z", "+00:00")).astimezone(DEFAULT_TZ).hour
+            if lvl > 0:
+                hourly_map[hr]["focus_min"] += dur / 60.0
+            elif lvl < 0:
+                hourly_map[hr]["distracting_min"] += dur / 60.0
+            else:
+                hourly_map[hr]["neutral_min"] += dur / 60.0
+        except ValueError:
+            pass
+
+    total_sec = max(pulse_info["total_active_sec"], 1.0)
+    top_activities = [
+        {
+            "name": k[0],
+            "app_name": k[1],
+            "category": k[2],
+            "productivity_level": k[3],
+            "level_label": LEVEL_LABELS[k[3]],
+            "duration_sec": round(sec, 1),
+            "share_pct": round((sec / total_sec) * 100.0, 1),
+        }
+        for k, sec in sorted(grouped.items(), key=lambda item: item[1], reverse=True)[:15]
+    ]
+
+    hourly_buckets = [
+        {
+            "hour": h,
+            "focus_min": round(vals["focus_min"], 2),
+            "neutral_min": round(vals["neutral_min"], 2),
+            "distracting_min": round(vals["distracting_min"], 2),
+        }
+        for h, vals in sorted(hourly_map.items())
+    ]
+
+    hb_meta = repo.last_heartbeat_meta.get(user_id)
+    if open_sess is not None:
+        seen_ago = round(max(0.0, (now_utc - open_sess["last_seen_dt"]).total_seconds()), 1)
+        lvl = int(open_sess["productivity_level"])
+        current_activity = {
+            "is_tracking": True,
+            "is_idle": False,
+            "idle_seconds": hb_meta["idle_seconds"] if hb_meta else 0.0,
+            "source": open_sess["source"],
+            "app_name": open_sess["app_name"],
+            "domain": open_sess["domain"],
+            "title": open_sess["title"],
+            "category": open_sess["category"],
+            "productivity_level": lvl,
+            "level_label": LEVEL_LABELS[lvl],
+            "streak_sec": round(float(open_sess["duration_sec"]), 1),
+            "last_seen_sec_ago": seen_ago,
+        }
+    elif hb_meta is not None and (now_utc - hb_meta["seen_at"]).total_seconds() < 30.0:
+        seen_ago = round(max(0.0, (now_utc - hb_meta["seen_at"]).total_seconds()), 1)
+        lvl = int(hb_meta["productivity_level"])
+        current_activity = {
+            "is_tracking": True,
+            "is_idle": bool(hb_meta["is_idle"]),
+            "idle_seconds": hb_meta["idle_seconds"],
+            "source": hb_meta["source"],
+            "app_name": hb_meta["app_name"],
+            "domain": hb_meta["domain"],
+            "title": hb_meta["title"],
+            "category": hb_meta["category"],
+            "productivity_level": lvl,
+            "level_label": LEVEL_LABELS[lvl],
+            "streak_sec": 0.0,
+            "last_seen_sec_ago": seen_ago,
+        }
+    else:
+        current_activity = {
+            "is_tracking": False,
+            "is_idle": False,
+            "idle_seconds": 0.0,
+            "source": "none",
+            "app_name": "",
+            "domain": "",
+            "title": "",
+            "category": "Neutral",
+            "productivity_level": 0,
+            "level_label": LEVEL_LABELS[0],
+            "streak_sec": 0.0,
+            "last_seen_sec_ago": None,
+        }
+
+    return {
+        "current_activity": current_activity,
+        "today": {
+            "productivity_pulse": pulse_info["pulse_score"],
+            "pulse_band": pulse_info["pulse_band"],
+            "focus_score": fscore.total_score,
+            "focus_band": fscore.band_label,
+            "total_active_sec": pulse_info["total_active_sec"],
+            "focus_work_sec": pulse_info["focus_work_sec"],
+            "neutral_sec": pulse_info["neutral_sec"],
+            "distracting_sec": pulse_info["distracting_sec"],
+            "five_level_breakdown": {
+                "level_plus_2_sec": pulse_info["level_plus_2_sec"],
+                "level_plus_1_sec": pulse_info["level_plus_1_sec"],
+                "level_0_sec": pulse_info["level_0_sec"],
+                "level_minus_1_sec": pulse_info["level_minus_1_sec"],
+                "level_minus_2_sec": pulse_info["level_minus_2_sec"],
+            },
+            "top_activities": top_activities,
+            "hourly_buckets": hourly_buckets,
+            "context_switches": switches,
+        },
+        "focustime": repo.get_focustime_state(user_id, now_utc),
+        "rule_overrides": repo.rule_overrides.get(user_id, {}),
+    }
+
+
+@app.post("/api/v1/focustime/start")
+def start_focustime(req: FocusTimeStartRequest) -> dict[str, Any]:
+    now_utc = datetime.now(timezone.utc)
+    domains = [
+        d.strip().lower().lstrip("www.")
+        for d in (req.blocked_domains or DEFAULT_BLOCKED_DOMAINS)
+        if d.strip()
+    ]
+    repo.focustime_by_user[req.user_id] = {
+        "is_active": True,
+        "target_minutes": req.target_minutes,
+        "started_at": now_utc,
+        "ends_at": now_utc + timedelta(minutes=req.target_minutes),
+        "blocked_domains": domains,
+    }
+    return repo.get_focustime_state(req.user_id, now_utc)
+
+
+@app.post("/api/v1/focustime/stop")
+def stop_focustime(req: FocusTimeStopRequest) -> dict[str, Any]:
+    if req.user_id in repo.focustime_by_user:
+        repo.focustime_by_user[req.user_id]["is_active"] = False
+    return repo.get_focustime_state(req.user_id)
+
+
+@app.post("/api/v1/rules/override")
+def set_rule_override(req: RuleOverrideRequest) -> dict[str, Any]:
+    """Customize RescueTime `-2..+2` rating for any app or website domain immediately."""
+    pat = sanitize_text(req.pattern).lower().strip()
+    if not pat:
+        raise HTTPException(status_code=400, detail="pattern must not be empty")
+
+    user_rules = repo.rule_overrides.setdefault(req.user_id, {})
+    user_rules[pat] = {
+        "productivity_level": req.productivity_level,
+        "category": req.category,
+    }
+
+    # Retroactively update today's matching events & active session so Pulse updates immediately
+    for ev in repo.events_by_key.values():
+        if ev["user_id"] == req.user_id:
+            hay = f"{ev.get('app_name', '')} {ev.get('domain', '')} {ev.get('title', '')}".lower()
+            if pat in hay:
+                ev["productivity_level"] = req.productivity_level
+                ev["category"] = req.category
+
+    open_sess = repo.open_sessions.get(req.user_id)
+    if open_sess:
+        hay = f"{open_sess['app_name']} {open_sess['domain']} {open_sess['title']}".lower()
+        if pat in hay:
+            open_sess["productivity_level"] = req.productivity_level
+            open_sess["category"] = req.category
+
+    return {
+        "status": "updated",
+        "pattern": pat,
+        "productivity_level": req.productivity_level,
+        "level_label": LEVEL_LABELS[req.productivity_level],
+        "category": req.category,
     }
 
 
@@ -72,19 +544,35 @@ def ingest_web_events(batch: BatchEventIngestRequest) -> BatchEventIngestRespons
     excluded = 0
 
     for item in batch.events:
-        if is_excluded_web_source(item.title, item.url):
+        if is_excluded_web_source(item.title, item.url, item.app_name):
             excluded += 1
             continue
         if item.idempotency_key in repo.events_by_key:
             duplicates += 1
             continue
 
+        clean_title = sanitize_text(item.title)
+        if item.productivity_level is not None:
+            lvl = item.productivity_level
+        else:
+            lvl = int(
+                classify_rescuetime_activity(
+                    app_name=item.app_name,
+                    domain=item.domain,
+                    title=clean_title,
+                    custom_overrides=repo.rule_overrides.get(item.user_id, {}),
+                )["productivity_level"]
+            )
+
         repo.events_by_key[item.idempotency_key] = {
             "idempotency_key": item.idempotency_key,
             "user_id": item.user_id,
             "source": item.source,
-            "title": sanitize_text(item.title),
+            "app_name": sanitize_text(item.app_name),
+            "domain": sanitize_text(item.domain).lower(),
+            "title": clean_title,
             "category": item.category,
+            "productivity_level": lvl,
             "url": sanitize_url(item.url),
             "start_time": item.start_time.isoformat(),
             "end_time": item.end_time.isoformat(),
@@ -109,6 +597,7 @@ def submit_classification_feedback(payload: FeedbackRequest) -> dict[str, Any]:
         "pattern_text": sanitize_text(payload.pattern_text),
         "predicted_category": payload.predicted_category,
         "corrected_category": payload.corrected_category,
+        "productivity_level": payload.productivity_level,
     }
     repo.feedback.append(entry)
     return {"status": "recorded", "feedback_count": len(repo.feedback)}
@@ -127,14 +616,13 @@ def upsert_user_goal(payload: UserGoalRequest) -> dict[str, Any]:
 
 
 @app.get("/api/v1/goals")
-def list_user_goals(user_id: str = Query(default="anonymous_web_user")) -> dict[str, Any]:
-    user_goals = [g for g in repo.goals if g["user_id"] == user_id]
-    return {"user_id": user_id, "goals": user_goals}
+def list_user_goals(user_id: str = Query(default="local_user")) -> dict[str, Any]:
+    return {"user_id": user_id, "goals": [g for g in repo.goals if g["user_id"] == user_id]}
 
 
 @app.get("/api/v1/analytics/daily")
 def get_daily_analytics(
-    user_id: str = Query(default="anonymous_web_user"),
+    user_id: str = Query(default="local_user"),
     target_date: str | None = Query(default=None, alias="date"),
 ) -> dict[str, Any]:
     day_str = target_date or date.today().isoformat()
@@ -143,31 +631,24 @@ def get_daily_analytics(
         for ev in repo.events_by_key.values()
         if ev["user_id"] == user_id and ev["start_time"].startswith(day_str)
     ]
-    total_active_sec = sum(float(e["duration_sec"]) for e in user_events)
-    study_sec = sum(
-        float(e["duration_sec"])
-        for e in user_events
-        if e["category"] in ("Coding", "Education", "Productivity")
-    )
-    social_sec = sum(
-        float(e["duration_sec"]) for e in user_events if e["category"] == "Social Media"
-    )
-    tab_switches = sum(int(e["tab_switches"]) for e in user_events)
-    study_hours = study_sec / 3600.0
-    avg_sess_min = (study_sec / 60.0 / len(user_events)) if user_events else 0.0
+    pulse = calculate_productivity_pulse(user_events)
+    tab_switches = sum(int(e.get("tab_switches", 0)) for e in user_events)
+    study_hours = pulse["focus_work_sec"] / 3600.0
+    avg_sess_min = (pulse["focus_work_sec"] / 60.0 / len(user_events)) if user_events else 0.0
 
     score = calculate_focus_score(
         study_hours=study_hours,
         study_goal_hours=4.0,
         avg_session_min=avg_sess_min,
-        social_media_hours=social_sec / 3600.0,
+        social_media_hours=pulse["distracting_sec"] / 3600.0,
         tab_switches=tab_switches,
     )
     return {
         "user_id": user_id,
         "date": day_str,
         "event_count": len(user_events),
-        "total_active_sec": round(total_active_sec, 2),
+        "total_active_sec": pulse["total_active_sec"],
+        "productivity_pulse": pulse["pulse_score"],
         "study_hours": round(study_hours, 2),
         "tab_switches": tab_switches,
         "focus_score": score.total_score,
@@ -180,7 +661,6 @@ def create_ai_study_insights(
     req: AIInsightsRequest,
     x_openai_api_key: str | None = Header(default=None),
 ) -> dict[str, Any]:
-    """Generate personalized Vietnamese study coaching via server or header OpenAI key."""
     score = calculate_focus_score(
         study_hours=req.study_hours,
         study_goal_hours=req.study_goal_hours,
@@ -193,6 +673,7 @@ def create_ai_study_insights(
         metrics_summary={
             "study_hours": req.study_hours,
             "study_goal_hours": req.study_goal_hours,
+            "productivity_pulse": req.productivity_pulse or score.total_score,
             "tab_switches": req.tab_switches,
             "peak_window": req.peak_window,
         },
@@ -200,10 +681,7 @@ def create_ai_study_insights(
         sessions=req.sessions,
         api_key=effective_key,
     )
-    return {
-        "focus_score": score.to_dict(),
-        "insight": insight,
-    }
+    return {"focus_score": score.to_dict(), "insight": insight}
 
 
 @app.get("/api/v1/privacy/export")
@@ -218,6 +696,9 @@ def export_user_data(user_id: str = Query(...)) -> dict[str, Any]:
 def erase_user_data(req: EraseUserDataRequest) -> dict[str, Any]:
     if not req.confirm_erasure:
         raise HTTPException(status_code=400, detail="confirm_erasure must be True")
+    repo.open_sessions.pop(req.user_id, None)
+    repo.last_heartbeat_meta.pop(req.user_id, None)
+    repo.focustime_by_user.pop(req.user_id, None)
     keys_to_remove = [k for k, v in repo.events_by_key.items() if v["user_id"] == req.user_id]
     for k in keys_to_remove:
         del repo.events_by_key[k]

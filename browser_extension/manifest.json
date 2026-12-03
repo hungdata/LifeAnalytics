@@ -1,0 +1,23 @@
+{
+  "manifest_version": 3,
+  "name": "LifeAnalytics — RescueTime AI & FocusTime Guard",
+  "version": "3.0.0",
+  "description": "Real-time browser tab productivity tracker (+2 to -2), Productivity Pulse popup, and FocusTime distraction blocker.",
+  "permissions": [
+    "tabs",
+    "idle",
+    "storage",
+    "alarms"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1:8000/*",
+    "http://localhost:8000/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "LifeAnalytics RescueTime AI",
+    "default_popup": "popup.html"
+  }
+}

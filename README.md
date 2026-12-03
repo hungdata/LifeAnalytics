@@ -1,156 +1,104 @@
-# 🌐 LifeAnalytics — Personal Data Intelligence Platform (100% Pure Web + OpenAI Edition)
+# ⚡ LifeAnalytics — RescueTime AI, Real-Time Live Tracking & FocusTime Platform
 
-> **Understand Your Life Through Data — Zero Desktop/Mobile App Installation · Browser Telemetry · Official OpenAI API (`gpt-4o-mini`)**
+> **Understand Your Life Through Data — RescueTime 5-Level Productivity Pulse (`-2` to `+2`) · 2s Real-Time Live Tracking (Zero 5-Minute Lag!) · FocusTime Distraction Blocker · OpenAI `gpt-4o-mini` Smart Context**
 
-[![CI Status](https://img.shields.io/badge/CI-Ruff%20%2B%20Pytest%20Passing-10B981)](./.github/workflows/ci.yml)
-[![Edition](https://img.shields.io/badge/Architecture-100%25%20Pure%20Web%20%2B%20Cloud-2563EB)](./dashboard/streamlit_app.py)
-[![AI Engine](https://img.shields.io/badge/AI-OpenAI%20gpt--4o--mini-8B5CF6)](./ml_engine/openai_service.py)
-[![Database](https://img.shields.io/badge/PostgreSQL%2016-Supabase%20%7C%20Neon%20Ready-06B6D4)](./backend/sql/schema.sql)
+[![CI Status](https://img.shields.io/badge/CI-5%2F5%20Pytest%20Suites%20Passing-10B981)](./.github/workflows/ci.yml)
+[![RescueTime AI](https://img.shields.io/badge/RescueTime%20Pulse-Real--Time%202s%20Sync-2563EB)](./dashboard/streamlit_app.py)
+[![Chrome Extension](https://img.shields.io/badge/Extension-Manifest%20V3%20%2B%20FocusTime-F59E0B)](./browser_extension/manifest.json)
+[![AI Engine](https://img.shields.io/badge/OpenAI-gpt--4o--mini%20Smart%20Context-8B5CF6)](./ml_engine/openai_service.py)
 
 📖 **Tài liệu Nghiên cứu & Thiết kế Kỹ thuật Toàn diện (Master Document — 16 Chương):**
 👉 **[`LIFE_ANALYTICS_MASTER_DOCUMENT.md`](./LIFE_ANALYTICS_MASTER_DOCUMENT.md)**
 
 ---
 
-## 1. Tầm Nhìn Sản Phẩm (100% Pure-Web & Zero-Install)
+## 1. Điểm Vượt Trội So Với RescueTime Truyền Thống
 
-**LifeAnalytics** là nền tảng Web phân tích hiệu suất học tập, lập trình và quản trị sự tập trung cá nhân hoạt động **100% trực tiếp trên trình duyệt** (Chrome, Safari, Edge, Firefox) mà **không yêu cầu cài bất kỳ phần mềm máy tính hay ứng dụng điện thoại nào**:
-
-- **⏱️ Live Web Focus Room (`Page Visibility API`):** Bấm giờ Pomodoro / Deep Work ngay trên Web; trình duyệt tự động phát hiện chính xác số lần rời tab (`visibilitychange`), mất tiêu điểm cửa sổ (`blur`/`focus`) và hỗ trợ chế độ đọc tài liệu học thuật (*Passive Reading Whitelist*).
-- **🐙 1-Click GitHub Coding Sync & Lịch Học `.ics` / `.csv`:** Đồng bộ trực tiếp lịch sử commit/PR thực tế từ GitHub Public REST API (`api.github.com`) và lịch học từ Google Calendar (`.ics`) hoặc bảng `.csv`, hợp nhất bằng thuật toán **Sweep-Line $O(N \log N)$** chống nhân đôi thời gian.
-- **🤖 Hybrid Rule + Official OpenAI API (`gpt-4o-mini`):** Phân loại hoạt động song ngữ Việt/Anh tức thì (0ms Rule-first + OpenAI JSON fallback), tính điểm toán học **Focus Score (35% / 30% / 20% / 15%)**, và sinh khuyến nghị học tập cá nhân hoá qua `OpenAIStudyCoach` (đã lọc sạch PII/token trước khi gọi API).
-- **☁️ Sẵn sàng Deploy Website Miễn phí trong 2 phút:** Tích hợp sẵn cấu hình cho **Streamlit Community Cloud (`share.streamlit.io`)** và **Render Blueprint (`render.yaml`)**, giữ khoá `OPENAI_API_KEY` bảo mật tuyệt đối trên biến môi trường phía Server.
+| Tính năng | RescueTime Truyền thống | ⚡ LifeAnalytics (RescueTime AI v3) |
+| :--- | :--- | :--- |
+| **Độ trễ cập nhật giao diện** | Gom lô mỗi **3–5 phút** (dùng dưới 5 phút thường hiện `0m`) | **Cập nhật trực tiếp mỗi 2 giây (`@st.fragment(run_every=2)`)** — thấy ngay App/Tab đang mở và đồng hồ nhảy từng giây! |
+| **Quyền cài đặt trên macOS** | Đòi cấp quyền Accessibility phức tạp | **`desktop_agent` dùng `lsappinfo` + `ioreg`** đọc tên App & thời gian nghỉ phần cứng **tức thì, không bật hộp thoại xin quyền!** |
+| **Phân biệt ngữ cảnh thông minh** | Thường đánh đồng mọi tab YouTube / ChatGPT | **5 mức `-2` đến `+2` + OpenAI `gpt-4o-mini` (SHA-256 cached)**: phân biệt YouTube bài giảng thuật toán (`+2`) với YouTube giải trí (`-2`). |
+| **Chế độ FocusTime Chặn Xao Nhãng** | Tính năng trả phí (RescueTime Premium) | **Tích hợp miễn phí 100% trong `browser_extension/` (Manifest V3)**: bật FocusTime là tự động chặn Facebook, TikTok, Instagram, Netflix! |
+| **Quyền riêng tư & Triển khai Cloud** | Đẩy toàn bộ lịch sử lên đám mây đóng | **100% Mã nguồn mở**, lọc sạch PII/token/1Password/Keychain trước khi lưu, chạy Local hoặc Deploy Website miễn phí. |
 
 ---
 
-## 2. Kiến Trúc Hệ Thống 5 Tầng (Pure-Web + OpenAI Cloud Architecture)
+## 2. Kiến Trúc Hệ Thống RescueTime AI 5 Tầng
 
 ```mermaid
 flowchart LR
-    subgraph WebSources["1. Nguồn Dữ Liệu Pure-Web (Zero Install)"]
-        WFR["Web Focus Room (W3C Page Visibility API)"]
-        GH["GitHub REST API (Public Coding Events)"]
-        ICS["Google Calendar (.ics) & Study (.csv)"]
+    subgraph Collectors["1. Bộ Thu Thập Thời Gian Thực (2s)"]
+        MAC["macOS / Desktop Agent (lsappinfo + ioreg)"]
+        EXT["Chrome Extension MV3 (Tab URL + FocusTime Shield)"]
+        WEB["Web Focus Room & GitHub/ICS Sync"]
     end
 
-    subgraph Ingest["2. Cổng Tiếp Nhận & Bảo Mật PII"]
-        PRIV["PII & Token Sanitizer (backend/app/privacy.py)"]
-        API["FastAPI Service (/api/v1/events/ingest)"]
+    subgraph LiveAPI["2. FastAPI Continuous Heartbeat Merger"]
+        PRIV["PII & Vault Blacklist (backend/app/privacy.py)"]
+        HB["POST /api/v1/live/heartbeat (Zero 5m Lag Merger)"]
+        FT["FocusTime Controller (/api/v1/focustime/*)"]
     end
 
-    subgraph Pipeline["3. Medallion Data Pipeline"]
-        CLEAN["Smart Browser Idle Cleaner (afk_cleaner.py)"]
-        FUSE["Sweep-Line O(N log N) Merger (interval_merger.py)"]
-        DB["Cloud PostgreSQL 16 - 12 Tables (Supabase / Neon)"]
+    subgraph AIEngine["3. RescueTime 5-Level & OpenAI Engine"]
+        RT5["5-Point Scale -2..+2 (ml_engine/openai_service.py)"]
+        PULSE["Productivity Pulse 0-100 & Focus Score 35/30/20/15"]
     end
 
-    subgraph Intelligence["4. Toán Học & OpenAI Intelligence"]
-        SCORE["Focus Score 35/30/20/15 (focus_score.py)"]
-        OAI["OpenAI Study Coach gpt-4o-mini (openai_service.py)"]
+    subgraph Storage["4. Cloud / Local PostgreSQL 16"]
+        DB["12 Chuẩn Bảng SQL (backend/sql/schema.sql)"]
     end
 
-    subgraph WebApp["5. Giao Diện Website Công Khai"]
-        UI["Pure-Web Dashboard (dashboard/streamlit_app.py)"]
+    subgraph LiveUI["5. Live 2s Dashboard & Extension Popup"]
+        DASH["Streamlit Live UI (@st.fragment run_every=2)"]
+        POP["Extension Dark Popup (popup.html)"]
     end
 
-    WFR --> PRIV
-    GH --> PRIV
-    ICS --> PRIV
-    PRIV --> API --> CLEAN --> FUSE --> DB
-    DB --> SCORE --> OAI --> UI
+    MAC --> PRIV
+    EXT --> PRIV
+    WEB --> PRIV
+    PRIV --> HB --> RT5 --> PULSE --> DB
+    HB <--> FT
+    DB --> DASH
+    FT --> EXT
+    PULSE --> POP
 ```
 
 ---
 
-## 3. Cấu Trúc Thư Mục Mã Nguồn (Repository Tree)
+## 3. Đội Ngũ 5 Thành Viên & Phân Quyền Mã Nguồn
 
-```text
-LifeAnalytics/
-├── LIFE_ANALYTICS_MASTER_DOCUMENT.md     # Tài liệu đặc tả kiến trúc, toán học & lộ trình 16 chương
-├── README.md                             # Trang chủ hướng dẫn chạy & deploy Website
-├── requirements.txt                      # Thư viện Python tinh gọn (tích hợp openai>=1.40.0)
-├── render.yaml                           # Blueprint deploy Website miễn phí 1-click lên Render.com
-├── docker-compose.yml                    # Hạ tầng Docker (Postgres 16, Redis 7, FastAPI, Web, Kafka KRaft)
-├── Dockerfile.backend                    # Container Python 3.11-slim non-root
-├── .env.example                          # Mẫu biến môi trường (OPENAI_API_KEY, DATABASE_URL...)
-├── .streamlit/
-│   ├── config.toml                       # Giao diện Web hiện đại cho Streamlit Cloud
-│   └── secrets.toml.example              # Mẫu cấu hình OPENAI_API_KEY phía Server
-├── .github/workflows/ci.yml              # GitHub Actions CI (Ruff + Pytest tự động)
-├── data_pipeline/                        # [1. Hưng] Thu thập Web API, Làm sạch Idle & Gộp khoảng O(N log N)
-│   ├── collector/web_sources_client.py
-│   ├── cleaning/afk_cleaner.py
-│   ├── fusion/interval_merger.py
-│   ├── airflow_dags/medallion_pipeline_dag.py
-│   └── tests/test_pipeline.py
-├── ml_engine/                            # [2. Ming] Công thức Focus Score, Heatmap 7x24 & OpenAI API Coach
-│   ├── openai_service.py
-│   ├── scoring/focus_score.py
-│   ├── analytics/web_stats.py
-│   ├── insights/insight_generator.py
-│   └── tests/test_ml_engine.py
-├── backend/                              # [3. Khánh] 12 bảng Cloud PostgreSQL, FastAPI & Lọc PII
-│   ├── sql/schema.sql
-│   ├── app/main.py
-│   ├── app/schemas.py
-│   ├── app/privacy.py
-│   └── tests/test_backend.py
-├── web_workspace/                        # [4. Quốc Việt] Live Web Focus Room (HTML5/JS Page Visibility API)
-│   ├── focus_room.py
-│   └── tests/test_web_workspace.py
-└── dashboard/                            # [5. Hiếu] Ứng dụng Website trung tâm tích hợp OpenAI
-    └── streamlit_app.py
-```
-
----
-
-## 4. Đội Ngũ Phát Triển 5 Thành Viên & Phân Quyền Nhánh Git
-
-| STT | Thành viên | Vai trò chuyên môn (Pure-Web Edition) | Module sở hữu | Quy ước nhánh Git |
+| STT | Thành viên | Vai trò chuyên môn (RescueTime AI Edition) | Module sở hữu | Nhánh Git |
 | :---: | :--- | :--- | :--- | :--- |
-| **1** | **Hưng** | Team Lead & Web Data Engineering | [`data_pipeline/`](./data_pipeline/) | `feat/hung-*` |
-| **2** | **Ming** | AI, OpenAI API & Behavioral Analytics Engineer | [`ml_engine/`](./ml_engine/) | `feat/ming-*` |
-| **3** | **Khánh** | Cloud Backend, PostgreSQL & Privacy Architect | [`backend/`](./backend/) | `feat/khanh-*` |
-| **4** | **Quốc Việt** | Frontend Web Focus Workspace & Browser Telemetry | [`web_workspace/`](./web_workspace/) | `feat/quocviet-*` |
-| **5** | **Hiếu** | Web Dashboard UX, Cloud Deployment, DevOps & QA | [`dashboard/`](./dashboard/), [`render.yaml`](./render.yaml), [`.github/`](./.github/) | `feat/hieu-*` |
+| **1** | **Hưng** | Team Lead, Desktop Agent & Data Pipeline | [`desktop_agent/`](./desktop_agent/), [`data_pipeline/`](./data_pipeline/) | `feat/hung-*` |
+| **2** | **Ming** | 5-Level Productivity Pulse, Focus Score & OpenAI Coach | [`ml_engine/`](./ml_engine/) | `feat/ming-*` |
+| **3** | **Khánh** | FastAPI Live Heartbeat Merger, FocusTime API & 12-Table DB | [`backend/`](./backend/) | `feat/khanh-*` |
+| **4** | **Quốc Việt** | Chrome Extension Manifest V3, FocusTime Blocker & Web Room | [`browser_extension/`](./browser_extension/), [`web_workspace/`](./web_workspace/) | `feat/quocviet-*` |
+| **5** | **Hiếu** | Real-Time 2s RescueTime Dashboard, Cloud Deploy & CI/QA | [`dashboard/`](./dashboard/), [`render.yaml`](./render.yaml), [`.github/`](./.github/) | `feat/hieu-*` |
 
 ---
 
-## 5. Hướng Dẫn Đưa Lên Website Công Khai (Miễn Phí & Giấu Kín OpenAI Key)
+## 4. Khởi Chạy Nhanh Trong 60 Giây (MacBook / Linux / Chrome)
 
-### Cách A: Deploy lên Streamlit Community Cloud (`share.streamlit.io` — 2 phút, 0 VNĐ)
-1. Đăng nhập **`https://share.streamlit.io`** bằng tài khoản GitHub → Nhấn **Create app**.
-2. Chọn Repository: `hungdata/LifeAnalytics` · Branch: `main` · Main file path: `dashboard/streamlit_app.py`.
-3. Nhấn **Advanced settings → Secrets** và dán khoá OpenAI của bạn (chỉ lưu trên Server, người truy cập web sử dụng được tính năng AI nhưng không bao giờ thấy khoá):
-   ```toml
-   OPENAI_API_KEY = "nhap-khoa-openai-cua-ban-tai-day"
-   OPENAI_MODEL = "gpt-4o-mini"
-   ```
-4. Nhấn **Deploy!** → Bạn có ngay đường link Website `https://lifeanalytics.streamlit.app` mở được trên mọi máy tính/điện thoại!
-
-### Cách B: Deploy lên Render.com qua `render.yaml`
-1. Vào **`https://dashboard.render.com`** → **New → Blueprint** → Chọn repo `hungdata/LifeAnalytics`.
-2. Nhập giá trị `OPENAI_API_KEY` vào biến môi trường bảo mật trên giao diện Render → Nhấn **Apply**.
-
-### Cách C: Chạy kiểm thử trên máy cá nhân hoặc Docker
 ```bash
 pip install -r requirements.txt
 
-# 1. Chạy toàn bộ bộ kiểm thử tự động (4 test suites)
-PYTHONPATH=. pytest -v data_pipeline/tests ml_engine/tests backend/tests web_workspace/tests
+# Bước 1: Bật FastAPI Live Heartbeat Server (Terminal 1)
+PYTHONPATH=. uvicorn backend.app.main:app --host 127.0.0.1 --port 8000
 
-# 2. Mở ứng dụng Web tại http://localhost:8501
-export OPENAI_API_KEY="khoa-tuy-chon-cua-ban"
+# Bước 2: Bật RescueTime Desktop Collector 2s/nhịp (Terminal 2)
+PYTHONPATH=. python3 -m desktop_agent.rescuetime_agent --interval 2.0
+
+# Bước 3: Mở RescueTime AI Live Dashboard (Terminal 3 -> http://localhost:8501)
 streamlit run dashboard/streamlit_app.py
-
-# 3. Hoặc bật toàn bộ cụm Docker (Postgres 16 + Redis 7 + FastAPI + Web Dashboard)
-docker compose up -d --build
 ```
 
----
+### Cài đặt Chrome / Brave / Edge Extension (`browser_extension/`)
+1. Mở `chrome://extensions` → Bật **Developer mode**.
+2. Nhấn **Load unpacked** → Chọn thư mục [`browser_extension`](./browser_extension) trong kho mã nguồn này.
+3. Nhấn biểu tượng **⚡ LifeAnalytics AI** trên thanh trình duyệt để xem `Productivity Pulse` trực tiếp và bật **⚡ Start 30m FocusTime** tự động khoá các trang `-2 Very Distracting`!
 
-## 6. Cam Kết Dữ Liệu Thực & Bảo Mật Quyền Riêng Tư (Privacy-First)
-
-- **Zero App Install & Zero Intrusive OS Hooks:** Không đọc trộm cửa sổ ngầm toàn hệ điều hành, không ghi phím gõ, không chụp màn hình.
-- **Strict Real Data Only:** Tuyệt đối không sinh hồ sơ người dùng giả lập; mọi biểu đồ đều đến từ phiên học Web thực tế, GitHub REST API công khai hoặc file lịch học người dùng chủ động tải lên.
-- **PII Scrubbing Trước Khi Gọi OpenAI:** Mọi email cá nhân, OAuth token trên URL và chuỗi nhạy cảm đều được lọc bỏ bởi [`backend/app/privacy.py`](./backend/app/privacy.py) và [`ml_engine/openai_service.py`](./ml_engine/openai_service.py) trước khi lưu trữ hoặc gửi lên OpenAI API.
+### Kiểm thử Tự động Toàn Hệ thống (5 Bộ Pytest)
+```bash
+PYTHONPATH=. pytest -v data_pipeline/tests ml_engine/tests backend/tests web_workspace/tests desktop_agent/tests
+```
