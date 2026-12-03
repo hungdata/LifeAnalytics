@@ -1,0 +1,20 @@
+# =============================================================================
+# Render.com 1-Click Cloud Website Blueprint for LifeAnalytics (Pure Web)
+# Deploy at: https://dashboard.render.com -> New -> Blueprint
+# =============================================================================
+services:
+  - type: web
+    name: lifeanalytics-web
+    runtime: python
+    plan: free
+    buildCommand: pip install --upgrade pip && pip install -r requirements.txt
+    startCommand: streamlit run dashboard/streamlit_app.py --server.address=0.0.0.0 --server.port=$PORT --server.headless=true
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.11.9"
+      - key: TIMEZONE
+        value: Asia/Ho_Chi_Minh
+      - key: OPENAI_MODEL
+        value: gpt-4o-mini
+      - key: OPENAI_API_KEY
+        sync: false

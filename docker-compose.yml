@@ -1,20 +1,10 @@
 # =============================================================================
-# LifeAnalytics — Multi-Profile Docker Compose Infrastructure
-# =============================================================================
-# Usage:
-#   1. Lightweight MVP Stack (PostgreSQL 16 + Redis 7 + FastAPI + Streamlit, ~1.2GB RAM):
-#        docker compose up -d --build
-#      (or explicitly: `docker compose --profile mvp up -d --build`)
-#
-#   2. Full Medallion Lakehouse Stack (+ Kafka KRaft + MinIO S3 + Airflow, ~4.2GB RAM):
-#        docker compose --profile lakehouse up -d --build
+# LifeAnalytics (100% Pure Web + OpenAI Edition) — Multi-Profile Docker Compose
+#   Default Web Stack:   `docker compose up -d --build`
+#   Lakehouse Stack:     `docker compose --profile lakehouse up -d --build`
 # =============================================================================
 
 services:
-  # ---------------------------------------------------------------------------
-  # MVP CORE 1: PostgreSQL 16 (OLTP + Gold Layer Metrics Store)
-  # Automatically initializes all 12 tables from ./backend/sql/schema.sql
-  # ---------------------------------------------------------------------------
   postgres:
     image: postgres:16-alpine
     container_name: lifeanalytics-postgres
@@ -22,7 +12,7 @@ services:
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-lifeanalytics}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change_me_local_dev_only}
-      POSTGRES_DB: ${POSTGRES_DB:-lifeanalytics_db}
+      POSTGRES_DB: ${POSTGRES_DB:-lifeanalytics_web}
       TZ: ${TIMEZONE:-Asia/Ho_Chi_Minh}
     ports:
       - "${POSTGRES_PORT:-5432}:5432"
@@ -30,18 +20,11 @@ services:
       - postgres_data:/var/lib/postgresql/data
       - ./backend/sql/schema.sql:/docker-entrypoint-initdb.d/01_schema.sql:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-lifeanalytics} -d ${POSTGRES_DB:-lifeanalytics_db}"]
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-lifeanalytics} -d ${POSTGRES_DB:-lifeanalytics_web}"]
       interval: 10s
       timeout: 5s
       retries: 5
-    deploy:
-      resources:
-        limits:
-          memory: 512M
 
-  # ---------------------------------------------------------------------------
-  # MVP CORE 2: Redis 7 (Sub-50ms Dashboard Cache & Session Store)
-  # ---------------------------------------------------------------------------
   redis:
     image: redis:7-alpine
     container_name: lifeanalytics-redis
@@ -56,14 +39,7 @@ services:
       interval: 10s
       timeout: 3s
       retries: 5
-    deploy:
-      resources:
-        limits:
-          memory: 192M
 
-  # ---------------------------------------------------------------------------
-  # MVP CORE 3: FastAPI Backend (Event Ingestion, Privacy Scrubbing & Analytics API)
-  # ---------------------------------------------------------------------------
   backend:
     build:
       context: .
@@ -71,15 +47,11 @@ services:
     container_name: lifeanalytics-backend
     restart: unless-stopped
     environment:
-      APP_ENV: ${APP_ENV:-development}
       TIMEZONE: ${TIMEZONE:-Asia/Ho_Chi_Minh}
-      DATABASE_URL: postgresql://${POSTGRES_USER:-lifeanalytics}:${POSTGRES_PASSWORD:-change_me_local_dev_only}@postgres:5432/${POSTGRES_DB:-lifeanalytics_db}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_MODEL: ${OPENAI_MODEL:-gpt-4o-mini}
+      DATABASE_URL: postgresql://${POSTGRES_USER:-lifeanalytics}:${POSTGRES_PASSWORD:-change_me_local_dev_only}@postgres:5432/${POSTGRES_DB:-lifeanalytics_web}
       REDIS_URL: redis://redis:6379/0
-      ACTIVITYWATCH_URL: ${ACTIVITYWATCH_URL:-http://host.docker.internal:5600/api/0}
-      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
-      MINIO_ENDPOINT: http://minio:9000
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
     ports:
       - "${BACKEND_PORT:-8000}:8000"
     depends_on:
@@ -93,28 +65,18 @@ services:
       interval: 15s
       timeout: 5s
       retries: 5
-    deploy:
-      resources:
-        limits:
-          memory: 512M
 
-  # ---------------------------------------------------------------------------
-  # MVP CORE 4: Streamlit Personal Intelligence Dashboard
-  # Connects live to host ActivityWatch (port 5600) and FastAPI Backend (port 8000)
-  # ---------------------------------------------------------------------------
   dashboard:
     build:
       context: .
       dockerfile: Dockerfile.backend
-    container_name: lifeanalytics-dashboard
+    container_name: lifeanalytics-web-dashboard
     restart: unless-stopped
     environment:
       TIMEZONE: ${TIMEZONE:-Asia/Ho_Chi_Minh}
-      ACTIVITYWATCH_URL: ${ACTIVITYWATCH_URL:-http://host.docker.internal:5600/api/0}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_MODEL: ${OPENAI_MODEL:-gpt-4o-mini}
       BACKEND_URL: http://backend:8000
-      DATABASE_URL: postgresql://${POSTGRES_USER:-lifeanalytics}:${POSTGRES_PASSWORD:-change_me_local_dev_only}@postgres:5432/${POSTGRES_DB:-lifeanalytics_db}
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
     ports:
       - "8501:8501"
     depends_on:
@@ -129,24 +91,7 @@ services:
         "--server.port=8501",
         "--server.headless=true"
       ]
-    healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8501/_stcore/health"]
-      interval: 20s
-      timeout: 5s
-      retries: 5
-    deploy:
-      resources:
-        limits:
-          memory: 512M
 
-  # ===========================================================================
-  # LAKEHOUSE PROFILE SERVICES (Enabled via `docker compose --profile lakehouse up -d`)
-  # ===========================================================================
-
-  # ---------------------------------------------------------------------------
-  # LAKEHOUSE 1: Apache Kafka 3.7 in KRaft Mode (Zero ZooKeeper Overhead)
-  # Topics: `activity.raw`, `activity.cleaned`, `analytics.events`
-  # ---------------------------------------------------------------------------
   kafka:
     image: apache/kafka:3.7.0
     container_name: lifeanalytics-kafka
@@ -155,31 +100,17 @@ services:
     environment:
       KAFKA_NODE_ID: 1
       KAFKA_PROCESS_ROLES: broker,controller
-      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093,EXTERNAL://:29092
-      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,EXTERNAL://localhost:29092
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
       KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
-      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,EXTERNAL:PLAINTEXT
       KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
       KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
-      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
-      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
-      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
-      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
       KAFKA_HEAP_OPTS: "-Xmx512M -Xms256M"
     ports:
       - "9092:9092"
-      - "29092:29092"
     volumes:
       - kafka_data:/var/lib/kafka/data
-    deploy:
-      resources:
-        limits:
-          memory: 768M
 
-  # ---------------------------------------------------------------------------
-  # LAKEHOUSE 2: MinIO S3-Compatible Object Storage (Bronze & Silver Parquet Lake)
-  # API: http://localhost:9000 | Web Console: http://localhost:9001
-  # ---------------------------------------------------------------------------
   minio:
     image: minio/minio:latest
     container_name: lifeanalytics-minio
@@ -194,20 +125,7 @@ services:
       - "9001:9001"
     volumes:
       - minio_data:/data
-    healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
-      interval: 15s
-      timeout: 5s
-      retries: 5
-    deploy:
-      resources:
-        limits:
-          memory: 512M
 
-  # ---------------------------------------------------------------------------
-  # LAKEHOUSE 3: Apache Airflow Standalone (Medallion Bronze -> Silver -> Gold DAGs)
-  # Mounts ./data_pipeline/airflow_dags directly into /opt/airflow/dags
-  # ---------------------------------------------------------------------------
   airflow-standalone:
     image: apache/airflow:2.9.1-python3.11
     container_name: lifeanalytics-airflow
@@ -216,30 +134,14 @@ services:
     environment:
       AIRFLOW__CORE__EXECUTOR: SequentialExecutor
       AIRFLOW__CORE__LOAD_EXAMPLES: "false"
-      AIRFLOW__CORE__DEFAULT_TIMEZONE: ${TIMEZONE:-Asia/Ho_Chi_Minh}
       PYTHONPATH: /opt/airflow
-      DATABASE_URL: postgresql://${POSTGRES_USER:-lifeanalytics}:${POSTGRES_PASSWORD:-change_me_local_dev_only}@postgres:5432/${POSTGRES_DB:-lifeanalytics_db}
-      MINIO_ENDPOINT: http://minio:9000
-      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
-      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-change_me_minio_local_only}
-      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
     ports:
       - "8080:8080"
     volumes:
       - ./data_pipeline/airflow_dags:/opt/airflow/dags
       - ./data_pipeline:/opt/airflow/data_pipeline
-      - ./ml_engine:/opt/airflow/ml_engine
       - airflow_logs:/opt/airflow/logs
-    depends_on:
-      postgres:
-        condition: service_healthy
-      minio:
-        condition: service_healthy
     command: standalone
-    deploy:
-      resources:
-        limits:
-          memory: 1536M
 
 volumes:
   postgres_data:

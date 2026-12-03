@@ -1,4 +1,4 @@
-name: LifeAnalytics CI & Data Quality Gate
+name: LifeAnalytics Pure-Web & OpenAI CI
 
 on:
   push:
@@ -13,7 +13,7 @@ jobs:
   lint-and-test:
     name: Ruff Lint & Pytest Suite (Python 3.11)
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 8
 
     steps:
       - name: Checkout repository
@@ -25,26 +25,22 @@ jobs:
           python-version: "3.11"
           cache: "pip"
 
-      - name: Install project dependencies
+      - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Run Ruff critical syntax & undefined-symbol checks
+      - name: Run Ruff syntax & undefined-name checks
         run: |
-          ruff check --select E9,F63,F7,F82 data_pipeline ml_engine backend dashboard
+          ruff check --select E9,F63,F7,F82 data_pipeline ml_engine backend web_workspace dashboard
 
-      - name: Run Ruff full lint report
-        run: |
-          ruff check --exit-zero --statistics data_pipeline ml_engine backend dashboard
-
-      - name: Verify Streamlit dashboard bytecode compilation
+      - name: Compile Streamlit Pure-Web application
         run: |
           python -m py_compile dashboard/streamlit_app.py
 
-      - name: Run automated pytest suites (Data Pipeline, ML Engine, Backend)
+      - name: Run full pytest suite across all 4 backend/web/AI modules
         env:
           PYTHONPATH: ${{ github.workspace }}
           TIMEZONE: Asia/Ho_Chi_Minh
         run: |
-          pytest -v data_pipeline/tests ml_engine/tests backend/tests
+          pytest -v data_pipeline/tests ml_engine/tests backend/tests web_workspace/tests
