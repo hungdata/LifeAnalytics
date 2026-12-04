@@ -18,7 +18,7 @@
 | :--- | :--- | :--- |
 | **Giao diện Menu Bar macOS** | `LSUIElement=1` + `NSPopover` nhúng `WKWebView` | **Native Swift + SwiftUI `NSPopover` (`macos_app/`)** — siêu nhẹ, hiển thị trực tiếp `🔴 MM:SS` trên Menu Bar! |
 | **Độ trễ cập nhật số liệu** | Khoá cứng React Query `staleTime: 300*1e3` (**trễ 5 phút**, hiện `0m`) | **Cập nhật thời gian thực mỗi 2.0 giây** (`POST /api/v1/live/heartbeat` Continuous Merger + `@st.fragment(run_every=2)`). |
-| **Theo dõi URL Trình duyệt** | 22 trình duyệt WebKit & Chromium qua AppleEvents + WS cho Firefox | **Tái kiến thiết Clean-Room đủ 22 Bundle IDs** (Safari, Chrome, Arc, Brave, Edge, Opera, Vivaldi...) + **Manifest V3 Extension**. |
+| **Theo dõi URL Trình duyệt** | 22 trình duyệt WebKit & Chromium qua AppleEvents + WS cho Firefox | **Tái kiến thiết Clean-Room đủ 22 Bundle IDs** (`AEDeterminePermissionToAutomateTarget` + `AXTitle` smart fallback + **Nút 1-Click Cấp Quyền Tự Động** ngay trên Menu Bar & Web UI!). |
 | **Khiên Chặn FocusTime** | 2 cấp độ (`personal=1`, `personal_comm=2`) — tính năng trả phí | **Miễn phí 100% cả 2 cấp độ**: Level 1 chặn MXH (`-2`), Level 2 chặn cả Chat/Tin nhắn (`-1 & -2`) bằng AppleScript & Extension! |
 | **Chỉ số Daily Review & AI** | `Distraction shifts/hr`, `Comm shifts/hr`, `Goal Pace` | Đầy đủ bộ chỉ số Daily Review **+** **Cố vấn OpenAI `gpt-4o-mini`** hiểu ngữ cảnh học thuật vs giải trí (lọc sạch PII). |
 

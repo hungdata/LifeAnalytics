@@ -1,16 +1,19 @@
 import ApplicationServices
 import Cocoa
 import CoreGraphics
+import CoreServices
 import Foundation
 import SwiftUI
 
 // =============================================================================
-// LifeAnalytics.app — 100% Clean-Room Native macOS Menu Bar Agent & Popover
+// LifeAnalytics.app — Clean-Room Native macOS Menu Bar Agent (v5.0 UX Polish)
 //
-// Key Engineering Improvements over Legacy Trackers:
-// 1. Real-time 2.0s heartbeat & UI refresh (eliminating 5-minute 300s staleTime lag!)
-// 2. Native 22-Browser Bundle-ID AppleScript URL/Title & 2-Level FocusTime Shield
-// 3. Hardware HID idle time via CoreGraphics + `ioreg` fallback & AXTitle reader
+// Highlights:
+// 1. Official `AEDeterminePermissionToAutomateTarget` non-blocking permission probe
+//    (eliminating 0.45s osascript timeout traps so macOS "Allow" dialogs never get killed!)
+// 2. Smart `AXTitle` browser title cleaning & domain inference even before Automation
+// 3. 1-Click `requestAllMacOSPermissions()` inside both the SwiftUI Menu Bar Popover
+//    AND remotely triggerable from the Web Dashboard (`http://127.0.0.1:8501`)
 // =============================================================================
 
 struct BrowserRegistry {
@@ -57,6 +60,7 @@ struct NativeObservation: Codable {
     let url: String
     let idle_seconds: Double
     let ax_trusted: Bool
+    let automation_status: String
     let supported_browsers_count: Int
     let timestamp: String
 }
@@ -64,6 +68,7 @@ struct NativeObservation: Codable {
 final class MacOSCollectorEngine {
     static let shared = MacOSCollectorEngine()
     private var deniedAutomationBundles: Set<String> = []
+    private var isPromptingPermissions: Bool = false
 
     func hardwareIdleSeconds() -> Double {
         let cgIdle = CGEventSource.secondsSinceLastEventType(
@@ -89,8 +94,7 @@ final class MacOSCollectorEngine {
             let data = pipe.fileHandleForReading.readDataToEndOfFile()
             guard let out = String(data: data, encoding: .utf8) else { return 0.0 }
             if let range = out.range(of: #""HIDIdleTime"\s*=\s*(\d+)"#, options: .regularExpression) {
-                let matched = String(out[range])
-                let digits = matched.filter(\.isNumber)
+                let digits = String(out[range]).filter(\.isNumber)
                 if let ns = Double(digits) {
                     return ((ns / 1_000_000_000.0) * 100).rounded() / 100
                 }
@@ -123,8 +127,7 @@ final class MacOSCollectorEngine {
             info.waitUntilExit()
             let out = String(data: p2.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
             if let r = out.range(of: #""LSDisplayName"="([^"]+)""#, options: .regularExpression) {
-                let piece = String(out[r])
-                let parts = piece.split(separator: "\"")
+                let parts = String(out[r]).split(separator: "\"")
                 if parts.count >= 4 {
                     return String(parts[3])
                 }
@@ -147,10 +150,209 @@ final class MacOSCollectorEngine {
         return ""
     }
 
-    func queryBrowserActiveTab(bundleID: String) -> (domain: String, title: String, url: String) {
-        guard !bundleID.isEmpty, !deniedAutomationBundles.contains(bundleID) else {
-            return ("", "", "")
+    /// Official macOS TCC check via `AEDeterminePermissionToAutomateTarget`.
+    /// When `askUser == false`, returns instantly without popping or killing consent dialogs:
+    ///   0 (`noErr`) -> granted
+    ///   -1744 (`errAEEventWouldRequireUserConsent`) -> needs_consent
+    ///   -1743 (`errAEEventNotPermitted`) -> denied
+    func checkAutomationPermission(bundleID: String, askUser: Bool) -> OSStatus {
+        guard !bundleID.isEmpty, let data = bundleID.data(using: .utf8) else {
+            return OSStatus(paramErr)
         }
+        var targetDesc = AEAddressDesc()
+        let createErr: OSErr = data.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.baseAddress else { return OSErr(paramErr) }
+            return AECreateDesc(DescType(typeApplicationBundleID), base, data.count, &targetDesc)
+        }
+        guard createErr == noErr else { return OSStatus(createErr) }
+        defer { AEDisposeDesc(&targetDesc) }
+
+        return AEDeterminePermissionToAutomateTarget(
+            &targetDesc,
+            AEEventClass(kCoreEventClass),
+            AEEventID(kAEGetData),
+            askUser
+        )
+    }
+
+    func overallAutomationStatus(preferredBundleID: String = "") -> String {
+        if !preferredBundleID.isEmpty && BrowserRegistry.allSupportedBundleIDs.contains(preferredBundleID) {
+            let st = checkAutomationPermission(bundleID: preferredBundleID, askUser: false)
+            if st == noErr { return "granted" }
+            if st == -1743 { return "denied" }
+            if st == -1744 { return "needs_consent" }
+        }
+
+        let runningBrowsers = NSWorkspace.shared.runningApplications.compactMap { app -> String? in
+            guard let bid = app.bundleIdentifier, BrowserRegistry.allSupportedBundleIDs.contains(bid) else {
+                return nil
+            }
+            return bid
+        }
+        if runningBrowsers.isEmpty {
+            return "granted_or_idle"
+        }
+
+        var sawNeedsConsent = false
+        var sawDenied = false
+        for bid in runningBrowsers {
+            let st = checkAutomationPermission(bundleID: bid, askUser: false)
+            if st == noErr {
+                return "granted"
+            } else if st == -1743 {
+                sawDenied = true
+            } else if st == -1744 {
+                sawNeedsConsent = true
+            }
+        }
+        if sawDenied { return "denied" }
+        if sawNeedsConsent { return "needs_consent" }
+        return "needs_consent"
+    }
+
+    /// Smart `AXTitle` fallback: strips browser suffixes and infers known domains when URL Automation isn't granted yet.
+    func inferBrowserContextFromAXTitle(_ rawAXTitle: String) -> (cleanTitle: String, inferredDomain: String) {
+        guard !rawAXTitle.isEmpty else { return ("", "") }
+        var title = rawAXTitle
+
+        // Strip trailing Chrome/Brave/Edge profile suffixes and browser names
+        let browserPatterns = [
+            #" - Audio playing - Google Chrome.*$"#,
+            #" - Google Chrome.*$"#,
+            #" - Brave.*$"#,
+            #" - Microsoft Edge.*$"#,
+            #" - Arc.*$"#,
+            #" - Vivaldi.*$"#,
+            #" - Opera.*$"#,
+            #" — Safari.*$"#,
+            #" - Safari.*$"#,
+        ]
+        for pat in browserPatterns {
+            if let r = title.range(of: pat, options: .regularExpression) {
+                title.removeSubrange(r)
+            }
+        }
+        title = title.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let lower = title.lowercased()
+        var inferred = ""
+        let domainHints: [(markers: [String], domain: String)] = [
+            (["- youtube", "youtube"], "youtube.com"),
+            (["github", "pull request", "issues ·"], "github.com"),
+            (["chatgpt"], "chatgpt.com"),
+            (["claude"], "claude.ai"),
+            (["coursera"], "coursera.org"),
+            (["leetcode"], "leetcode.com"),
+            (["kaggle"], "kaggle.com"),
+            (["stack overflow", "stackoverflow"], "stackoverflow.com"),
+            (["google docs", "google tài liệu"], "docs.google.com"),
+            (["lifeanalytics"], "localhost:8501"),
+            (["facebook"], "facebook.com"),
+            (["tiktok"], "tiktok.com"),
+            (["instagram"], "instagram.com"),
+            (["netflix"], "netflix.com"),
+            (["reddit"], "reddit.com"),
+            (["zalo"], "chat.zalo.me"),
+        ]
+        for item in domainHints {
+            if item.markers.contains(where: { lower.contains($0) }) {
+                inferred = item.domain
+                break
+            }
+        }
+        return (title, inferred)
+    }
+
+    func openSystemSettingsPane(_ anchor: String) {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(anchor)") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    /// 1-Click Official Permission Requester (Accessibility + Browser Automation + System Settings Jump).
+    func requestAllMacOSPermissions(completion: (() -> Void)? = nil) {
+        guard !isPromptingPermissions else { return }
+        isPromptingPermissions = true
+        deniedAutomationBundles.removeAll()
+
+        DispatchQueue.main.async {
+            let promptKey = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
+            let trusted = AXIsProcessTrustedWithOptions([promptKey: true] as CFDictionary)
+            if !trusted {
+                self.openSystemSettingsPane("Privacy_Accessibility")
+            }
+        }
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            defer {
+                self.isPromptingPermissions = false
+                DispatchQueue.main.async { completion?() }
+            }
+
+            let runningSet = Set(
+                NSWorkspace.shared.runningApplications.compactMap { $0.bundleIdentifier }
+            )
+            let priorityOrder = [
+                "com.google.Chrome",
+                "com.apple.Safari",
+                "company.thebrowser.Browser",
+                "com.brave.Browser",
+                "com.microsoft.edgemac",
+            ]
+            var targets: [String] = priorityOrder.filter { runningSet.contains($0) }
+            for bid in BrowserRegistry.allSupportedBundleIDs where runningSet.contains(bid) && !targets.contains(bid) {
+                targets.append(bid)
+            }
+
+            var anyDeniedOrNeedsSettings = targets.isEmpty
+            for bid in targets {
+                let status = self.checkAutomationPermission(bundleID: bid, askUser: true)
+                if status == -1743 {
+                    anyDeniedOrNeedsSettings = true
+                } else {
+                    // Execute a harmless AppleEvent with NO premature kill timeout so macOS registers the switch
+                    let scriptSrc = """
+                    tell application id "\(bid)"
+                        count of windows
+                    end tell
+                    """
+                    var errDict: NSDictionary?
+                    let appleScript = NSAppleScript(source: scriptSrc)
+                    _ = appleScript?.executeAndReturnError(&errDict)
+                    if errDict != nil {
+                        anyDeniedOrNeedsSettings = true
+                    }
+                }
+            }
+
+            if anyDeniedOrNeedsSettings {
+                DispatchQueue.main.async {
+                    self.openSystemSettingsPane("Privacy_Automation")
+                }
+            }
+        }
+    }
+
+    func queryBrowserActiveTab(bundleID: String) -> (domain: String, title: String, url: String, status: String) {
+        guard !bundleID.isEmpty, BrowserRegistry.allSupportedBundleIDs.contains(bundleID) else {
+            return ("", "", "", "not_browser")
+        }
+        if deniedAutomationBundles.contains(bundleID) {
+            return ("", "", "", "denied")
+        }
+
+        let perm = checkAutomationPermission(bundleID: bundleID, askUser: false)
+        if perm == -1744 {
+            return ("", "", "", "needs_consent")
+        }
+        if perm == -1743 {
+            deniedAutomationBundles.insert(bundleID)
+            return ("", "", "", "denied")
+        }
+        if perm != noErr {
+            return ("", "", "", "unavailable")
+        }
+
         let script: String
         if BrowserRegistry.webkitBundleIDs.contains(bundleID) {
             script = """
@@ -160,7 +362,7 @@ final class MacOSCollectorEngine {
                 end if
             end tell
             """
-        } else if BrowserRegistry.chromiumBundleIDs.contains(bundleID) {
+        } else {
             script = """
             tell application id "\(bundleID)"
                 if (count of windows) > 0 then
@@ -168,26 +370,23 @@ final class MacOSCollectorEngine {
                 end if
             end tell
             """
-        } else {
-            return ("", "", "")
         }
 
-        guard let out = runOsascriptWithTimeout(script: script, timeoutSec: 0.45) else {
-            deniedAutomationBundles.insert(bundleID)
-            return ("", "", "")
+        guard let out = runOsascript(script: script, timeoutSec: 2.0) else {
+            return ("", "", "", "granted")
         }
         let parts = out.components(separatedBy: "|||")
-        guard parts.count >= 2 else { return ("", "", "") }
+        guard parts.count >= 2 else { return ("", "", "", "granted") }
         let rawURL = parts[0].trimmingCharacters(in: .whitespacesAndNewlines)
         let tabTitle = parts[1].trimmingCharacters(in: .whitespacesAndNewlines)
         let host = (URL(string: rawURL)?.host ?? "").lowercased()
         let cleanDomain = host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
-        return (cleanDomain, tabTitle, rawURL)
+        return (cleanDomain, tabTitle, rawURL, "granted")
     }
 
     func redirectDistractingBrowserTab(bundleID: String, blockedDomain: String) {
         guard BrowserRegistry.allSupportedBundleIDs.contains(bundleID),
-              !deniedAutomationBundles.contains(bundleID) else { return }
+              checkAutomationPermission(bundleID: bundleID, askUser: false) == noErr else { return }
         let encoded = blockedDomain.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? blockedDomain
         let shieldURL = "http://127.0.0.1:8501/?focustime_blocked=1&domain=\(encoded)"
         let script: String
@@ -208,11 +407,11 @@ final class MacOSCollectorEngine {
             end tell
             """
         }
-        _ = runOsascriptWithTimeout(script: script, timeoutSec: 0.6)
+        _ = runOsascript(script: script, timeoutSec: 2.0)
         NSSound.beep()
     }
 
-    private func runOsascriptWithTimeout(script: String, timeoutSec: TimeInterval) -> String? {
+    private func runOsascript(script: String, timeoutSec: TimeInterval) -> String? {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
         proc.arguments = ["-e", script]
@@ -242,16 +441,28 @@ final class MacOSCollectorEngine {
         let bundleID = frontApp?.bundleIdentifier ?? ""
         let pid = frontApp?.processIdentifier ?? 0
         let idle = hardwareIdleSeconds()
+        let axTrusted = AXIsProcessTrusted()
 
         var domain = ""
-        var title = readFocusedAXWindowTitle(pid: pid)
+        let rawAXTitle = readFocusedAXWindowTitle(pid: pid)
+        var title = rawAXTitle
         var url = ""
+        var autoStatus = overallAutomationStatus(preferredBundleID: bundleID)
 
-        if enrichBrowser && BrowserRegistry.allSupportedBundleIDs.contains(bundleID) {
-            let tabInfo = queryBrowserActiveTab(bundleID: bundleID)
-            domain = tabInfo.domain
-            if !tabInfo.title.isEmpty { title = tabInfo.title }
-            url = tabInfo.url
+        if BrowserRegistry.allSupportedBundleIDs.contains(bundleID) {
+            if enrichBrowser {
+                let tabInfo = queryBrowserActiveTab(bundleID: bundleID)
+                domain = tabInfo.domain
+                if !tabInfo.title.isEmpty { title = tabInfo.title }
+                url = tabInfo.url
+                autoStatus = tabInfo.status
+            }
+            // Smart AXTitle fallback whenever AppleScript URL isn't available yet
+            if domain.isEmpty && !rawAXTitle.isEmpty {
+                let fallback = inferBrowserContextFromAXTitle(rawAXTitle)
+                if !fallback.cleanTitle.isEmpty { title = fallback.cleanTitle }
+                if !fallback.inferredDomain.isEmpty { domain = fallback.inferredDomain }
+            }
         }
         if title.isEmpty { title = appName }
 
@@ -265,7 +476,8 @@ final class MacOSCollectorEngine {
             window_title: title,
             url: url,
             idle_seconds: idle,
-            ax_trusted: AXIsProcessTrusted(),
+            ax_trusted: axTrusted,
+            automation_status: autoStatus,
             supported_browsers_count: BrowserRegistry.allSupportedBundleIDs.count,
             timestamp: iso
         )
@@ -278,6 +490,8 @@ final class MacOSCollectorEngine {
 
 final class AgentViewModel: ObservableObject {
     @Published var backendOnline: Bool = false
+    @Published var axTrusted: Bool = AXIsProcessTrusted()
+    @Published var automationStatus: String = "needs_consent"
     @Published var liveApp: String = "Starting..."
     @Published var liveDomain: String = ""
     @Published var liveCategory: String = "Productivity"
@@ -294,7 +508,7 @@ final class AgentViewModel: ObservableObject {
     @Published var focusTimeActive: Bool = false
     @Published var focusTimeRemainingSec: Int = 0
     @Published var selectedMinutes: Int = 30
-    @Published var selectedBlockLevel: Int = 1 // 1 = Standard (-2), 2 = Strict (-2 & -1)
+    @Published var selectedBlockLevel: Int = 1
     @Published var pausedUntil: Date? = nil
 
     let backendURL = ProcessInfo.processInfo.environment["BACKEND_URL"] ?? "http://127.0.0.1:8000"
@@ -303,6 +517,16 @@ final class AgentViewModel: ObservableObject {
     var isPaused: Bool {
         if let until = pausedUntil, until > Date() { return true }
         return false
+    }
+
+    var automationGranted: Bool {
+        automationStatus == "granted" || automationStatus == "granted_or_idle"
+    }
+
+    func requestPermissionsNow() {
+        MacOSCollectorEngine.shared.requestAllMacOSPermissions { [weak self] in
+            self?.tickHeartbeat()
+        }
     }
 
     func togglePause15Min() {
@@ -349,6 +573,10 @@ final class AgentViewModel: ObservableObject {
         }
         DispatchQueue.global(qos: .utility).async {
             let snap = MacOSCollectorEngine.shared.captureSnapshot(enrichBrowser: true)
+            DispatchQueue.main.async {
+                self.axTrusted = snap.ax_trusted
+                self.automationStatus = snap.automation_status
+            }
             self.sendHeartbeat(snap: snap)
             self.fetchLiveStatus()
         }
@@ -369,6 +597,8 @@ final class AgentViewModel: ObservableObject {
             "url": snap.url,
             "idle_seconds": snap.idle_seconds,
             "is_audible": false,
+            "ax_trusted": snap.ax_trusted,
+            "automation_status": snap.automation_status,
             "timestamp": snap.timestamp,
         ]
         req.httpBody = try? JSONSerialization.data(withJSONObject: body)
@@ -376,12 +606,18 @@ final class AgentViewModel: ObservableObject {
         URLSession.shared.dataTask(with: req) { data, resp, _ in
             guard let http = resp as? HTTPURLResponse, http.statusCode == 200,
                   let data = data,
-                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let ft = json["focustime"] as? [String: Any],
-                  let shouldBlock = ft["should_block"] as? Bool,
-                  shouldBlock else { return }
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
 
-            if !snap.bundle_id.isEmpty {
+            if let triggerPrompt = json["trigger_permission_prompt"] as? Bool, triggerPrompt {
+                MacOSCollectorEngine.shared.requestAllMacOSPermissions { [weak self] in
+                    self?.tickHeartbeat()
+                }
+            }
+
+            if let ft = json["focustime"] as? [String: Any],
+               let shouldBlock = ft["should_block"] as? Bool,
+               shouldBlock,
+               !snap.bundle_id.isEmpty {
                 MacOSCollectorEngine.shared.redirectDistractingBrowserTab(
                     bundleID: snap.bundle_id,
                     blockedDomain: snap.domain.isEmpty ? snap.app_name : snap.domain
@@ -453,7 +689,7 @@ final class AgentViewModel: ObservableObject {
 }
 
 // =============================================================================
-// Dark-Mode SwiftUI Popover View (360 x 510)
+// Dark-Mode SwiftUI Popover View (360 x 560)
 // =============================================================================
 
 struct PopoverDashboardView: View {
@@ -470,7 +706,7 @@ struct PopoverDashboardView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 10) {
             // Header Pill
             HStack {
                 Text(vm.isPaused ? "⏸ Tracking Paused" : (vm.focusTimeActive ? "🔴 FocusTime Shield" : "🟢 Live Tracking (2s)"))
@@ -485,15 +721,49 @@ struct PopoverDashboardView: View {
                     .foregroundColor(vm.backendOnline ? .green : .orange)
             }
 
-            // Currently Tracked Foreground App & Domain Card
+            // macOS Permissions Banner & 1-Click Auto-Grant Button
             VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    Text(vm.axTrusted ? "Accessibility: 🟢 Đã bật" : "Accessibility: 🟠 Cần bật")
+                        .font(.system(size: 10, weight: .semibold))
+                    Spacer()
+                    Text(vm.automationGranted ? "URL Tab: 🟢 Đã bật" : "URL Tab: 🟠 Cần cấp quyền")
+                        .font(.system(size: 10, weight: .semibold))
+                }
+                if !vm.axTrusted || !vm.automationGranted {
+                    Button(action: { vm.requestPermissionsNow() }) {
+                        Text("🔓 Cấp Quyền Đọc Tab Web & Cửa Sổ (Tự Mở Cài Đặt)")
+                            .font(.system(size: 11, weight: .bold))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 4)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.orange)
+                }
+                HStack(spacing: 10) {
+                    Button("⚙️ Mở Accessibility") {
+                        MacOSCollectorEngine.shared.openSystemSettingsPane("Privacy_Accessibility")
+                    }
+                    Spacer()
+                    Button("🌐 Mở Automation") {
+                        MacOSCollectorEngine.shared.openSystemSettingsPane("Privacy_Automation")
+                    }
+                }
+                .font(.system(size: 10))
+            }
+            .padding(8)
+            .background(Color.white.opacity(0.06))
+            .cornerRadius(10)
+
+            // Currently Tracked Foreground App & Domain Card
+            VStack(alignment: .leading, spacing: 5) {
                 HStack {
                     Text(vm.liveDomain.isEmpty ? vm.liveApp : "\(vm.liveApp) · \(vm.liveDomain)")
-                        .font(.system(size: 14, weight: .bold))
+                        .font(.system(size: 13, weight: .bold))
                         .lineLimit(1)
                     Spacer()
                     Text(vm.formatHMS(vm.liveStreakSec))
-                        .font(.system(size: 14, weight: .heavy, design: .monospaced))
+                        .font(.system(size: 13, weight: .heavy, design: .monospaced))
                         .foregroundColor(.yellow)
                 }
                 HStack(spacing: 8) {
@@ -507,15 +777,15 @@ struct PopoverDashboardView: View {
                     Spacer()
                 }
             }
-            .padding(10)
+            .padding(9)
             .background(Color.white.opacity(0.06))
             .cornerRadius(10)
 
             // Daily Goal Progress & Daily Review Metrics
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 7) {
                 HStack {
                     Text("🎯 Focus Work: \(vm.formatMinutesSummary(vm.focusWorkSec)) / \(String(format: "%.1fh", vm.goalHours))")
-                        .font(.system(size: 13, weight: .bold))
+                        .font(.system(size: 12, weight: .bold))
                     Spacer()
                     Text(vm.goalPaceMessage)
                         .font(.system(size: 11, weight: .semibold))
@@ -527,7 +797,7 @@ struct PopoverDashboardView: View {
                 HStack {
                     VStack(alignment: .leading) {
                         Text("\(Int(vm.pulseScore.rounded()))")
-                            .font(.system(size: 22, weight: .heavy))
+                            .font(.system(size: 20, weight: .heavy))
                             .foregroundColor(.green)
                         Text("Pulse (0-100)")
                             .font(.system(size: 10))
@@ -536,7 +806,7 @@ struct PopoverDashboardView: View {
                     Spacer()
                     VStack(alignment: .leading) {
                         Text(String(format: "%.1f/hr", vm.distractionShiftsPerHr))
-                            .font(.system(size: 15, weight: .bold))
+                            .font(.system(size: 14, weight: .bold))
                         Text("Distraction shifts")
                             .font(.system(size: 10))
                             .foregroundColor(.secondary)
@@ -544,21 +814,21 @@ struct PopoverDashboardView: View {
                     Spacer()
                     VStack(alignment: .leading) {
                         Text(String(format: "%.1f/hr", vm.commShiftsPerHr))
-                            .font(.system(size: 15, weight: .bold))
+                            .font(.system(size: 14, weight: .bold))
                         Text("Comm shifts")
                             .font(.system(size: 10))
                             .foregroundColor(.secondary)
                     }
                 }
             }
-            .padding(10)
+            .padding(9)
             .background(Color.white.opacity(0.06))
             .cornerRadius(10)
 
             // 2-Level FocusTime Launcher
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 7) {
                 Text("⚡ FocusTime Distraction Shield")
-                    .font(.system(size: 13, weight: .bold))
+                    .font(.system(size: 12, weight: .bold))
 
                 Picker("Duration", selection: $vm.selectedMinutes) {
                     Text("15m").tag(15)
@@ -579,14 +849,14 @@ struct PopoverDashboardView: View {
                             ? "⏹ Stop FocusTime (\(vm.formatHMS(Double(vm.focusTimeRemainingSec))))"
                             : "▶ Start \(vm.selectedMinutes)m FocusTime"
                     )
-                    .font(.system(size: 13, weight: .bold))
+                    .font(.system(size: 12, weight: .bold))
                     .frame(maxWidth: .infinity)
-                    .padding(.vertical, 6)
+                    .padding(.vertical, 5)
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(vm.focusTimeActive ? .red : .blue)
             }
-            .padding(10)
+            .padding(9)
             .background(Color.white.opacity(0.06))
             .cornerRadius(10)
 
@@ -610,8 +880,8 @@ struct PopoverDashboardView: View {
             }
             .font(.system(size: 11, weight: .semibold))
         }
-        .padding(14)
-        .frame(width: 360, height: 500)
+        .padding(12)
+        .frame(width: 360, height: 550)
         .preferredColorScheme(.dark)
     }
 }
@@ -632,7 +902,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusItem.button?.action = #selector(togglePopover(_:))
         statusItem.button?.target = self
 
-        popover.contentSize = NSSize(width: 360, height: 500)
+        popover.contentSize = NSSize(width: 360, height: 550)
         popover.behavior = .transient
         popover.contentViewController = NSHostingController(rootView: PopoverDashboardView(vm: viewModel))
 

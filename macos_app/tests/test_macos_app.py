@@ -36,6 +36,9 @@ def test_swift_source_registers_all_22_webkit_and_chromium_browser_bundle_ids() 
         "ru.yandex.desktop.yandex-browser",
     ):
         assert bundle_id in swift_src
+    assert "AEDeterminePermissionToAutomateTarget" in swift_src
+    assert "AXIsProcessTrustedWithOptions" in swift_src
+    assert "requestAllMacOSPermissions" in swift_src
 
 
 def test_compiled_macos_mach_o_binary_headless_once_probe() -> None:
@@ -54,5 +57,7 @@ def test_compiled_macos_mach_o_binary_headless_once_probe() -> None:
     payload = json.loads(proc.stdout.strip())
     assert payload["source"] == "macos_native_app"
     assert payload["supported_browsers_count"] == 22
+    assert isinstance(payload["ax_trusted"], bool)
+    assert isinstance(payload["automation_status"], str)
     assert payload["idle_seconds"] >= 0.0
     assert len(payload["app_name"]) > 0

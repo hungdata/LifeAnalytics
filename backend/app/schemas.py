@@ -17,7 +17,14 @@ class LiveHeartbeatRequest(BaseModel):
     url: str = Field(default="", max_length=1024)
     idle_seconds: float = Field(default=0.0, ge=0.0)
     is_audible: bool = False
+    ax_trusted: bool | None = None
+    automation_status: str | None = Field(default=None, max_length=40)
     timestamp: datetime | None = None
+
+
+class MacOSPermissionTriggerRequest(BaseModel):
+    user_id: str = Field(default="local_user", max_length=64)
+    open_settings_immediately: bool = True
 
 
 class FocusTimeStartRequest(BaseModel):

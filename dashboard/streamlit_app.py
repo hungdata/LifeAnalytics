@@ -143,6 +143,19 @@ def trigger_focustime(backend_url: str, start: bool, minutes: int = 30, block_le
         st.error("Không kết nối được FastAPI Backend để bật/tắt FocusTime.")
 
 
+def trigger_macos_permissions(backend_url: str) -> bool:
+    """Trigger `LifeAnalytics.app` to pop official macOS Accessibility & Automation dialogs."""
+    try:
+        resp = requests.post(
+            f"{backend_url}/api/v1/macos/request-permissions",
+            json={"user_id": "local_user", "open_settings_immediately": True},
+            timeout=2.5,
+        )
+        return resp.ok
+    except requests.RequestException:
+        return False
+
+
 def render_focustime_shield_banner_if_redirected() -> None:
     """Show bold FocusTime Shield banner when native AppleScript / Extension redirects a distracting tab."""
     try:
@@ -176,6 +189,7 @@ def render_rescuetime_live_tab(backend_url: str, daily_goal_hours: float, ft_blo
         cur = status["current_activity"]
         today = status["today"]
         ft = status["focustime"]
+        perms = status.get("permissions") or {}
 
         if cur["is_tracking"]:
             lvl = int(cur["productivity_level"])
@@ -214,6 +228,43 @@ def render_rescuetime_live_tab(backend_url: str, daily_goal_hours: float, ft_blo
                 "📡 Backend đang chạy (`🟢 Online`), đang chờ nhịp tim đầu tiên từ "
                 "`LifeAnalytics.app` (Menu Bar), `desktop_agent`, hoặc **Chrome Extension**..."
             )
+
+        # 1-Click macOS Accessibility & Browser URL Automation Permission Bar
+        ax_val = perms.get("ax_trusted")
+        auto_val = str(perms.get("automation_status") or "unknown")
+        ax_badge = "🟢 Đã bật" if ax_val is True else ("🟠 Cần bật" if ax_val is False else "⚪ Đang dò")
+        auto_ok = auto_val in {"granted", "granted_or_idle"}
+        auto_badge = (
+            "🟢 Đã bật"
+            if auto_ok
+            else ("🔴 Bị tắt trong Cài đặt" if auto_val == "denied" else "🟠 Cần bấm Allow")
+        )
+        needs_perm_attention = (ax_val is False) or (not auto_ok and auto_val != "unknown")
+
+        with st.expander(
+            f"🔐 Trạng Thái Quyền macOS (Accessibility: {ax_badge} · Browser URL Automation: {auto_badge})",
+            expanded=needs_perm_attention,
+        ):
+            p_col1, p_col2 = st.columns([1.8, 1.2])
+            with p_col1:
+                st.markdown(
+                    f"- **Đọc tiêu đề cửa sổ (`Accessibility`):** **{ax_badge}**\n"
+                    f"- **Đọc URL Tab Chrome / Safari / Arc (`Automation`):** **{auto_badge}** (`{auto_val}`)\n"
+                    "- *Mẹo:* Khi chưa bật Automation, `LifeAnalytics.app` vẫn tự động suy luận tên trang từ tiêu đề cửa sổ `AXTitle`!"
+                )
+            with p_col2:
+                if st.button(
+                    "🔓 Bấm Cấp Quyền Tự Động (Mở Hộp Thoại Allow & Cài Đặt macOS)",
+                    type="primary" if needs_perm_attention else "secondary",
+                    use_container_width=True,
+                ):
+                    if trigger_macos_permissions(backend_url):
+                        st.toast(
+                            "Đã gửi lệnh tới LifeAnalytics.app! Hãy bấm 'Allow / Cho phép' hoặc bật công tắc trong System Settings vừa mở.",
+                            icon="🔓",
+                        )
+                    else:
+                        st.error("Không gửi được yêu cầu tới Backend.")
 
         k1, k2, k3, k4, k5 = st.columns(5)
         k1.metric(

@@ -85,6 +85,34 @@ def test_live_heartbeat_2_level_focustime_and_daily_review_shifts() -> None:
     assert status["today"]["comm_shifts_per_hour"] > 0
     assert status["today"]["goal_pace_message"] in {"Goal met!", "On pace", "Tight pace"}
 
+    # 4. 1-Click macOS Permission trigger sets pending_prompt & consumes it on next heartbeat
+    trig = client.post(
+        "/api/v1/macos/request-permissions",
+        json={"user_id": "rt_tester", "open_settings_immediately": False},
+    ).json()
+    assert trig["status"] == "queued"
+
+    r3 = client.post(
+        "/api/v1/live/heartbeat",
+        json={
+            "user_id": "rt_tester",
+            "source": "macos_native_app",
+            "app_name": "Google Chrome",
+            "domain": "github.com",
+            "window_title": "hungdata/LifeAnalytics",
+            "idle_seconds": 0.1,
+            "ax_trusted": True,
+            "automation_status": "granted",
+            "timestamp": (t0 + timedelta(seconds=6)).isoformat(),
+        },
+    ).json()
+    assert r3["trigger_permission_prompt"] is True
+
+    status_after = client.get("/api/v1/live/status", params={"user_id": "rt_tester"}).json()
+    assert status_after["permissions"]["ax_trusted"] is True
+    assert status_after["permissions"]["automation_status"] == "granted"
+    assert status_after["permissions"]["pending_prompt"] is False
+
     client.post("/api/v1/focustime/stop", json={"user_id": "rt_tester"})
 
 

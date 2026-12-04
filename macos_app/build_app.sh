@@ -54,8 +54,9 @@ fi
   -framework Cocoa \
   -framework SwiftUI \
   -framework ApplicationServices \
-  -framework CoreGraphics
+  -framework CoreGraphics \
+  -framework CoreServices
 
-/usr/bin/codesign --force --deep --sign - "${APP_BUNDLE}" >/dev/null 2>&1 || true
+/usr/bin/codesign --force --deep --sign - --identifier "io.hungdata.LifeAnalytics" "${APP_BUNDLE}" >/dev/null 2>&1 || true
 
 echo "Built native macOS bundle: ${APP_BUNDLE}"

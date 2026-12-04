@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import hashlib
 import os
+import subprocess
+import sys
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -32,6 +34,7 @@ from backend.app.schemas import (
     FocusTimeStartRequest,
     FocusTimeStopRequest,
     LiveHeartbeatRequest,
+    MacOSPermissionTriggerRequest,
     RuleOverrideRequest,
     UserGoalRequest,
 )
@@ -85,6 +88,8 @@ class RescueTimeStateRepository:
         self.comm_shifts: dict[str, int] = {}
         self.focustime_by_user: dict[str, dict[str, Any]] = {}
         self.rule_overrides: dict[str, dict[str, dict[str, Any]]] = {}
+        self.permissions_by_user: dict[str, dict[str, Any]] = {}
+        self.pending_permission_prompt: dict[str, bool] = {}
         self.feedback: list[dict[str, Any]] = []
         self.goals: list[dict[str, Any]] = []
 
@@ -97,6 +102,8 @@ class RescueTimeStateRepository:
         self.comm_shifts.clear()
         self.focustime_by_user.clear()
         self.rule_overrides.clear()
+        self.permissions_by_user.clear()
+        self.pending_permission_prompt.clear()
         self.feedback.clear()
         self.goals.clear()
 
@@ -184,11 +191,21 @@ def ingest_live_heartbeat(hb: LiveHeartbeatRequest) -> dict[str, Any]:
     """Real-time 2s RescueTime heartbeat processor & Continuous Interval Merger."""
     now_utc = _ensure_utc(hb.timestamp)
     ft_state = repo.get_focustime_state(hb.user_id, now_utc)
+    trigger_prompt = bool(repo.pending_permission_prompt.pop(hb.user_id, False))
+
+    if hb.ax_trusted is not None or hb.automation_status is not None:
+        prev_perm = repo.permissions_by_user.get(hb.user_id, {})
+        repo.permissions_by_user[hb.user_id] = {
+            "ax_trusted": hb.ax_trusted if hb.ax_trusted is not None else prev_perm.get("ax_trusted"),
+            "automation_status": hb.automation_status or prev_perm.get("automation_status", "unknown"),
+            "updated_at": now_utc.isoformat(),
+        }
 
     if is_excluded_web_source(hb.window_title, hb.url or hb.domain, hb.app_name):
         return {
             "status": "ignored_privacy_blacklist",
             "is_idle": False,
+            "trigger_permission_prompt": trigger_prompt,
             "focustime": {**ft_state, "should_block": False},
         }
 
@@ -238,6 +255,7 @@ def ingest_live_heartbeat(hb: LiveHeartbeatRequest) -> dict[str, Any]:
             "is_idle": True,
             "productivity_level": prod_level,
             "category": category,
+            "trigger_permission_prompt": trigger_prompt,
             "focustime": {**ft_state, "should_block": False},
         }
 
@@ -261,6 +279,7 @@ def ingest_live_heartbeat(hb: LiveHeartbeatRequest) -> dict[str, Any]:
                 "productivity_level": prod_level,
                 "level_label": LEVEL_LABELS[prod_level],
                 "category": category,
+                "trigger_permission_prompt": trigger_prompt,
                 "focustime": {**ft_state, "should_block": should_block},
             }
 
@@ -303,6 +322,7 @@ def ingest_live_heartbeat(hb: LiveHeartbeatRequest) -> dict[str, Any]:
         "productivity_level": prod_level,
         "level_label": LEVEL_LABELS[prod_level],
         "category": category,
+        "trigger_permission_prompt": trigger_prompt,
         "focustime": {**ft_state, "should_block": should_block},
     }
 
@@ -514,7 +534,51 @@ def get_live_rescuetime_status(
             "context_switches": switches,
         },
         "focustime": repo.get_focustime_state(user_id, now_utc),
+        "permissions": {
+            "ax_trusted": repo.permissions_by_user.get(user_id, {}).get("ax_trusted"),
+            "automation_status": repo.permissions_by_user.get(user_id, {}).get("automation_status", "unknown"),
+            "pending_prompt": bool(repo.pending_permission_prompt.get(user_id, False)),
+        },
         "rule_overrides": repo.rule_overrides.get(user_id, {}),
+    }
+
+
+@app.post("/api/v1/macos/request-permissions")
+def request_macos_permissions(req: MacOSPermissionTriggerRequest) -> dict[str, Any]:
+    """
+    Queue a one-shot permission request consumed by `LifeAnalytics.app` on its next 2s
+    heartbeat, and optionally open macOS System Settings -> Privacy & Security directly.
+    """
+    repo.pending_permission_prompt[req.user_id] = True
+    opened_settings = False
+
+    hb_meta = repo.last_heartbeat_meta.get(req.user_id)
+    native_app_recent = bool(
+        hb_meta
+        and hb_meta.get("source") == "macos_native_app"
+        and (datetime.now(timezone.utc) - hb_meta["seen_at"]).total_seconds() < 10.0
+    )
+
+    # If LifeAnalytics.app is not actively polling yet and we are on macOS, open System Settings directly
+    if req.open_settings_immediately and sys.platform == "darwin" and not native_app_recent:
+        try:
+            subprocess.Popen(
+                [
+                    "/usr/bin/open",
+                    "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation",
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            opened_settings = True
+        except OSError:
+            opened_settings = False
+
+    return {
+        "status": "queued",
+        "user_id": req.user_id,
+        "native_app_polling": native_app_recent,
+        "opened_settings_fallback": opened_settings,
     }
 
 
