@@ -174,15 +174,31 @@ def refresh_live_ai_nudge(backend_url: str, goal_hours: float, api_key: str = ""
 
 
 def render_focustime_shield_banner_if_redirected() -> None:
-    """Show bold FocusTime Shield banner when native AppleScript / Extension redirects a distracting tab."""
+    """Show full-width Hyper-Focus Shield screen when native AppleScript / Extension redirects Facebook/MXH."""
     try:
         qp = st.query_params
         if str(qp.get("focustime_blocked", "")) == "1":
-            dom = sanitize_text(str(qp.get("domain", "trang gây xao nhãng")))
-            st.error(
-                f"🛡️ **LifeAnalytics FocusTime đã chặn `{dom}` để bảo vệ mạch tập trung của bạn!** "
-                "Hãy quay lại cửa sổ IDE hoặc tài liệu học tập để hoàn thành phiên Deep Work."
+            dom = sanitize_text(str(qp.get("domain", "facebook.com")))
+            st.markdown(
+                f"""
+                <div style="background:linear-gradient(135deg,#450a0a 0%,#0f172a 100%);
+                            border:2px solid #ef4444;border-radius:18px;padding:28px 24px;
+                            text-align:center;margin-bottom:20px;box-shadow:0 16px 40px rgba(239,68,68,0.28);">
+                  <div style="font-size:46px;">🛡️</div>
+                  <div style="font-size:24px;font-weight:900;color:#fca5a5;margin-top:6px;">
+                    HYPER FOCUS ĐANG BẬT — ĐÃ CHẶN CỨNG <code>{dom}</code>!
+                  </div>
+                  <div style="font-size:15px;color:#e2e8f0;margin-top:10px;">
+                    LifeAnalytics đã tự động thu hồi tab xao nhãng để bảo vệ chu kỳ Deep Work của bạn.
+                    Hãy quay lại cửa sổ IDE hoặc tài liệu học tập ngay nhé!
+                  </div>
+                </div>
+                """,
+                unsafe_allow_html=True,
             )
+            if st.button("🚀 Đã Hiểu — Quay Lại Bảng Điều Khiển Tập Trung", type="primary", use_container_width=True):
+                st.query_params.clear()
+                st.rerun()
     except Exception:
         pass
 
@@ -367,18 +383,20 @@ def render_rescuetime_live_tab(
                 ),
             )
         with ft_col:
+            blocked_cnt = int(ft.get("blocked_attempts", 0))
             if ft["is_active"]:
                 if st.button(
-                    f"⏹ Dừng FocusTime L{ft.get('block_level', 1)} ({fmt_duration(ft['remaining_sec'])})",
+                    f"⏹ Dừng Hyper Focus L{ft.get('block_level', 1)} ({fmt_duration(ft['remaining_sec'])} · Đã chặn {blocked_cnt})",
                     type="primary",
                     use_container_width=True,
                 ):
                     trigger_focustime(backend_url, start=False)
                     st.rerun()
             else:
-                lbl = "MXH -2" if ft_block_level == 1 else "MXH & Chat -1/-2"
+                lbl = "Facebook, TikTok, MXH" if ft_block_level == 1 else "MXH & Chat/Zalo"
                 if st.button(
-                    f"⚡ Bật FocusTime 30m ({lbl})",
+                    f"🛡️ Bật Hyper Focus 30m (Chặn cứng {lbl})",
+                    type="primary",
                     use_container_width=True,
                 ):
                     trigger_focustime(backend_url, start=True, minutes=30, block_level=ft_block_level)

@@ -9,6 +9,25 @@
  */
 
 const DEFAULT_BACKEND = "http://127.0.0.1:8000";
+const HARD_BLOCKED_DOMAINS = [
+  "facebook.com",
+  "fb.com",
+  "m.facebook.com",
+  "web.facebook.com",
+  "tiktok.com",
+  "instagram.com",
+  "threads.net",
+  "x.com",
+  "twitter.com",
+  "netflix.com",
+  "reddit.com",
+  "twitch.tv",
+  "9gag.com",
+  "shopee.vn",
+  "lazada.vn"
+];
+let cachedFocusTime = { is_active: false, remaining_sec: 0, block_level: 1, blocked_domains: HARD_BLOCKED_DOMAINS };
+
 const PRIVACY_SKIP_KEYWORDS = [
   "1password",
   "bitwarden",
@@ -45,6 +64,20 @@ async function sendActiveTabHeartbeat() {
     const domain = extractDomain(tab.url);
     if (!domain || shouldSkipPrivacy(tab.url, tab.title)) return;
 
+    // Instant <50ms local Hyper-Focus check using cached FocusTime state
+    const isShorts = tab.url.toLowerCase().includes("youtube.com/shorts");
+    const list = (cachedFocusTime.blocked_domains && cachedFocusTime.blocked_domains.length > 0)
+      ? cachedFocusTime.blocked_domains
+      : HARD_BLOCKED_DOMAINS;
+    const matchesHardBlock = isShorts || list.some((bd) => domain === bd || domain.endsWith("." + bd));
+    if (cachedFocusTime.is_active && matchesHardBlock && tab.id) {
+      const shieldUrl = chrome.runtime.getURL(
+        `blocked.html?domain=${encodeURIComponent(domain)}&rem=${encodeURIComponent(cachedFocusTime.remaining_sec || 0)}`
+      );
+      await chrome.tabs.update(tab.id, { url: shieldUrl });
+      return;
+    }
+
     const idleState = await chrome.idle.queryState(120);
     const idleSeconds = idleState === "active" ? 0.0 : 125.0;
 
@@ -70,6 +103,9 @@ async function sendActiveTabHeartbeat() {
 
     if (!resp.ok) return;
     const data = await resp.json();
+    if (data && data.focustime) {
+      cachedFocusTime = data.focustime;
+    }
     if (data && data.focustime && data.focustime.is_active && data.focustime.should_block && tab.id) {
       const shieldUrl = chrome.runtime.getURL(
         `blocked.html?domain=${encodeURIComponent(domain)}&rem=${encodeURIComponent(data.focustime.remaining_sec || 0)}`

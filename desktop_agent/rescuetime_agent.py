@@ -191,7 +191,7 @@ def redirect_macos_browser_tab(
     dashboard_url: str = "http://127.0.0.1:8501",
 ) -> bool:
     """Redirect an active distracting browser tab to the FocusTime Shield without an extension."""
-    if bundle_id not in ALL_SUPPORTED_BROWSER_BUNDLE_IDS or bundle_id in _DENIED_AUTOMATION_BUNDLES:
+    if bundle_id not in ALL_SUPPORTED_BROWSER_BUNDLE_IDS:
         return False
     shield_url = f"{dashboard_url.rstrip('/')}/?focustime_blocked=1&domain={quote(blocked_domain)}"
     if bundle_id in WEBKIT_BROWSER_BUNDLE_IDS:

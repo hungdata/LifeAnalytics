@@ -52,12 +52,20 @@ LEVEL_WEIGHTS: dict[int, float] = {
 
 DEFAULT_BLOCKED_DOMAINS: list[str] = [
     "facebook.com",
+    "fb.com",
+    "m.facebook.com",
+    "web.facebook.com",
     "tiktok.com",
     "instagram.com",
     "threads.net",
+    "x.com",
+    "twitter.com",
     "netflix.com",
     "reddit.com",
     "twitch.tv",
+    "9gag.com",
+    "shopee.vn",
+    "lazada.vn",
 ]
 
 _EMAIL_RE = re.compile(r"[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+")
@@ -110,6 +118,7 @@ _PLUS_2_DOMAINS = (
     "coursera.org",
     "edx.org",
     "udemy.com",
+    "quizlet.com",
     "kaggle.com",
     "arxiv.org",
     "scholar.google",
@@ -176,12 +185,16 @@ _PLUS_1_MARKERS = (
 
 _MINUS_2_MARKERS = (
     "facebook.com",
+    "fb.com",
     "facebook",
     "tiktok.com",
     "tiktok",
     "instagram.com",
     "instagram",
     "threads.net",
+    "x.com",
+    "twitter.com",
+    "9gag.com",
     "netflix.com",
     "netflix",
     "reddit.com",
@@ -317,6 +330,9 @@ def classify_rescuetime_activity(
         return _pack_classification("Coding", 2, 0.96)
 
     # 4. Very Distracting (-2) social / video entertainment
+    if "youtube.com/shorts" in combined or "#shorts" in combined:
+        return _pack_classification("Entertainment", -2, 0.96)
+
     if "youtube.com" in combined or "youtu.be" in combined:
         if any(kw in combined for kw in _ACADEMIC_CODING_KEYWORDS):
             return _pack_classification("Education", 2, 0.90)

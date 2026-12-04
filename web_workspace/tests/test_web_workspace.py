@@ -21,6 +21,7 @@ def test_focus_room_html_embeds_page_visibility_and_blur_hooks() -> None:
     assert "window.addEventListener('focus'" in rendered
     assert "45:00" in rendered
     assert "Thiết kế CSDL Cloud PostgreSQL" in rendered
+    assert "/api/v1/focustime/start" in rendered
 
 
 def test_validate_focus_session_payload_enforces_non_negative_metrics() -> None:

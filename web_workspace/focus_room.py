@@ -200,7 +200,8 @@ def build_focus_room_html(
   let tabSwitches = 0;
   let hiddenStartedAt = null;
   let sessionStartIso = null;
-  const backendUrl = "{safe_backend}";
+  const backendUrl = "{safe_backend}" || "http://127.0.0.1:8000";
+  const targetMinutes = {safe_mins};
 
   function fmtClock(sec) {{
     const m = Math.floor(Math.max(0, sec) / 60);
@@ -215,15 +216,36 @@ def build_focus_room_html(
     document.getElementById('awaySecVal').textContent = hiddenSec + 's';
   }}
 
-  function startSession() {{
+  async function startSession() {{
     if (!sessionStartIso) sessionStartIso = new Date().toISOString();
     running = true;
-    document.getElementById('statusLine').textContent = '🟢 Đang ghi nhận phiên học trực tiếp trên trình duyệt...';
+    document.getElementById('statusLine').textContent = '🛡️ Đang bật Khiên Hyper-Focus chặn Facebook/MXH & ghi nhận phiên học...';
+    try {{
+      await fetch(backendUrl + '/api/v1/focustime/start', {{
+        method: 'POST',
+        headers: {{ 'Content-Type': 'application/json' }},
+        body: JSON.stringify({{
+          user_id: 'local_user',
+          target_minutes: targetMinutes,
+          block_level: 1
+        }})
+      }});
+      document.getElementById('statusLine').textContent = '🟢 Khiên Hyper-Focus ĐANG BẬT (Tự động chặn Facebook, TikTok, MXH)!';
+    }} catch (_) {{
+      document.getElementById('statusLine').textContent = '🟢 Đang ghi nhận phiên học trực tiếp trên trình duyệt...';
+    }}
   }}
 
-  function pauseSession() {{
+  async function pauseSession() {{
     running = false;
-    document.getElementById('statusLine').textContent = '⏸ Đã tạm dừng đồng hồ.';
+    document.getElementById('statusLine').textContent = '⏸ Đã tạm dừng đồng hồ & tắt Khiên Hyper-Focus.';
+    try {{
+      await fetch(backendUrl + '/api/v1/focustime/stop', {{
+        method: 'POST',
+        headers: {{ 'Content-Type': 'application/json' }},
+        body: JSON.stringify({{ user_id: 'local_user' }})
+      }});
+    }} catch (_) {{}}
   }}
 
   document.addEventListener('visibilitychange', () => {{

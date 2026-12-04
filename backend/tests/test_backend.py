@@ -122,6 +122,33 @@ def test_live_heartbeat_2_level_focustime_and_daily_review_shifts() -> None:
     assert refreshed["status"] == "refreshed"
     assert "headline" in refreshed["live_ai_suggestion"]
 
+    # 5. Verify Facebook variants & YouTube Shorts trigger hard should_block under Standard Level 1
+    client.post(
+        "/api/v1/focustime/start",
+        json={"user_id": "rt_tester", "target_minutes": 25, "block_level": 1},
+    )
+    for idx, fb_dom in enumerate(("facebook.com", "web.facebook.com", "m.facebook.com"), start=10):
+        fb_hb = client.post(
+            "/api/v1/live/heartbeat",
+            json={
+                "user_id": "rt_tester",
+                "source": "macos_native_app",
+                "app_name": "Google Chrome",
+                "domain": fb_dom,
+                "window_title": "Facebook",
+                "url": f"https://{fb_dom}/",
+                "idle_seconds": 0.1,
+                "timestamp": (t0 + timedelta(seconds=idx)).isoformat(),
+            },
+        ).json()
+        assert fb_hb["focustime"]["should_block"] is True
+
+    rec = client.post(
+        "/api/v1/focustime/record-block",
+        json={"user_id": "rt_tester", "blocked_target": "facebook.com"},
+    ).json()
+    assert rec["focustime"]["blocked_attempts"] >= 4
+
     client.post("/api/v1/focustime/stop", json={"user_id": "rt_tester"})
 
 

@@ -43,6 +43,11 @@ class FocusTimeStopRequest(BaseModel):
     user_id: str = Field(default="local_user", max_length=64)
 
 
+class FocusTimeRecordBlockRequest(BaseModel):
+    user_id: str = Field(default="local_user", max_length=64)
+    blocked_target: str = Field(default="facebook.com", max_length=180)
+
+
 class RuleOverrideRequest(BaseModel):
     user_id: str = Field(default="local_user", max_length=64)
     pattern: str = Field(..., min_length=1, max_length=180)

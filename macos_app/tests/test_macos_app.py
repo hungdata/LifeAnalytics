@@ -39,6 +39,10 @@ def test_swift_source_registers_all_22_webkit_and_chromium_browser_bundle_ids() 
     assert "AEDeterminePermissionToAutomateTarget" in swift_src
     assert "AXIsProcessTrustedWithOptions" in swift_src
     assert "requestAllMacOSPermissions" in swift_src
+    assert "HyperFocusShieldController" in swift_src
+    assert "web.facebook.com" in swift_src
+    assert "m.facebook.com" in swift_src
+    assert "tickFastHyperFocusGuard" in swift_src
 
 
 def test_compiled_macos_mach_o_binary_headless_once_probe() -> None:

@@ -33,6 +33,7 @@ from backend.app.schemas import (
     BatchEventIngestResponse,
     EraseUserDataRequest,
     FeedbackRequest,
+    FocusTimeRecordBlockRequest,
     FocusTimeStartRequest,
     FocusTimeStopRequest,
     LiveHeartbeatRequest,
@@ -149,6 +150,7 @@ class RescueTimeStateRepository:
                 "remaining_sec": 0,
                 "target_minutes": 30,
                 "block_level": 1,
+                "blocked_attempts": int(ft.get("blocked_attempts", 0)) if ft else 0,
                 "blocked_domains": list(DEFAULT_BLOCKED_DOMAINS),
             }
         rem = int(round((ft["ends_at"] - now).total_seconds()))
@@ -159,6 +161,7 @@ class RescueTimeStateRepository:
                 "remaining_sec": 0,
                 "target_minutes": ft["target_minutes"],
                 "block_level": ft.get("block_level", 1),
+                "blocked_attempts": int(ft.get("blocked_attempts", 0)),
                 "blocked_domains": ft["blocked_domains"],
             }
         return {
@@ -166,6 +169,7 @@ class RescueTimeStateRepository:
             "remaining_sec": rem,
             "target_minutes": ft["target_minutes"],
             "block_level": ft.get("block_level", 1),
+            "blocked_attempts": int(ft.get("blocked_attempts", 0)),
             "blocked_domains": ft["blocked_domains"],
         }
 
@@ -308,11 +312,26 @@ def ingest_live_heartbeat(hb: LiveHeartbeatRequest) -> dict[str, Any]:
 
     block_lvl = int(ft_state.get("block_level", 1))
     should_block = False
-    if ft_state["is_active"]:
-        if prod_level == -2 or any(bd in clean_domain for bd in ft_state["blocked_domains"] if clean_domain):
+    is_own_shield = "focustime_blocked=1" in (hb.url or "") or clean_domain in {"127.0.0.1", "localhost"}
+    if ft_state["is_active"] and not is_own_shield:
+        url_lower = (hb.url or "").lower()
+        title_lower = clean_title.lower()
+        domain_matched = any(
+            clean_domain == bd or clean_domain.endswith(f".{bd}") or bd in clean_domain
+            for bd in ft_state["blocked_domains"]
+            if clean_domain
+        )
+        shorts_matched = "youtube.com/shorts" in url_lower or "#shorts" in title_lower
+        if prod_level == -2 or domain_matched or shorts_matched:
             should_block = True
         elif block_lvl >= 2 and (prod_level <= -1 or is_comm):
             should_block = True
+
+    if should_block and hb.user_id in repo.focustime_by_user:
+        repo.focustime_by_user[hb.user_id]["blocked_attempts"] = (
+            int(repo.focustime_by_user[hb.user_id].get("blocked_attempts", 0)) + 1
+        )
+        ft_state["blocked_attempts"] = repo.focustime_by_user[hb.user_id]["blocked_attempts"]
 
     repo.last_heartbeat_meta[hb.user_id] = {
         "seen_at": now_utc,
@@ -733,15 +752,30 @@ def start_focustime(req: FocusTimeStartRequest) -> dict[str, Any]:
         for d in (req.blocked_domains or DEFAULT_BLOCKED_DOMAINS)
         if d.strip()
     ]
+    prev_attempts = int(repo.focustime_by_user.get(req.user_id, {}).get("blocked_attempts", 0))
     repo.focustime_by_user[req.user_id] = {
         "is_active": True,
         "target_minutes": req.target_minutes,
         "block_level": req.block_level,
+        "blocked_attempts": prev_attempts,
         "started_at": now_utc,
         "ends_at": now_utc + timedelta(minutes=req.target_minutes),
         "blocked_domains": domains,
     }
     return repo.get_focustime_state(req.user_id, now_utc)
+
+
+@app.post("/api/v1/focustime/record-block")
+def record_focustime_block(req: FocusTimeRecordBlockRequest) -> dict[str, Any]:
+    """Increment blocked distraction attempts counter when native Shield intercepts a site/app."""
+    ft = repo.focustime_by_user.get(req.user_id)
+    if ft is not None:
+        ft["blocked_attempts"] = int(ft.get("blocked_attempts", 0)) + 1
+    return {
+        "status": "recorded",
+        "blocked_target": sanitize_text(req.blocked_target),
+        "focustime": repo.get_focustime_state(req.user_id),
+    }
 
 
 @app.post("/api/v1/focustime/stop")

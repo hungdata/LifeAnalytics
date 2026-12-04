@@ -6,14 +6,14 @@ import Foundation
 import SwiftUI
 
 // =============================================================================
-// LifeAnalytics.app — Clean-Room Native macOS Menu Bar Agent (v5.0 UX Polish)
+// LifeAnalytics.app — Clean-Room Native macOS Menu Bar Agent (v7.0 Hyper-Focus)
 //
 // Highlights:
-// 1. Official `AEDeterminePermissionToAutomateTarget` non-blocking permission probe
-//    (eliminating 0.45s osascript timeout traps so macOS "Allow" dialogs never get killed!)
-// 2. Smart `AXTitle` browser title cleaning & domain inference even before Automation
-// 3. 1-Click `requestAllMacOSPermissions()` inside both the SwiftUI Menu Bar Popover
-//    AND remotely triggerable from the Web Dashboard (`http://127.0.0.1:8501`)
+// 1. Sub-second (<0.6s) 2-Layer Hyper-Focus Distraction Blocker:
+//    - Layer 1: Instant NSAppleScript/osascript tab redirect (Facebook, TikTok, Shorts...)
+//    - Layer 2: Unbeatable Always-On-Top Full-Screen macOS Shield (`NSWindow.Level.screenSaver`)
+// 2. Official `AEDeterminePermissionToAutomateTarget` + Smart `AXTitle` Fallback
+// 3. 1-Click macOS Permissions + Proactive Real-Time OpenAI Suggestions in Menu Bar
 // =============================================================================
 
 struct BrowserRegistry {
@@ -47,6 +47,112 @@ struct BrowserRegistry {
 
     static var allSupportedBundleIDs: Set<String> {
         webkitBundleIDs.union(chromiumBundleIDs)
+    }
+}
+
+struct HyperFocusRules {
+    static let level1Domains: [String] = [
+        "facebook.com",
+        "fb.com",
+        "m.facebook.com",
+        "web.facebook.com",
+        "tiktok.com",
+        "instagram.com",
+        "threads.net",
+        "x.com",
+        "twitter.com",
+        "reddit.com",
+        "netflix.com",
+        "twitch.tv",
+        "9gag.com",
+        "shopee.vn",
+        "lazada.vn",
+    ]
+
+    static let level1TitleMarkers: [String] = [
+        "facebook",
+        "tiktok",
+        "instagram",
+        "threads",
+        "netflix",
+        "9gag",
+        "youtube shorts",
+        "#shorts",
+    ]
+
+    static let level2CommDomains: [String] = [
+        "messenger.com",
+        "chat.zalo.me",
+        "zalo.me",
+        "web.telegram.org",
+        "telegram.org",
+        "discord.com",
+    ]
+
+    static let level2CommApps: [String] = [
+        "zalo",
+        "messenger",
+        "telegram",
+        "discord",
+    ]
+
+    static func matchBlockedTarget(
+        snap: NativeObservation,
+        blockLevel: Int,
+        extraDomains: [String]
+    ) -> String? {
+        if snap.bundle_id == "io.hungdata.LifeAnalytics" {
+            return nil
+        }
+        let urlLower = snap.url.lowercased()
+        let domLower = snap.domain.lowercased()
+        let titleLower = snap.window_title.lowercased()
+        let appLower = snap.app_name.lowercased()
+
+        // Never loop on already-redirected Shield URL or local LifeAnalytics dashboard
+        if urlLower.contains("focustime_blocked=1")
+            || domLower == "127.0.0.1"
+            || domLower == "localhost"
+            || titleLower.contains("lifeanalytics")
+            || titleLower.contains("hyper focus đang bật") {
+            return nil
+        }
+
+        if urlLower.contains("youtube.com/shorts") {
+            return "youtube.com/shorts"
+        }
+
+        let allL1Domains = Set(level1Domains + extraDomains.map { $0.lowercased() })
+        if !domLower.isEmpty {
+            for bd in allL1Domains where !bd.isEmpty {
+                if domLower == bd || domLower.hasSuffix("." + bd) {
+                    return domLower
+                }
+            }
+        }
+
+        for marker in level1TitleMarkers {
+            if titleLower.contains(marker) {
+                return domLower.isEmpty ? "\(snap.app_name) (\(marker.capitalized))" : domLower
+            }
+        }
+
+        if blockLevel >= 2 {
+            if !domLower.isEmpty {
+                for cd in level2CommDomains {
+                    if domLower == cd || domLower.hasSuffix("." + cd) {
+                        return domLower
+                    }
+                }
+            }
+            for commApp in level2CommApps {
+                if appLower.contains(commApp) {
+                    return snap.app_name
+                }
+            }
+        }
+
+        return nil
     }
 }
 
@@ -150,12 +256,11 @@ final class MacOSCollectorEngine {
         return ""
     }
 
-    /// Official macOS TCC check via `AEDeterminePermissionToAutomateTarget`.
-    /// When `askUser == false`, returns instantly without popping or killing consent dialogs:
-    ///   0 (`noErr`) -> granted
-    ///   -1744 (`errAEEventWouldRequireUserConsent`) -> needs_consent
-    ///   -1743 (`errAEEventNotPermitted`) -> denied
-    func checkAutomationPermission(bundleID: String, askUser: Bool) -> OSStatus {
+    func checkAutomationPermission(
+        bundleID: String,
+        askUser: Bool,
+        eventID: AEEventID = AEEventID(kAEGetData)
+    ) -> OSStatus {
         guard !bundleID.isEmpty, let data = bundleID.data(using: .utf8) else {
             return OSStatus(paramErr)
         }
@@ -170,9 +275,23 @@ final class MacOSCollectorEngine {
         return AEDeterminePermissionToAutomateTarget(
             &targetDesc,
             AEEventClass(kCoreEventClass),
-            AEEventID(kAEGetData),
+            eventID,
             askUser
         )
+    }
+
+    /// Pre-warm `kAESetData` permission when starting Hyper-Focus so tab redirection is authorized.
+    func prewarmSetURLPermissionsOnRunningBrowsers() {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let running = NSWorkspace.shared.runningApplications.compactMap { $0.bundleIdentifier }
+            for bid in running where BrowserRegistry.allSupportedBundleIDs.contains(bid) {
+                _ = self.checkAutomationPermission(
+                    bundleID: bid,
+                    askUser: true,
+                    eventID: AEEventID(kAESetData)
+                )
+            }
+        }
     }
 
     func overallAutomationStatus(preferredBundleID: String = "") -> String {
@@ -210,12 +329,10 @@ final class MacOSCollectorEngine {
         return "needs_consent"
     }
 
-    /// Smart `AXTitle` fallback: strips browser suffixes and infers known domains when URL Automation isn't granted yet.
     func inferBrowserContextFromAXTitle(_ rawAXTitle: String) -> (cleanTitle: String, inferredDomain: String) {
         guard !rawAXTitle.isEmpty else { return ("", "") }
         var title = rawAXTitle
 
-        // Strip trailing Chrome/Brave/Edge profile suffixes and browser names
         let browserPatterns = [
             #" - Audio playing - Google Chrome.*$"#,
             #" - Google Chrome.*$"#,
@@ -237,11 +354,13 @@ final class MacOSCollectorEngine {
         let lower = title.lowercased()
         var inferred = ""
         let domainHints: [(markers: [String], domain: String)] = [
+            (["youtube shorts", "#shorts"], "youtube.com/shorts"),
             (["- youtube", "youtube"], "youtube.com"),
             (["github", "pull request", "issues ·"], "github.com"),
             (["chatgpt"], "chatgpt.com"),
             (["claude"], "claude.ai"),
             (["coursera"], "coursera.org"),
+            (["quizlet"], "quizlet.com"),
             (["leetcode"], "leetcode.com"),
             (["kaggle"], "kaggle.com"),
             (["stack overflow", "stackoverflow"], "stackoverflow.com"),
@@ -250,6 +369,7 @@ final class MacOSCollectorEngine {
             (["facebook"], "facebook.com"),
             (["tiktok"], "tiktok.com"),
             (["instagram"], "instagram.com"),
+            (["threads"], "threads.net"),
             (["netflix"], "netflix.com"),
             (["reddit"], "reddit.com"),
             (["zalo"], "chat.zalo.me"),
@@ -269,7 +389,6 @@ final class MacOSCollectorEngine {
         }
     }
 
-    /// 1-Click Official Permission Requester (Accessibility + Browser Automation + System Settings Jump).
     func requestAllMacOSPermissions(completion: (() -> Void)? = nil) {
         guard !isPromptingPermissions else { return }
         isPromptingPermissions = true
@@ -307,10 +426,10 @@ final class MacOSCollectorEngine {
             var anyDeniedOrNeedsSettings = targets.isEmpty
             for bid in targets {
                 let status = self.checkAutomationPermission(bundleID: bid, askUser: true)
+                _ = self.checkAutomationPermission(bundleID: bid, askUser: true, eventID: AEEventID(kAESetData))
                 if status == -1743 {
                     anyDeniedOrNeedsSettings = true
                 } else {
-                    // Execute a harmless AppleEvent with NO premature kill timeout so macOS registers the switch
                     let scriptSrc = """
                     tell application id "\(bid)"
                         count of windows
@@ -384,9 +503,11 @@ final class MacOSCollectorEngine {
         return (cleanDomain, tabTitle, rawURL, "granted")
     }
 
-    func redirectDistractingBrowserTab(bundleID: String, blockedDomain: String) {
-        guard BrowserRegistry.allSupportedBundleIDs.contains(bundleID),
-              checkAutomationPermission(bundleID: bundleID, askUser: false) == noErr else { return }
+    /// Layer 1 Blocker: Redirects active tab via in-process `NSAppleScript` + `osascript` fallback
+    /// WITHOUT gating on `checkAutomationPermission == noErr`!
+    @discardableResult
+    func redirectDistractingBrowserTab(bundleID: String, blockedDomain: String) -> Bool {
+        guard BrowserRegistry.allSupportedBundleIDs.contains(bundleID) else { return false }
         let encoded = blockedDomain.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? blockedDomain
         let shieldURL = "http://127.0.0.1:8501/?focustime_blocked=1&domain=\(encoded)"
         let script: String
@@ -394,7 +515,10 @@ final class MacOSCollectorEngine {
             script = """
             tell application id "\(bundleID)"
                 if (count of windows) > 0 then
-                    set URL of current tab of front window to "\(shieldURL)"
+                    set curU to URL of current tab of front window
+                    if curU does not contain "focustime_blocked=1" then
+                        set URL of current tab of front window to "\(shieldURL)"
+                    end if
                 end if
             end tell
             """
@@ -402,13 +526,23 @@ final class MacOSCollectorEngine {
             script = """
             tell application id "\(bundleID)"
                 if (count of windows) > 0 then
-                    set URL of active tab of front window to "\(shieldURL)"
+                    set curU to URL of active tab of front window
+                    if curU does not contain "focustime_blocked=1" then
+                        set URL of active tab of front window to "\(shieldURL)"
+                    end if
                 end if
             end tell
             """
         }
-        _ = runOsascript(script: script, timeoutSec: 2.0)
-        NSSound.beep()
+
+        var errDict: NSDictionary?
+        if let appleScript = NSAppleScript(source: script) {
+            _ = appleScript.executeAndReturnError(&errDict)
+            if errDict == nil {
+                return true
+            }
+        }
+        return runOsascript(script: script, timeoutSec: 2.0) != nil
     }
 
     private func runOsascript(script: String, timeoutSec: TimeInterval) -> String? {
@@ -457,7 +591,6 @@ final class MacOSCollectorEngine {
                 url = tabInfo.url
                 autoStatus = tabInfo.status
             }
-            // Smart AXTitle fallback whenever AppleScript URL isn't available yet
             if domain.isEmpty && !rawAXTitle.isEmpty {
                 let fallback = inferBrowserContextFromAXTitle(rawAXTitle)
                 if !fallback.cleanTitle.isEmpty { title = fallback.cleanTitle }
@@ -485,7 +618,191 @@ final class MacOSCollectorEngine {
 }
 
 // =============================================================================
-// Observable ViewModel Driving Both Menu Bar Title & SwiftUI Popover
+// Layer 2 Blocker: Always-On-Top Full-Screen Native macOS Hyper-Focus Shield
+// =============================================================================
+
+struct HyperFocusShieldOverlayView: View {
+    @ObservedObject var vm: AgentViewModel
+    let blockedTarget: String
+    let onReturnToWork: () -> Void
+    let onEmergencyStop: () -> Void
+
+    var body: some View {
+        ZStack {
+            LinearGradient(
+                colors: [
+                    Color(red: 0.16, green: 0.03, blue: 0.06),
+                    Color(red: 0.05, green: 0.08, blue: 0.16),
+                ],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+            .ignoresSafeArea()
+
+            VStack(spacing: 22) {
+                Text("🛡️")
+                    .font(.system(size: 76))
+
+                Text("HYPER FOCUS ĐANG BẬT — ĐÃ CHẶN FACEBOOK / TRANG XAO NHÃNG!")
+                    .font(.system(size: 28, weight: .black))
+                    .foregroundColor(Color(red: 0.99, green: 0.65, blue: 0.65))
+                    .multilineTextAlignment(.center)
+
+                HStack(spacing: 16) {
+                    Text("🚫 Mục tiêu vừa chặn: \(blockedTarget)")
+                        .font(.system(size: 16, weight: .bold))
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(Color.red.opacity(0.28))
+                        .cornerRadius(999)
+
+                    Text("⏱ Còn lại: \(vm.formatHMS(Double(vm.focusTimeRemainingSec)))")
+                        .font(.system(size: 16, weight: .heavy, design: .monospaced))
+                        .foregroundColor(.yellow)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(Color.white.opacity(0.10))
+                        .cornerRadius(999)
+
+                    Text("🛡️ Đã chặn \(max(1, vm.blockedAttempts)) lần xao nhãng")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundColor(.cyan)
+                }
+
+                Text("Mỗi lần chuyển sang mạng xã hội làm tiêu tốn ~23 phút để não bộ lấy lại trạng thái Deep Flow.\nHãy đóng tab xao nhãng và quay lại hoàn thành mục tiêu ngay lúc này!")
+                    .font(.system(size: 16))
+                    .foregroundColor(.white.opacity(0.88))
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 680)
+
+                Button(action: onReturnToWork) {
+                    Text("🚀 Đóng Tab Xao Nhãng & Quay Lại Học / Code Ngay")
+                        .font(.system(size: 18, weight: .heavy))
+                        .foregroundColor(.black)
+                        .padding(.horizontal, 34)
+                        .padding(.vertical, 16)
+                        .background(Color(red: 0.06, green: 0.82, blue: 0.54))
+                        .cornerRadius(14)
+                }
+                .buttonStyle(.plain)
+                .padding(.top, 8)
+
+                Button(action: onEmergencyStop) {
+                    Text("Tắt Hyper Focus khẩn cấp")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(.white.opacity(0.55))
+                        .underline()
+                }
+                .buttonStyle(.plain)
+                .padding(.top, 14)
+            }
+            .padding(42)
+        }
+        .preferredColorScheme(.dark)
+    }
+}
+
+final class HyperFocusShieldController {
+    static let shared = HyperFocusShieldController()
+    private var shieldWindow: NSWindow?
+    private(set) var isVisible: Bool = false
+
+    func presentShield(
+        blockedTarget: String,
+        offendingBundleID: String,
+        offendingPID: pid_t,
+        vm: AgentViewModel
+    ) {
+        DispatchQueue.main.async {
+            let screenFrame = NSScreen.main?.frame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+            if self.shieldWindow == nil {
+                let win = NSWindow(
+                    contentRect: screenFrame,
+                    styleMask: [.borderless],
+                    backing: .buffered,
+                    defer: false
+                )
+                win.level = .screenSaver
+                win.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+                win.isOpaque = false
+                win.backgroundColor = NSColor.black.withAlphaComponent(0.94)
+                win.isReleasedWhenClosed = false
+                self.shieldWindow = win
+            } else {
+                self.shieldWindow?.setFrame(screenFrame, display: true)
+            }
+
+            let root = HyperFocusShieldOverlayView(
+                vm: vm,
+                blockedTarget: blockedTarget,
+                onReturnToWork: {
+                    self.dismissAndReturnToProductiveWork(
+                        offendingBundleID: offendingBundleID,
+                        offendingPID: offendingPID,
+                        blockedTarget: blockedTarget,
+                        vm: vm
+                    )
+                },
+                onEmergencyStop: {
+                    self.dismissShield()
+                    vm.stopFocusTimeNow()
+                }
+            )
+            self.shieldWindow?.contentView = NSHostingView(rootView: root)
+            self.shieldWindow?.makeKeyAndOrderFront(nil)
+            NSApplication.shared.activate(ignoringOtherApps: true)
+            if !self.isVisible {
+                if let sound = NSSound(named: NSSound.Name("Funk")) {
+                    sound.play()
+                } else {
+                    NSSound.beep()
+                }
+            }
+            self.isVisible = true
+        }
+    }
+
+    func dismissShield() {
+        DispatchQueue.main.async {
+            self.shieldWindow?.orderOut(nil)
+            self.isVisible = false
+        }
+    }
+
+    private func dismissAndReturnToProductiveWork(
+        offendingBundleID: String,
+        offendingPID: pid_t,
+        blockedTarget: String,
+        vm: AgentViewModel
+    ) {
+        vm.markShieldGraceCooldown(seconds: 2.5)
+        dismissShield()
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            if BrowserRegistry.allSupportedBundleIDs.contains(offendingBundleID) {
+                _ = MacOSCollectorEngine.shared.redirectDistractingBrowserTab(
+                    bundleID: offendingBundleID,
+                    blockedDomain: blockedTarget
+                )
+            } else if offendingPID > 0 {
+                DispatchQueue.main.async {
+                    NSRunningApplication(processIdentifier: offendingPID)?.hide()
+                }
+            }
+
+            DispatchQueue.main.async {
+                if let safeApp = vm.lastProductiveApp, !safeApp.isTerminated {
+                    safeApp.activate()
+                } else if let url = URL(string: "http://127.0.0.1:8501") {
+                    NSWorkspace.shared.open(url)
+                }
+            }
+        }
+    }
+}
+
+// =============================================================================
+// Observable ViewModel Driving Menu Bar, 0.6s Hyper-Focus Enforcer & Popover
 // =============================================================================
 
 final class AgentViewModel: ObservableObject {
@@ -507,6 +824,9 @@ final class AgentViewModel: ObservableObject {
 
     @Published var focusTimeActive: Bool = false
     @Published var focusTimeRemainingSec: Int = 0
+    @Published var activeBlockLevel: Int = 1
+    @Published var blockedAttempts: Int = 0
+    @Published var serverBlockedDomains: [String] = HyperFocusRules.level1Domains
     @Published var selectedMinutes: Int = 30
     @Published var selectedBlockLevel: Int = 1
     @Published var pausedUntil: Date? = nil
@@ -517,6 +837,10 @@ final class AgentViewModel: ObservableObject {
 
     let backendURL = ProcessInfo.processInfo.environment["BACKEND_URL"] ?? "http://127.0.0.1:8000"
     var onStatusBarUpdate: ((String) -> Void)?
+    var lastProductiveApp: NSRunningApplication?
+    private let guardQueue = DispatchQueue(label: "io.hungdata.LifeAnalytics.hyperfocus.guard")
+    private var isGuardRunning: Bool = false
+    private var graceCooldownUntil: Date = .distantPast
 
     var isPaused: Bool {
         if let until = pausedUntil, until > Date() { return true }
@@ -525,6 +849,10 @@ final class AgentViewModel: ObservableObject {
 
     var automationGranted: Bool {
         automationStatus == "granted" || automationStatus == "granted_or_idle"
+    }
+
+    func markShieldGraceCooldown(seconds: TimeInterval) {
+        graceCooldownUntil = Date().addingTimeInterval(seconds)
     }
 
     func requestPermissionsNow() {
@@ -538,6 +866,7 @@ final class AgentViewModel: ObservableObject {
             pausedUntil = nil
         } else {
             pausedUntil = Date().addingTimeInterval(15 * 60)
+            HyperFocusShieldController.shared.dismissShield()
         }
         refreshMenuBarTitle()
     }
@@ -562,12 +891,85 @@ final class AgentViewModel: ObservableObject {
         if isPaused {
             onStatusBarUpdate?("⏸ Paused")
         } else if focusTimeActive && focusTimeRemainingSec > 0 {
-            onStatusBarUpdate?("🔴 \(formatHMS(Double(focusTimeRemainingSec)))")
+            onStatusBarUpdate?("🛡️ \(formatHMS(Double(focusTimeRemainingSec)))")
         } else if backendOnline {
             onStatusBarUpdate?("⚡ \(Int(pulseScore.rounded()))")
         } else {
             onStatusBarUpdate?("⚡ LifeAnalytics")
         }
+    }
+
+    /// Sub-second (<0.6s) local Hyper-Focus enforcer — catches Facebook/TikTok immediately!
+    func tickFastHyperFocusGuard() {
+        if !focusTimeActive || isPaused {
+            if HyperFocusShieldController.shared.isVisible {
+                HyperFocusShieldController.shared.dismissShield()
+            }
+            if let front = NSWorkspace.shared.frontmostApplication,
+               front.bundleIdentifier != "io.hungdata.LifeAnalytics" {
+                lastProductiveApp = front
+            }
+            return
+        }
+
+        if Date() < graceCooldownUntil || HyperFocusShieldController.shared.isVisible {
+            return
+        }
+
+        guard !isGuardRunning else { return }
+        isGuardRunning = true
+        let blkLevel = activeBlockLevel
+        let extraDoms = serverBlockedDomains
+
+        guardQueue.async { [weak self] in
+            defer { self?.isGuardRunning = false }
+            guard let self = self else { return }
+            let snap = MacOSCollectorEngine.shared.captureSnapshot(enrichBrowser: true)
+
+            if let matchedTarget = HyperFocusRules.matchBlockedTarget(
+                snap: snap,
+                blockLevel: blkLevel,
+                extraDomains: extraDoms
+            ) {
+                // Layer 1: Redirect browser tab immediately
+                if !snap.bundle_id.isEmpty {
+                    _ = MacOSCollectorEngine.shared.redirectDistractingBrowserTab(
+                        bundleID: snap.bundle_id,
+                        blockedDomain: matchedTarget
+                    )
+                }
+                // Layer 2: Present full-screen native macOS Hyper-Focus Shield
+                DispatchQueue.main.async {
+                    self.blockedAttempts += 1
+                    HyperFocusShieldController.shared.presentShield(
+                        blockedTarget: matchedTarget,
+                        offendingBundleID: snap.bundle_id,
+                        offendingPID: snap.pid,
+                        vm: self
+                    )
+                }
+                self.recordBlockedAttemptOnServer(target: matchedTarget)
+            } else if snap.bundle_id != "io.hungdata.LifeAnalytics" {
+                DispatchQueue.main.async {
+                    if let front = NSWorkspace.shared.frontmostApplication,
+                       front.bundleIdentifier == snap.bundle_id && !BrowserRegistry.allSupportedBundleIDs.contains(snap.bundle_id) {
+                        self.lastProductiveApp = front
+                    }
+                }
+            }
+        }
+    }
+
+    private func recordBlockedAttemptOnServer(target: String) {
+        guard let url = URL(string: "\(backendURL)/api/v1/focustime/record-block") else { return }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 1.5
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try? JSONSerialization.data(
+            withJSONObject: ["user_id": "local_user", "blocked_target": target]
+        )
+        URLSession.shared.dataTask(with: req).resume()
     }
 
     func tickHeartbeat() {
@@ -621,11 +1023,22 @@ final class AgentViewModel: ObservableObject {
             if let ft = json["focustime"] as? [String: Any],
                let shouldBlock = ft["should_block"] as? Bool,
                shouldBlock,
-               !snap.bundle_id.isEmpty {
-                MacOSCollectorEngine.shared.redirectDistractingBrowserTab(
-                    bundleID: snap.bundle_id,
-                    blockedDomain: snap.domain.isEmpty ? snap.app_name : snap.domain
-                )
+               snap.bundle_id != "io.hungdata.LifeAnalytics" {
+                let targetName = snap.domain.isEmpty ? snap.app_name : snap.domain
+                if !snap.bundle_id.isEmpty {
+                    _ = MacOSCollectorEngine.shared.redirectDistractingBrowserTab(
+                        bundleID: snap.bundle_id,
+                        blockedDomain: targetName
+                    )
+                }
+                if !HyperFocusShieldController.shared.isVisible {
+                    HyperFocusShieldController.shared.presentShield(
+                        blockedTarget: targetName,
+                        offendingBundleID: snap.bundle_id,
+                        offendingPID: snap.pid,
+                        vm: self
+                    )
+                }
             }
         }.resume()
     }
@@ -652,6 +1065,7 @@ final class AgentViewModel: ObservableObject {
             let nudge = root["live_ai_suggestion"] as? [String: Any] ?? [:]
 
             DispatchQueue.main.async {
+                let wasActive = self.focusTimeActive
                 self.backendOnline = true
                 self.liveApp = (cur["app_name"] as? String) ?? "macOS"
                 self.liveDomain = (cur["domain"] as? String) ?? ""
@@ -668,6 +1082,19 @@ final class AgentViewModel: ObservableObject {
 
                 self.focusTimeActive = (ft["is_active"] as? Bool) ?? false
                 self.focusTimeRemainingSec = (ft["remaining_sec"] as? Int) ?? 0
+                self.activeBlockLevel = (ft["block_level"] as? Int) ?? 1
+                if let srvAttempts = ft["blocked_attempts"] as? Int {
+                    self.blockedAttempts = max(self.blockedAttempts, srvAttempts)
+                }
+                if let bdoms = ft["blocked_domains"] as? [String], !bdoms.isEmpty {
+                    self.serverBlockedDomains = bdoms
+                }
+
+                if !wasActive && self.focusTimeActive {
+                    MacOSCollectorEngine.shared.prewarmSetURLPermissionsOnRunningBrowsers()
+                } else if wasActive && !self.focusTimeActive {
+                    HyperFocusShieldController.shared.dismissShield()
+                }
 
                 if let head = nudge["headline"] as? String, !head.isEmpty {
                     self.aiHeadline = head
@@ -704,19 +1131,41 @@ final class AgentViewModel: ObservableObject {
         }.resume()
     }
 
-    func toggleFocusTime() {
-        let endpoint = focusTimeActive ? "/api/v1/focustime/stop" : "/api/v1/focustime/start"
-        guard let url = URL(string: "\(backendURL)\(endpoint)") else { return }
+    func stopFocusTimeNow() {
+        focusTimeActive = false
+        focusTimeRemainingSec = 0
+        refreshMenuBarTitle()
+        guard let url = URL(string: "\(backendURL)/api/v1/focustime/stop") else { return }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        let payload: [String: Any] = focusTimeActive
-            ? ["user_id": "local_user"]
-            : [
-                "user_id": "local_user",
-                "target_minutes": selectedMinutes,
-                "block_level": selectedBlockLevel,
-            ]
+        req.httpBody = try? JSONSerialization.data(withJSONObject: ["user_id": "local_user"])
+        URLSession.shared.dataTask(with: req) { _, _, _ in
+            self.fetchLiveStatus()
+        }.resume()
+    }
+
+    func toggleFocusTime() {
+        if focusTimeActive {
+            stopFocusTimeNow()
+            return
+        }
+        // Optimistic instant local activation + prewarm set-URL permission!
+        focusTimeActive = true
+        focusTimeRemainingSec = selectedMinutes * 60
+        activeBlockLevel = selectedBlockLevel
+        refreshMenuBarTitle()
+        MacOSCollectorEngine.shared.prewarmSetURLPermissionsOnRunningBrowsers()
+
+        guard let url = URL(string: "\(backendURL)/api/v1/focustime/start") else { return }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let payload: [String: Any] = [
+            "user_id": "local_user",
+            "target_minutes": selectedMinutes,
+            "block_level": selectedBlockLevel,
+        ]
         req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
         URLSession.shared.dataTask(with: req) { _, _, _ in
             self.fetchLiveStatus()
@@ -725,7 +1174,7 @@ final class AgentViewModel: ObservableObject {
 }
 
 // =============================================================================
-// Dark-Mode SwiftUI Popover View (360 x 560)
+// Dark-Mode SwiftUI Popover View (360 x 620)
 // =============================================================================
 
 struct PopoverDashboardView: View {
@@ -743,13 +1192,12 @@ struct PopoverDashboardView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            // Header Pill
             HStack {
-                Text(vm.isPaused ? "⏸ Tracking Paused" : (vm.focusTimeActive ? "🔴 FocusTime Shield" : "🟢 Live Tracking (2s)"))
+                Text(vm.isPaused ? "⏸ Tracking Paused" : (vm.focusTimeActive ? "🛡️ Hyper Focus ON" : "🟢 Live Tracking (2s)"))
                     .font(.system(size: 12, weight: .bold))
                     .padding(.horizontal, 10)
                     .padding(.vertical, 4)
-                    .background(vm.focusTimeActive ? Color.red.opacity(0.25) : Color.blue.opacity(0.25))
+                    .background(vm.focusTimeActive ? Color.red.opacity(0.28) : Color.blue.opacity(0.25))
                     .cornerRadius(999)
                 Spacer()
                 Text(vm.backendOnline ? "API Online" : "API Offline")
@@ -757,7 +1205,6 @@ struct PopoverDashboardView: View {
                     .foregroundColor(vm.backendOnline ? .green : .orange)
             }
 
-            // macOS Permissions Banner & 1-Click Auto-Grant Button
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 8) {
                     Text(vm.axTrusted ? "Accessibility: 🟢 Đã bật" : "Accessibility: 🟠 Cần bật")
@@ -791,7 +1238,6 @@ struct PopoverDashboardView: View {
             .background(Color.white.opacity(0.06))
             .cornerRadius(10)
 
-            // Currently Tracked Foreground App & Domain Card
             VStack(alignment: .leading, spacing: 5) {
                 HStack {
                     Text(vm.liveDomain.isEmpty ? vm.liveApp : "\(vm.liveApp) · \(vm.liveDomain)")
@@ -811,13 +1257,17 @@ struct PopoverDashboardView: View {
                         .background(badgeColor(vm.liveLevel))
                         .cornerRadius(6)
                     Spacer()
+                    if vm.blockedAttempts > 0 {
+                        Text("🛡️ Đã chặn \(vm.blockedAttempts)")
+                            .font(.system(size: 10.5, weight: .bold))
+                            .foregroundColor(.red)
+                    }
                 }
             }
             .padding(9)
             .background(Color.white.opacity(0.06))
             .cornerRadius(10)
 
-            // Proactive Real-Time AI Smart Suggest Card
             VStack(alignment: .leading, spacing: 4) {
                 HStack {
                     Text("🤖 AI Suggest · \(vm.aiProvider)")
@@ -842,7 +1292,6 @@ struct PopoverDashboardView: View {
             .background(Color.cyan.opacity(0.10))
             .cornerRadius(10)
 
-            // Daily Goal Progress & Daily Review Metrics
             VStack(alignment: .leading, spacing: 7) {
                 HStack {
                     Text("🎯 Focus Work: \(vm.formatMinutesSummary(vm.focusWorkSec)) / \(String(format: "%.1fh", vm.goalHours))")
@@ -886,9 +1335,8 @@ struct PopoverDashboardView: View {
             .background(Color.white.opacity(0.06))
             .cornerRadius(10)
 
-            // 2-Level FocusTime Launcher
             VStack(alignment: .leading, spacing: 7) {
-                Text("⚡ FocusTime Distraction Shield")
+                Text("🛡️ Hyper Focus Shield (Chặn cứng Facebook, TikTok, MXH)")
                     .font(.system(size: 12, weight: .bold))
 
                 Picker("Duration", selection: $vm.selectedMinutes) {
@@ -899,16 +1347,16 @@ struct PopoverDashboardView: View {
                 .pickerStyle(.segmented)
 
                 Picker("Level", selection: $vm.selectedBlockLevel) {
-                    Text("Standard (-2)").tag(1)
-                    Text("Strict (-2 & -1 Comms)").tag(2)
+                    Text("Standard (-2 MXH)").tag(1)
+                    Text("Strict (-2 & -1 Chat)").tag(2)
                 }
                 .pickerStyle(.segmented)
 
                 Button(action: { vm.toggleFocusTime() }) {
                     Text(
                         vm.focusTimeActive
-                            ? "⏹ Stop FocusTime (\(vm.formatHMS(Double(vm.focusTimeRemainingSec))))"
-                            : "▶ Start \(vm.selectedMinutes)m FocusTime"
+                            ? "⏹ Dừng Hyper Focus (\(vm.formatHMS(Double(vm.focusTimeRemainingSec))))"
+                            : "🛡️ Bật \(vm.selectedMinutes)m Hyper Focus"
                     )
                     .font(.system(size: 12, weight: .bold))
                     .frame(maxWidth: .infinity)
@@ -923,7 +1371,6 @@ struct PopoverDashboardView: View {
 
             Spacer()
 
-            // Footer Actions
             HStack {
                 Button(vm.isPaused ? "▶ Resume" : "⏸ Pause 15m") {
                     vm.togglePause15Min()
@@ -948,14 +1395,15 @@ struct PopoverDashboardView: View {
 }
 
 // =============================================================================
-// NSApplicationDelegate Managing Menu Bar `NSStatusItem` & `NSPopover`
+// NSApplicationDelegate Managing Menu Bar, 2.0s Heartbeat & 0.6s Hyper-Focus Guard
 // =============================================================================
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
     private let popover = NSPopover()
     private let viewModel = AgentViewModel()
-    private var timer: Timer?
+    private var heartbeatTimer: Timer?
+    private var guardTimer: Timer?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -972,8 +1420,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         viewModel.tickHeartbeat()
-        timer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+        heartbeatTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
             self?.viewModel.tickHeartbeat()
+        }
+        guardTimer = Timer.scheduledTimer(withTimeInterval: 0.6, repeats: true) { [weak self] _ in
+            self?.viewModel.tickFastHyperFocusGuard()
         }
     }
 
