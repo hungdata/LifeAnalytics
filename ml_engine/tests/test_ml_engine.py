@@ -42,6 +42,17 @@ def test_rescuetime_5_level_classification_and_custom_overrides() -> None:
     tiktok = classify_rescuetime_activity(domain="tiktok.com", title="For You")
     assert tiktok["productivity_level"] == -2
 
+    chess_native = classify_rescuetime_activity(
+        app_name="Chess",
+        title="Game 1",
+        app_category="public.app-category.board-games",
+    )
+    assert chess_native["productivity_level"] == -2
+    assert chess_native["category"] == "Entertainment"
+
+    chess_web = classify_rescuetime_activity(domain="chess.com", title="Play Chess Online")
+    assert chess_web["productivity_level"] == -2
+
     overridden = classify_rescuetime_activity(
         domain="reddit.com",
         title="r/LocalLLaMA",

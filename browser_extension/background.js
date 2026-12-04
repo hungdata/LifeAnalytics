@@ -23,6 +23,16 @@ const HARD_BLOCKED_DOMAINS = [
   "reddit.com",
   "twitch.tv",
   "9gag.com",
+  "chess.com",
+  "lichess.org",
+  "poki.com",
+  "crazygames.com",
+  "itch.io",
+  "steampowered.com",
+  "epicgames.com",
+  "riotgames.com",
+  "roblox.com",
+  "miniclip.com",
   "shopee.vn",
   "lazada.vn"
 ];

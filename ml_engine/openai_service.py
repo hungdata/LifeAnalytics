@@ -64,8 +64,30 @@ DEFAULT_BLOCKED_DOMAINS: list[str] = [
     "reddit.com",
     "twitch.tv",
     "9gag.com",
+    "chess.com",
+    "lichess.org",
+    "poki.com",
+    "crazygames.com",
+    "itch.io",
+    "steampowered.com",
+    "epicgames.com",
+    "riotgames.com",
+    "roblox.com",
+    "miniclip.com",
     "shopee.vn",
     "lazada.vn",
+]
+
+DEFAULT_BLOCKED_APPS: list[str] = [
+    "Chess",
+    "Steam",
+    "Epic Games Launcher",
+    "Roblox",
+    "Minecraft",
+    "Battle.net",
+    "GeForceNOW",
+    "Apple Arcade",
+    "TV",
 ]
 
 _EMAIL_RE = re.compile(r"[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+")
@@ -195,13 +217,30 @@ _MINUS_2_MARKERS = (
     "x.com",
     "twitter.com",
     "9gag.com",
+    "chess.com",
+    "lichess.org",
+    "poki.com",
+    "crazygames.com",
+    "itch.io",
+    "steampowered.com",
+    "epicgames.com",
+    "riotgames.com",
+    "roblox.com",
+    "miniclip.com",
     "netflix.com",
     "netflix",
     "reddit.com",
     "reddit",
     "twitch.tv",
     "twitch",
+    "chess",
     "steam",
+    "epic games",
+    "roblox",
+    "minecraft",
+    "battle.net",
+    "geforcenow",
+    "apple arcade",
     "valorant",
     "league of legends",
     "genshin",
@@ -298,18 +337,20 @@ def classify_rescuetime_activity(
     app_name: str = "",
     domain: str = "",
     title: str = "",
+    app_category: str = "",
     custom_overrides: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """
-    Map `(app_name, domain, title)` onto RescueTime's 5-level scale (`-2`..`+2`)
+    Map `(app_name, domain, title, app_category)` onto RescueTime's 5-level scale (`-2`..`+2`)
     and 8 semantic categories in <0.1ms.
     """
     app_l = (app_name or "").strip().lower()
     dom_l = (domain or "").strip().lower()
     tit_l = (title or "").strip().lower()
+    cat_l = (app_category or "").strip().lower()
     combined = f"{app_l} {dom_l} {tit_l}".strip()
 
-    if not combined:
+    if not combined and not cat_l:
         return _pack_classification("Neutral", 0, 0.60)
 
     # 1. User custom rules override everything
@@ -324,6 +365,12 @@ def classify_rescuetime_activity(
     # 2. LifeAnalytics dashboard / local dev server -> +1 Productive
     if any(k in combined for k in ("lifeanalytics", "localhost:8501", "127.0.0.1:8501", "localhost:8000", "127.0.0.1:8000")):
         return _pack_classification("Productivity", 1, 0.96)
+
+    # 2.5 Native macOS LSApplicationCategoryType Games & Entertainment (e.g. Chess.app -> board-games)
+    if ("game" in cat_l or "entertainment" in cat_l) and not any(b in app_l for b in _BROWSERS):
+        return _pack_classification("Entertainment", -2, 0.97)
+    if app_l in {"chess", "tv", "steam", "roblox", "minecraft", "epic games launcher", "battle.net", "geforcenow"}:
+        return _pack_classification("Entertainment", -2, 0.97)
 
     # 3. Exact IDE / Terminal match -> +2 Very Productive
     if app_l == "code" or any(ide in app_l for ide in _PLUS_2_APPS):
@@ -446,6 +493,7 @@ class OpenAIStudyCoach:
         notes: str = "",
         app_name: str = "",
         domain: str = "",
+        app_category: str = "",
         custom_overrides: dict[str, dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """Classify using <0.1ms RescueTime rules first; call OpenAI once (cached) if ambiguous."""
@@ -453,6 +501,7 @@ class OpenAIStudyCoach:
             app_name=app_name,
             domain=domain,
             title=f"{title} {notes}".strip(),
+            app_category=app_category,
             custom_overrides=custom_overrides,
         )
         if rule_res["confidence"] >= 0.80 or not self.is_configured:

@@ -467,6 +467,28 @@ def render_rescuetime_live_tab(
 
     _live_panel()
 
+    with st.expander("🚫 Danh Sách Chặn Hyper Focus (Tự động khóa Game macOS, Chess, MXH & Tuỳ chỉnh)"):
+        st.markdown(
+            "- **Khóa tự động 100% Game macOS (`LSApplicationCategoryType`):** Mọi ứng dụng thuộc nhóm `games` / `board-games` / `entertainment` (như **Chess**, **Steam**, **Roblox**, **Minecraft**, **Apple Arcade**, **TV**) đều tự động bị thu ẩn (`hide()`) và bật Khiên khóa toàn màn hình trong `< 0.6s`!\n"
+            "- **Khóa tự động Web Game & MXH:** `facebook.com`, `tiktok.com`, `instagram.com`, `threads.net`, `youtube.com/shorts`, `chess.com`, `lichess.org`, `poki.com`, `roblox.com`, `netflix.com`..."
+        )
+        bc1, bc2 = st.columns([2.4, 1.0])
+        custom_blk = bc1.text_input(
+            "➕ Khóa thêm App hoặc Website bất kỳ khi bật Hyper Focus (vd: `Chess`, `Music`, `vnexpress.net`)",
+            value="",
+        )
+        if bc2.button("🛡️ Thêm Vào Danh Sách Khóa", use_container_width=True) and custom_blk.strip():
+            try:
+                rb = requests.post(
+                    f"{backend_url}/api/v1/focustime/blocklist",
+                    json={"user_id": "local_user", "target_app_or_domain": custom_blk.strip()},
+                    timeout=2.5,
+                )
+                if rb.ok:
+                    st.success(f"Đã thêm `{custom_blk.strip()}` vào danh sách khóa cứng Hyper Focus!")
+            except requests.RequestException:
+                st.error("Backend hiện đang ngoại tuyến.")
+
     with st.expander("⚙️ Tuỳ Chỉnh Điểm Hiệu Suất Ứng Dụng / Website (-2 đến +2 Như RescueTime)"):
         rc1, rc2, rc3, rc4 = st.columns([1.6, 1.2, 1.2, 0.9])
         pat_in = rc1.text_input("Tên App hoặc Domain (ví dụ: `reddit.com`, `Slack`, `Preview`)", value="")

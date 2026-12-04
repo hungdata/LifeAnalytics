@@ -12,6 +12,7 @@ class LiveHeartbeatRequest(BaseModel):
     user_id: str = Field(default="local_user", max_length=64)
     source: str = Field(default="desktop_agent", max_length=40)
     app_name: str = Field(default="", max_length=120)
+    app_category: str = Field(default="", max_length=120)
     domain: str = Field(default="", max_length=180)
     window_title: str = Field(default="", max_length=300)
     url: str = Field(default="", max_length=1024)
@@ -46,6 +47,11 @@ class FocusTimeStopRequest(BaseModel):
 class FocusTimeRecordBlockRequest(BaseModel):
     user_id: str = Field(default="local_user", max_length=64)
     blocked_target: str = Field(default="facebook.com", max_length=180)
+
+
+class FocusTimeBlocklistAddRequest(BaseModel):
+    user_id: str = Field(default="local_user", max_length=64)
+    target_app_or_domain: str = Field(..., min_length=1, max_length=180)
 
 
 class RuleOverrideRequest(BaseModel):

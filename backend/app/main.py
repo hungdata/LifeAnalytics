@@ -33,6 +33,7 @@ from backend.app.schemas import (
     BatchEventIngestResponse,
     EraseUserDataRequest,
     FeedbackRequest,
+    FocusTimeBlocklistAddRequest,
     FocusTimeRecordBlockRequest,
     FocusTimeStartRequest,
     FocusTimeStopRequest,
@@ -44,6 +45,7 @@ from backend.app.schemas import (
 )
 from ml_engine.insights.insight_generator import generate_non_causal_insights
 from ml_engine.openai_service import (
+    DEFAULT_BLOCKED_APPS,
     DEFAULT_BLOCKED_DOMAINS,
     LEVEL_LABELS,
     OpenAIStudyCoach,
@@ -91,6 +93,8 @@ class RescueTimeStateRepository:
         self.distraction_shifts: dict[str, int] = {}
         self.comm_shifts: dict[str, int] = {}
         self.focustime_by_user: dict[str, dict[str, Any]] = {}
+        self.custom_blocked_apps: dict[str, list[str]] = {}
+        self.custom_blocked_domains: dict[str, list[str]] = {}
         self.rule_overrides: dict[str, dict[str, dict[str, Any]]] = {}
         self.permissions_by_user: dict[str, dict[str, Any]] = {}
         self.pending_permission_prompt: dict[str, bool] = {}
@@ -108,6 +112,8 @@ class RescueTimeStateRepository:
         self.distraction_shifts.clear()
         self.comm_shifts.clear()
         self.focustime_by_user.clear()
+        self.custom_blocked_apps.clear()
+        self.custom_blocked_domains.clear()
         self.rule_overrides.clear()
         self.permissions_by_user.clear()
         self.pending_permission_prompt.clear()
@@ -144,6 +150,12 @@ class RescueTimeStateRepository:
     def get_focustime_state(self, user_id: str, now_utc: datetime | None = None) -> dict[str, Any]:
         now = now_utc or datetime.now(timezone.utc)
         ft = self.focustime_by_user.get(user_id)
+        extra_apps = self.custom_blocked_apps.get(user_id, [])
+        extra_doms = self.custom_blocked_domains.get(user_id, [])
+        merged_apps = list(dict.fromkeys(list(DEFAULT_BLOCKED_APPS) + extra_apps))
+        base_doms = ft["blocked_domains"] if ft and ft.get("blocked_domains") else list(DEFAULT_BLOCKED_DOMAINS)
+        merged_doms = list(dict.fromkeys(list(base_doms) + extra_doms))
+
         if not ft or not ft.get("is_active"):
             return {
                 "is_active": False,
@@ -151,7 +163,8 @@ class RescueTimeStateRepository:
                 "target_minutes": 30,
                 "block_level": 1,
                 "blocked_attempts": int(ft.get("blocked_attempts", 0)) if ft else 0,
-                "blocked_domains": list(DEFAULT_BLOCKED_DOMAINS),
+                "blocked_apps": merged_apps,
+                "blocked_domains": merged_doms,
             }
         rem = int(round((ft["ends_at"] - now).total_seconds()))
         if rem <= 0:
@@ -162,7 +175,8 @@ class RescueTimeStateRepository:
                 "target_minutes": ft["target_minutes"],
                 "block_level": ft.get("block_level", 1),
                 "blocked_attempts": int(ft.get("blocked_attempts", 0)),
-                "blocked_domains": ft["blocked_domains"],
+                "blocked_apps": merged_apps,
+                "blocked_domains": merged_doms,
             }
         return {
             "is_active": True,
@@ -170,7 +184,8 @@ class RescueTimeStateRepository:
             "target_minutes": ft["target_minutes"],
             "block_level": ft.get("block_level", 1),
             "blocked_attempts": int(ft.get("blocked_attempts", 0)),
-            "blocked_domains": ft["blocked_domains"],
+            "blocked_apps": merged_apps,
+            "blocked_domains": merged_doms,
         }
 
 
@@ -300,10 +315,12 @@ def ingest_live_heartbeat(hb: LiveHeartbeatRequest) -> dict[str, Any]:
     user_overrides = repo.rule_overrides.get(hb.user_id, {})
 
     coach = OpenAIStudyCoach()
+    clean_app_cat = sanitize_text(hb.app_category).lower()[:120]
     cls_info = coach.classify_activity(
         title=clean_title,
         app_name=clean_app,
         domain=clean_domain,
+        app_category=clean_app_cat,
         custom_overrides=user_overrides,
     )
     prod_level = int(cls_info["productivity_level"])
@@ -312,17 +329,28 @@ def ingest_live_heartbeat(hb: LiveHeartbeatRequest) -> dict[str, Any]:
 
     block_lvl = int(ft_state.get("block_level", 1))
     should_block = False
-    is_own_shield = "focustime_blocked=1" in (hb.url or "") or clean_domain in {"127.0.0.1", "localhost"}
+    is_own_shield = (
+        "focustime_blocked=1" in (hb.url or "")
+        or clean_domain in {"127.0.0.1", "localhost"}
+        or "lifeanalytics" in clean_app.lower()
+    )
     if ft_state["is_active"] and not is_own_shield:
         url_lower = (hb.url or "").lower()
         title_lower = clean_title.lower()
+        app_lower = clean_app.lower()
         domain_matched = any(
             clean_domain == bd or clean_domain.endswith(f".{bd}") or bd in clean_domain
             for bd in ft_state["blocked_domains"]
             if clean_domain
         )
+        app_matched = any(
+            app_lower == ba.lower() or ba.lower() in app_lower
+            for ba in ft_state.get("blocked_apps", [])
+            if ba
+        )
+        os_game_cat = "game" in clean_app_cat or "entertainment" in clean_app_cat
         shorts_matched = "youtube.com/shorts" in url_lower or "#shorts" in title_lower
-        if prod_level == -2 or domain_matched or shorts_matched:
+        if prod_level == -2 or domain_matched or app_matched or os_game_cat or shorts_matched:
             should_block = True
         elif block_lvl >= 2 and (prod_level <= -1 or is_comm):
             should_block = True
@@ -774,6 +802,34 @@ def record_focustime_block(req: FocusTimeRecordBlockRequest) -> dict[str, Any]:
     return {
         "status": "recorded",
         "blocked_target": sanitize_text(req.blocked_target),
+        "focustime": repo.get_focustime_state(req.user_id),
+    }
+
+
+@app.post("/api/v1/focustime/blocklist")
+def add_custom_focustime_blocklist(req: FocusTimeBlocklistAddRequest) -> dict[str, Any]:
+    """Add any custom macOS app name (e.g. `Chess`, `Music`) or website domain to Hyper-Focus blocklist."""
+    raw = sanitize_text(req.target_app_or_domain).strip()
+    if not raw:
+        raise HTTPException(status_code=400, detail="target_app_or_domain must not be empty")
+
+    if "." in raw and " " not in raw:
+        clean_dom = raw.lower().lstrip("www.")
+        doms = repo.custom_blocked_domains.setdefault(req.user_id, [])
+        if clean_dom not in doms:
+            doms.append(clean_dom)
+    else:
+        apps = repo.custom_blocked_apps.setdefault(req.user_id, [])
+        if raw not in apps:
+            apps.append(raw)
+
+    # Also rate it -2 Very Distracting in user rules so Pulse & Shield treat it consistently
+    user_rules = repo.rule_overrides.setdefault(req.user_id, {})
+    user_rules[raw.lower()] = {"productivity_level": -2, "category": "Entertainment"}
+
+    return {
+        "status": "added",
+        "target": raw,
         "focustime": repo.get_focustime_state(req.user_id),
     }
 

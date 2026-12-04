@@ -40,6 +40,8 @@ def test_swift_source_registers_all_22_webkit_and_chromium_browser_bundle_ids() 
     assert "AXIsProcessTrustedWithOptions" in swift_src
     assert "requestAllMacOSPermissions" in swift_src
     assert "HyperFocusShieldController" in swift_src
+    assert "LSApplicationCategoryType" in swift_src
+    assert "chess.com" in swift_src
     assert "web.facebook.com" in swift_src
     assert "m.facebook.com" in swift_src
     assert "tickFastHyperFocusGuard" in swift_src
@@ -61,6 +63,7 @@ def test_compiled_macos_mach_o_binary_headless_once_probe() -> None:
     payload = json.loads(proc.stdout.strip())
     assert payload["source"] == "macos_native_app"
     assert payload["supported_browsers_count"] == 22
+    assert isinstance(payload["app_category"], str)
     assert isinstance(payload["ax_trusted"], bool)
     assert isinstance(payload["automation_status"], str)
     assert payload["idle_seconds"] >= 0.0

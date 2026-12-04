@@ -149,6 +149,55 @@ def test_live_heartbeat_2_level_focustime_and_daily_review_shifts() -> None:
     ).json()
     assert rec["focustime"]["blocked_attempts"] >= 4
 
+    # 6. Verify macOS Chess.app (`public.app-category.board-games`), chess.com, and custom `/api/v1/focustime/blocklist`
+    chess_app_hb = client.post(
+        "/api/v1/live/heartbeat",
+        json={
+            "user_id": "rt_tester",
+            "source": "macos_native_app",
+            "app_name": "Chess",
+            "app_category": "public.app-category.board-games",
+            "window_title": "Human vs Computer",
+            "idle_seconds": 0.1,
+            "timestamp": (t0 + timedelta(seconds=15)).isoformat(),
+        },
+    ).json()
+    assert chess_app_hb["productivity_level"] == -2
+    assert chess_app_hb["focustime"]["should_block"] is True
+
+    chess_web_hb = client.post(
+        "/api/v1/live/heartbeat",
+        json={
+            "user_id": "rt_tester",
+            "source": "macos_native_app",
+            "app_name": "Google Chrome",
+            "domain": "chess.com",
+            "window_title": "Play Chess",
+            "idle_seconds": 0.1,
+            "timestamp": (t0 + timedelta(seconds=17)).isoformat(),
+        },
+    ).json()
+    assert chess_web_hb["focustime"]["should_block"] is True
+
+    add_blk = client.post(
+        "/api/v1/focustime/blocklist",
+        json={"user_id": "rt_tester", "target_app_or_domain": "Music"},
+    ).json()
+    assert "Music" in add_blk["focustime"]["blocked_apps"]
+
+    music_hb = client.post(
+        "/api/v1/live/heartbeat",
+        json={
+            "user_id": "rt_tester",
+            "source": "macos_native_app",
+            "app_name": "Music",
+            "window_title": "Playlist",
+            "idle_seconds": 0.1,
+            "timestamp": (t0 + timedelta(seconds=19)).isoformat(),
+        },
+    ).json()
+    assert music_hb["focustime"]["should_block"] is True
+
     client.post("/api/v1/focustime/stop", json={"user_id": "rt_tester"})
 
 

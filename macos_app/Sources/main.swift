@@ -65,8 +65,35 @@ struct HyperFocusRules {
         "netflix.com",
         "twitch.tv",
         "9gag.com",
+        "chess.com",
+        "lichess.org",
+        "poki.com",
+        "crazygames.com",
+        "itch.io",
+        "steampowered.com",
+        "epicgames.com",
+        "riotgames.com",
+        "roblox.com",
+        "miniclip.com",
         "shopee.vn",
         "lazada.vn",
+    ]
+
+    static let level1GameAndEntertainmentApps: [String] = [
+        "chess",
+        "com.apple.chess",
+        "steam",
+        "com.valvesoftware.steam",
+        "epic games",
+        "riot",
+        "league",
+        "valorant",
+        "minecraft",
+        "roblox",
+        "battle.net",
+        "geforcenow",
+        "apple arcade",
+        "com.apple.tv",
     ]
 
     static let level1TitleMarkers: [String] = [
@@ -76,6 +103,8 @@ struct HyperFocusRules {
         "threads",
         "netflix",
         "9gag",
+        "chess.com",
+        "lichess",
         "youtube shorts",
         "#shorts",
     ]
@@ -99,7 +128,9 @@ struct HyperFocusRules {
     static func matchBlockedTarget(
         snap: NativeObservation,
         blockLevel: Int,
-        extraDomains: [String]
+        extraDomains: [String],
+        extraApps: [String],
+        dynamicTargets: Set<String>
     ) -> String? {
         if snap.bundle_id == "io.hungdata.LifeAnalytics" {
             return nil
@@ -108,6 +139,9 @@ struct HyperFocusRules {
         let domLower = snap.domain.lowercased()
         let titleLower = snap.window_title.lowercased()
         let appLower = snap.app_name.lowercased()
+        let bundleLower = snap.bundle_id.lowercased()
+        let catLower = snap.app_category.lowercased()
+        let isBrowser = BrowserRegistry.allSupportedBundleIDs.contains(snap.bundle_id)
 
         // Never loop on already-redirected Shield URL or local LifeAnalytics dashboard
         if urlLower.contains("focustime_blocked=1")
@@ -118,11 +152,33 @@ struct HyperFocusRules {
             return nil
         }
 
+        // 1. Native macOS Game & Entertainment App Detection (`LSApplicationCategoryType` + Known/Custom Apps)
+        if !isBrowser {
+            if catLower.contains("game") || catLower.contains("entertainment") {
+                return snap.app_name
+            }
+            for g in level1GameAndEntertainmentApps {
+                if appLower == g || bundleLower == g || appLower.contains(g) || bundleLower.contains(g) {
+                    return snap.app_name
+                }
+            }
+            for customApp in extraApps where !customApp.isEmpty {
+                let ca = customApp.lowercased()
+                if appLower == ca || appLower.contains(ca) || bundleLower.contains(ca) {
+                    return snap.app_name
+                }
+            }
+            if dynamicTargets.contains(appLower) || (!bundleLower.isEmpty && dynamicTargets.contains(bundleLower)) {
+                return snap.app_name
+            }
+        }
+
+        // 2. Web & Browser Distractions (Domains, YouTube Shorts, Dynamic AI Targets, AXTitle Markers)
         if urlLower.contains("youtube.com/shorts") {
             return "youtube.com/shorts"
         }
 
-        let allL1Domains = Set(level1Domains + extraDomains.map { $0.lowercased() })
+        let allL1Domains = Set(level1Domains + extraDomains.map { $0.lowercased() }).union(dynamicTargets)
         if !domLower.isEmpty {
             for bd in allL1Domains where !bd.isEmpty {
                 if domLower == bd || domLower.hasSuffix("." + bd) {
@@ -137,6 +193,7 @@ struct HyperFocusRules {
             }
         }
 
+        // 3. Strict Level 2: Comms & Chat Apps/Sites
         if blockLevel >= 2 {
             if !domLower.isEmpty {
                 for cd in level2CommDomains {
@@ -159,6 +216,7 @@ struct HyperFocusRules {
 struct NativeObservation: Codable {
     let source: String
     let app_name: String
+    let app_category: String
     let bundle_id: String
     let pid: Int32
     let domain: String
@@ -370,6 +428,8 @@ final class MacOSCollectorEngine {
             (["tiktok"], "tiktok.com"),
             (["instagram"], "instagram.com"),
             (["threads"], "threads.net"),
+            (["chess.com", "play chess"], "chess.com"),
+            (["lichess"], "lichess.org"),
             (["netflix"], "netflix.com"),
             (["reddit"], "reddit.com"),
             (["zalo"], "chat.zalo.me"),
@@ -574,6 +634,13 @@ final class MacOSCollectorEngine {
         let appName = frontApp?.localizedName ?? lsappinfoFallbackName()
         let bundleID = frontApp?.bundleIdentifier ?? ""
         let pid = frontApp?.processIdentifier ?? 0
+        let appCategory: String = {
+            guard let bURL = frontApp?.bundleURL,
+                  let cat = Bundle(url: bURL)?.object(forInfoDictionaryKey: "LSApplicationCategoryType") as? String else {
+                return ""
+            }
+            return cat
+        }()
         let idle = hardwareIdleSeconds()
         let axTrusted = AXIsProcessTrusted()
 
@@ -603,6 +670,7 @@ final class MacOSCollectorEngine {
         return NativeObservation(
             source: "macos_native_app",
             app_name: appName,
+            app_category: appCategory,
             bundle_id: bundleID,
             pid: pid,
             domain: domain,
@@ -643,8 +711,12 @@ struct HyperFocusShieldOverlayView: View {
                 Text("🛡️")
                     .font(.system(size: 76))
 
-                Text("HYPER FOCUS ĐANG BẬT — ĐÃ CHẶN FACEBOOK / TRANG XAO NHÃNG!")
-                    .font(.system(size: 28, weight: .black))
+                Text(
+                    blockedTarget.contains(".")
+                        ? "HYPER FOCUS ĐANG BẬT — ĐÃ CHẶN TRANG XAO NHÃNG: \(blockedTarget)!"
+                        : "HYPER FOCUS ĐANG BẬT — ĐÃ KHÓA ỨNG DỤNG / GAME: \(blockedTarget)!"
+                )
+                    .font(.system(size: 27, weight: .black))
                     .foregroundColor(Color(red: 0.99, green: 0.65, blue: 0.65))
                     .multilineTextAlignment(.center)
 
@@ -827,6 +899,8 @@ final class AgentViewModel: ObservableObject {
     @Published var activeBlockLevel: Int = 1
     @Published var blockedAttempts: Int = 0
     @Published var serverBlockedDomains: [String] = HyperFocusRules.level1Domains
+    @Published var serverBlockedApps: [String] = ["Chess", "Steam", "Epic Games Launcher", "Roblox", "Minecraft", "TV"]
+    @Published var dynamicBlockedTargets: Set<String> = []
     @Published var selectedMinutes: Int = 30
     @Published var selectedBlockLevel: Int = 1
     @Published var pausedUntil: Date? = nil
@@ -920,6 +994,8 @@ final class AgentViewModel: ObservableObject {
         isGuardRunning = true
         let blkLevel = activeBlockLevel
         let extraDoms = serverBlockedDomains
+        let extraApps = serverBlockedApps
+        let dynTargets = dynamicBlockedTargets
 
         guardQueue.async { [weak self] in
             defer { self?.isGuardRunning = false }
@@ -929,17 +1005,21 @@ final class AgentViewModel: ObservableObject {
             if let matchedTarget = HyperFocusRules.matchBlockedTarget(
                 snap: snap,
                 blockLevel: blkLevel,
-                extraDomains: extraDoms
+                extraDomains: extraDoms,
+                extraApps: extraApps,
+                dynamicTargets: dynTargets
             ) {
-                // Layer 1: Redirect browser tab immediately
-                if !snap.bundle_id.isEmpty {
+                let isBrowser = BrowserRegistry.allSupportedBundleIDs.contains(snap.bundle_id)
+                if isBrowser && !snap.bundle_id.isEmpty {
                     _ = MacOSCollectorEngine.shared.redirectDistractingBrowserTab(
                         bundleID: snap.bundle_id,
                         blockedDomain: matchedTarget
                     )
                 }
-                // Layer 2: Present full-screen native macOS Hyper-Focus Shield
                 DispatchQueue.main.async {
+                    if !isBrowser && snap.pid > 0 {
+                        NSRunningApplication(processIdentifier: snap.pid)?.hide()
+                    }
                     self.blockedAttempts += 1
                     HyperFocusShieldController.shared.presentShield(
                         blockedTarget: matchedTarget,
@@ -998,6 +1078,7 @@ final class AgentViewModel: ObservableObject {
             "user_id": "local_user",
             "source": snap.source,
             "app_name": snap.app_name,
+            "app_category": snap.app_category,
             "domain": snap.domain,
             "window_title": snap.window_title,
             "url": snap.url,
@@ -1025,19 +1106,26 @@ final class AgentViewModel: ObservableObject {
                shouldBlock,
                snap.bundle_id != "io.hungdata.LifeAnalytics" {
                 let targetName = snap.domain.isEmpty ? snap.app_name : snap.domain
-                if !snap.bundle_id.isEmpty {
+                let isBrowser = BrowserRegistry.allSupportedBundleIDs.contains(snap.bundle_id)
+                if isBrowser && !snap.bundle_id.isEmpty {
                     _ = MacOSCollectorEngine.shared.redirectDistractingBrowserTab(
                         bundleID: snap.bundle_id,
                         blockedDomain: targetName
                     )
                 }
-                if !HyperFocusShieldController.shared.isVisible {
-                    HyperFocusShieldController.shared.presentShield(
-                        blockedTarget: targetName,
-                        offendingBundleID: snap.bundle_id,
-                        offendingPID: snap.pid,
-                        vm: self
-                    )
+                DispatchQueue.main.async {
+                    self.dynamicBlockedTargets.insert(targetName.lowercased())
+                    if !isBrowser && snap.pid > 0 {
+                        NSRunningApplication(processIdentifier: snap.pid)?.hide()
+                    }
+                    if !HyperFocusShieldController.shared.isVisible {
+                        HyperFocusShieldController.shared.presentShield(
+                            blockedTarget: targetName,
+                            offendingBundleID: snap.bundle_id,
+                            offendingPID: snap.pid,
+                            vm: self
+                        )
+                    }
                 }
             }
         }.resume()
@@ -1089,10 +1177,14 @@ final class AgentViewModel: ObservableObject {
                 if let bdoms = ft["blocked_domains"] as? [String], !bdoms.isEmpty {
                     self.serverBlockedDomains = bdoms
                 }
+                if let bapps = ft["blocked_apps"] as? [String], !bapps.isEmpty {
+                    self.serverBlockedApps = bapps
+                }
 
                 if !wasActive && self.focusTimeActive {
                     MacOSCollectorEngine.shared.prewarmSetURLPermissionsOnRunningBrowsers()
                 } else if wasActive && !self.focusTimeActive {
+                    self.dynamicBlockedTargets.removeAll()
                     HyperFocusShieldController.shared.dismissShield()
                 }
 
@@ -1134,6 +1226,7 @@ final class AgentViewModel: ObservableObject {
     func stopFocusTimeNow() {
         focusTimeActive = false
         focusTimeRemainingSec = 0
+        dynamicBlockedTargets.removeAll()
         refreshMenuBarTitle()
         guard let url = URL(string: "\(backendURL)/api/v1/focustime/stop") else { return }
         var req = URLRequest(url: url)
