@@ -112,6 +112,15 @@ def test_live_heartbeat_2_level_focustime_and_daily_review_shifts() -> None:
     assert status_after["permissions"]["ax_trusted"] is True
     assert status_after["permissions"]["automation_status"] == "granted"
     assert status_after["permissions"]["pending_prompt"] is False
+    assert "headline" in status_after["live_ai_suggestion"]
+    assert "suggestion" in status_after["live_ai_suggestion"]
+
+    refreshed = client.post(
+        "/api/v1/ai/refresh-live-suggestion",
+        json={"user_id": "rt_tester", "goal_hours": 4.0},
+    ).json()
+    assert refreshed["status"] == "refreshed"
+    assert "headline" in refreshed["live_ai_suggestion"]
 
     client.post("/api/v1/focustime/stop", json={"user_id": "rt_tester"})
 

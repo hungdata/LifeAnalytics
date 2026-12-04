@@ -156,6 +156,23 @@ def trigger_macos_permissions(backend_url: str) -> bool:
         return False
 
 
+def refresh_live_ai_nudge(backend_url: str, goal_hours: float, api_key: str = "") -> bool:
+    """Force an immediate synchronous refresh of the live AI Smart Suggest card."""
+    headers: dict[str, str] = {}
+    if api_key:
+        headers["X-OpenAI-Api-Key"] = api_key
+    try:
+        resp = requests.post(
+            f"{backend_url}/api/v1/ai/refresh-live-suggestion",
+            json={"user_id": "local_user", "goal_hours": goal_hours},
+            headers=headers,
+            timeout=8.0,
+        )
+        return resp.ok
+    except requests.RequestException:
+        return False
+
+
 def render_focustime_shield_banner_if_redirected() -> None:
     """Show bold FocusTime Shield banner when native AppleScript / Extension redirects a distracting tab."""
     try:
@@ -170,7 +187,12 @@ def render_focustime_shield_banner_if_redirected() -> None:
         pass
 
 
-def render_rescuetime_live_tab(backend_url: str, daily_goal_hours: float, ft_block_level: int) -> None:
+def render_rescuetime_live_tab(
+    backend_url: str,
+    daily_goal_hours: float,
+    ft_block_level: int,
+    effective_api_key: str = "",
+) -> None:
     @live_fragment(2)
     def _live_panel() -> None:
         status = fetch_live_status(backend_url, daily_goal_hours)
@@ -190,6 +212,7 @@ def render_rescuetime_live_tab(backend_url: str, daily_goal_hours: float, ft_blo
         today = status["today"]
         ft = status["focustime"]
         perms = status.get("permissions") or {}
+        nudge = status.get("live_ai_suggestion") or {}
 
         if cur["is_tracking"]:
             lvl = int(cur["productivity_level"])
@@ -201,7 +224,7 @@ def render_rescuetime_live_tab(backend_url: str, daily_goal_hours: float, ft_blo
             st.markdown(
                 f"""
                 <div style="background:linear-gradient(90deg,#0f172a,#1e293b);border:1px solid #334155;
-                            border-radius:14px;padding:16px 20px;margin-bottom:14px;
+                            border-radius:14px;padding:16px 20px;margin-bottom:12px;
                             display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;">
                   <div>
                     <div style="font-size:12px;color:#94a3b8;font-weight:700;">
@@ -228,6 +251,45 @@ def render_rescuetime_live_tab(backend_url: str, daily_goal_hours: float, ft_blo
                 "📡 Backend đang chạy (`🟢 Online`), đang chờ nhịp tim đầu tiên từ "
                 "`LifeAnalytics.app` (Menu Bar), `desktop_agent`, hoặc **Chrome Extension**..."
             )
+
+        # PROMINENT PROACTIVE REAL-TIME AI SMART SUGGEST CARD (Auto-updates on Tab 1!)
+        if nudge:
+            ai_prov = str(nudge.get("provider") or "rule_fallback")
+            ai_head = sanitize_text(str(nudge.get("headline") or "🤖 AI Coach đang phân tích hoạt động..."))
+            ai_body = sanitize_text(str(nudge.get("suggestion") or ""))
+            rec_act = str(nudge.get("recommended_action") or "keep_going")
+
+            ai_c1, ai_c2 = st.columns([2.5, 1.0])
+            with ai_c1:
+                st.markdown(
+                    f"""
+                    <div style="background:linear-gradient(135deg,#0c4a6e 0%,#1e1b4b 100%);
+                                border:1px solid #38bdf8;border-radius:14px;padding:14px 18px;margin-bottom:12px;">
+                      <div style="font-size:11px;color:#7dd3fc;font-weight:700;text-transform:uppercase;letter-spacing:0.4px;">
+                        🤖 AI Smart Suggest · Tự động theo thời gian thực · <code>{ai_prov}</code>
+                      </div>
+                      <div style="font-size:16px;font-weight:800;color:#f8fafc;margin-top:4px;">
+                        {ai_head}
+                      </div>
+                      <div style="font-size:13.5px;color:#e2e8f0;margin-top:5px;line-height:1.5;">
+                        {ai_body}
+                      </div>
+                    </div>
+                    """,
+                    unsafe_allow_html=True,
+                )
+            with ai_c2:
+                if rec_act == "start_focustime" and not ft["is_active"]:
+                    if st.button(
+                        "⚡ Làm theo AI: Bật FocusTime 25m",
+                        type="primary",
+                        use_container_width=True,
+                    ):
+                        trigger_focustime(backend_url, start=True, minutes=25, block_level=ft_block_level)
+                        st.rerun()
+                if st.button("🔄 Gợi ý mới từ AI", use_container_width=True):
+                    refresh_live_ai_nudge(backend_url, daily_goal_hours, effective_api_key)
+                    st.rerun()
 
         # 1-Click macOS Accessibility & Browser URL Automation Permission Bar
         ax_val = perms.get("ax_trusted")
@@ -652,6 +714,7 @@ def main() -> None:
             backend_url=backend_url,
             daily_goal_hours=daily_goal_hours,
             ft_block_level=int(ft_block_level),
+            effective_api_key=effective_key,
         )
     with t2:
         render_openai_coach_tab(

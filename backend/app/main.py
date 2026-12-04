@@ -17,6 +17,8 @@ import hashlib
 import os
 import subprocess
 import sys
+import threading
+import time
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -35,6 +37,7 @@ from backend.app.schemas import (
     FocusTimeStopRequest,
     LiveHeartbeatRequest,
     MacOSPermissionTriggerRequest,
+    RefreshLiveSuggestionRequest,
     RuleOverrideRequest,
     UserGoalRequest,
 )
@@ -90,6 +93,9 @@ class RescueTimeStateRepository:
         self.rule_overrides: dict[str, dict[str, dict[str, Any]]] = {}
         self.permissions_by_user: dict[str, dict[str, Any]] = {}
         self.pending_permission_prompt: dict[str, bool] = {}
+        self.live_ai_suggestions: dict[str, dict[str, Any]] = {}
+        self.ai_in_flight: set[str] = set()
+        self.ai_lock = threading.Lock()
         self.feedback: list[dict[str, Any]] = []
         self.goals: list[dict[str, Any]] = []
 
@@ -104,6 +110,9 @@ class RescueTimeStateRepository:
         self.rule_overrides.clear()
         self.permissions_by_user.clear()
         self.pending_permission_prompt.clear()
+        self.live_ai_suggestions.clear()
+        with self.ai_lock:
+            self.ai_in_flight.clear()
         self.feedback.clear()
         self.goals.clear()
 
@@ -177,12 +186,81 @@ def _is_comm_context(app_name: str, domain: str, title: str) -> bool:
     return any(m in hay for m in COMM_MARKERS)
 
 
+def _schedule_live_ai_suggestion(
+    user_id: str,
+    current_activity: dict[str, Any],
+    today_summary: dict[str, Any],
+    focustime: dict[str, Any],
+) -> dict[str, Any]:
+    """
+    Ensure `repo.live_ai_suggestions[user_id]` is always populated immediately (<1ms)
+    and spawn a non-blocking background OpenAI refresh when app/site changes or 90s elapse.
+    """
+    ctx_key = (
+        f"{current_activity.get('app_name', '')}|"
+        f"{current_activity.get('domain', '')}|"
+        f"{current_activity.get('productivity_level', 0)}"
+    )
+    now_mono = time.monotonic()
+    existing = repo.live_ai_suggestions.get(user_id)
+
+    if existing is None:
+        seed = OpenAIStudyCoach(api_key="").generate_live_nudge(
+            current_activity=current_activity,
+            today_summary=today_summary,
+            focustime=focustime,
+        )
+        existing = {**seed, "context_key": ctx_key, "mono_ts": 0.0}
+        repo.live_ai_suggestions[user_id] = existing
+
+    if bool(current_activity.get("is_idle", False)):
+        return {k: v for k, v in existing.items() if k != "mono_ts"}
+
+    coach = OpenAIStudyCoach()
+    elapsed = now_mono - float(existing.get("mono_ts", 0.0))
+    context_changed = existing.get("context_key") != ctx_key
+    needs_upgrade = existing.get("provider") == "rule_fallback" and coach.is_configured and elapsed >= 4.0
+    should_refresh = context_changed or elapsed >= 90.0 or needs_upgrade
+
+    if should_refresh:
+        should_spawn = False
+        with repo.ai_lock:
+            if user_id not in repo.ai_in_flight:
+                repo.ai_in_flight.add(user_id)
+                should_spawn = True
+
+        if should_spawn:
+            cur_copy = dict(current_activity)
+            tod_copy = dict(today_summary)
+            ft_copy = dict(focustime)
+
+            def _bg_worker() -> None:
+                try:
+                    fresh = OpenAIStudyCoach().generate_live_nudge(
+                        current_activity=cur_copy,
+                        today_summary=tod_copy,
+                        focustime=ft_copy,
+                    )
+                    repo.live_ai_suggestions[user_id] = {
+                        **fresh,
+                        "context_key": ctx_key,
+                        "mono_ts": time.monotonic(),
+                    }
+                finally:
+                    with repo.ai_lock:
+                        repo.ai_in_flight.discard(user_id)
+
+            threading.Thread(target=_bg_worker, daemon=True).start()
+
+    return {k: v for k, v in repo.live_ai_suggestions[user_id].items() if k != "mono_ts"}
+
+
 @app.get("/health")
 def health_check() -> dict[str, Any]:
     return {
         "status": "ok",
-        "edition": "rescuetime-ai-v4-rea",
-        "openai_server_key_configured": bool(os.getenv("OPENAI_API_KEY", "").strip()),
+        "edition": "rescuetime-ai-v6-proactive",
+        "openai_server_key_configured": OpenAIStudyCoach().is_configured,
     }
 
 
@@ -314,6 +392,36 @@ def ingest_live_heartbeat(hb: LiveHeartbeatRequest) -> dict[str, Any]:
         "last_seen_dt": now_utc,
         "duration_sec": initial_slice,
     }
+
+    # Kick off non-blocking AI suggestion update immediately when foreground app/tab changes
+    _schedule_live_ai_suggestion(
+        user_id=hb.user_id,
+        current_activity={
+            "is_tracking": True,
+            "is_idle": False,
+            "app_name": clean_app,
+            "domain": clean_domain,
+            "title": clean_title,
+            "category": category,
+            "productivity_level": prod_level,
+            "streak_sec": initial_slice,
+        },
+        today_summary={
+            "productivity_pulse": 75.0 if prod_level > 0 else 40.0,
+            "focus_work_sec": sum(
+                float(e.get("duration_sec", 0.0))
+                for e in repo.events_by_key.values()
+                if e.get("user_id") == hb.user_id and int(e.get("productivity_level", 0)) > 0
+            ),
+            "distracting_sec": sum(
+                float(e.get("duration_sec", 0.0))
+                for e in repo.events_by_key.values()
+                if e.get("user_id") == hb.user_id and int(e.get("productivity_level", 0)) < 0
+            ),
+            "distraction_shifts_per_hour": float(repo.distraction_shifts.get(hb.user_id, 0)),
+        },
+        focustime=ft_state,
+    )
 
     return {
         "status": "started_active",
@@ -507,33 +615,43 @@ def get_live_rescuetime_status(
             "last_seen_sec_ago": None,
         }
 
+    today_payload = {
+        "productivity_pulse": pulse_info["pulse_score"],
+        "pulse_band": pulse_info["pulse_band"],
+        "focus_score": fscore.total_score,
+        "focus_band": fscore.band_label,
+        "goal_pace_message": goal_pace_message,
+        "total_active_sec": pulse_info["total_active_sec"],
+        "focus_work_sec": pulse_info["focus_work_sec"],
+        "neutral_sec": pulse_info["neutral_sec"],
+        "distracting_sec": pulse_info["distracting_sec"],
+        "distraction_shifts_per_hour": d_shifts_hr,
+        "comm_shifts_per_hour": c_shifts_hr,
+        "focus_sessions_completed": focus_sessions_completed,
+        "five_level_breakdown": {
+            "level_plus_2_sec": pulse_info["level_plus_2_sec"],
+            "level_plus_1_sec": pulse_info["level_plus_1_sec"],
+            "level_0_sec": pulse_info["level_0_sec"],
+            "level_minus_1_sec": pulse_info["level_minus_1_sec"],
+            "level_minus_2_sec": pulse_info["level_minus_2_sec"],
+        },
+        "top_activities": top_activities,
+        "hourly_buckets": hourly_buckets,
+        "context_switches": switches,
+    }
+    ft_now = repo.get_focustime_state(user_id, now_utc)
+    live_nudge = _schedule_live_ai_suggestion(
+        user_id=user_id,
+        current_activity=current_activity,
+        today_summary=today_payload,
+        focustime=ft_now,
+    )
+
     return {
         "current_activity": current_activity,
-        "today": {
-            "productivity_pulse": pulse_info["pulse_score"],
-            "pulse_band": pulse_info["pulse_band"],
-            "focus_score": fscore.total_score,
-            "focus_band": fscore.band_label,
-            "goal_pace_message": goal_pace_message,
-            "total_active_sec": pulse_info["total_active_sec"],
-            "focus_work_sec": pulse_info["focus_work_sec"],
-            "neutral_sec": pulse_info["neutral_sec"],
-            "distracting_sec": pulse_info["distracting_sec"],
-            "distraction_shifts_per_hour": d_shifts_hr,
-            "comm_shifts_per_hour": c_shifts_hr,
-            "focus_sessions_completed": focus_sessions_completed,
-            "five_level_breakdown": {
-                "level_plus_2_sec": pulse_info["level_plus_2_sec"],
-                "level_plus_1_sec": pulse_info["level_plus_1_sec"],
-                "level_0_sec": pulse_info["level_0_sec"],
-                "level_minus_1_sec": pulse_info["level_minus_1_sec"],
-                "level_minus_2_sec": pulse_info["level_minus_2_sec"],
-            },
-            "top_activities": top_activities,
-            "hourly_buckets": hourly_buckets,
-            "context_switches": switches,
-        },
-        "focustime": repo.get_focustime_state(user_id, now_utc),
+        "today": today_payload,
+        "focustime": ft_now,
+        "live_ai_suggestion": live_nudge,
         "permissions": {
             "ax_trusted": repo.permissions_by_user.get(user_id, {}).get("ax_trusted"),
             "automation_status": repo.permissions_by_user.get(user_id, {}).get("automation_status", "unknown"),
@@ -541,6 +659,31 @@ def get_live_rescuetime_status(
         },
         "rule_overrides": repo.rule_overrides.get(user_id, {}),
     }
+
+
+@app.post("/api/v1/ai/refresh-live-suggestion")
+def refresh_live_ai_suggestion(
+    req: RefreshLiveSuggestionRequest,
+    x_openai_api_key: str | None = Header(default=None),
+) -> dict[str, Any]:
+    """Force an immediate synchronous refresh of `live_ai_suggestion` via OpenAI or rule coach."""
+    snapshot = get_live_rescuetime_status(user_id=req.user_id, goal_hours=req.goal_hours)
+    custom_key = x_openai_api_key.strip() if x_openai_api_key else None
+    coach = OpenAIStudyCoach(api_key=custom_key)
+    fresh = coach.generate_live_nudge(
+        current_activity=snapshot["current_activity"],
+        today_summary=snapshot["today"],
+        focustime=snapshot["focustime"],
+        force_refresh=True,
+    )
+    cur = snapshot["current_activity"]
+    ctx_key = f"{cur.get('app_name', '')}|{cur.get('domain', '')}|{cur.get('productivity_level', 0)}"
+    repo.live_ai_suggestions[req.user_id] = {
+        **fresh,
+        "context_key": ctx_key,
+        "mono_ts": time.monotonic(),
+    }
+    return {"status": "refreshed", "live_ai_suggestion": fresh}
 
 
 @app.post("/api/v1/macos/request-permissions")

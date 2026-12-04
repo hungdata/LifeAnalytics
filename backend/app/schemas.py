@@ -27,6 +27,11 @@ class MacOSPermissionTriggerRequest(BaseModel):
     open_settings_immediately: bool = True
 
 
+class RefreshLiveSuggestionRequest(BaseModel):
+    user_id: str = Field(default="local_user", max_length=64)
+    goal_hours: float = Field(default=4.0, gt=0.0, le=16.0)
+
+
 class FocusTimeStartRequest(BaseModel):
     user_id: str = Field(default="local_user", max_length=64)
     target_minutes: int = Field(default=30, ge=1, le=240)

@@ -103,3 +103,18 @@ def test_7x24_heatmap_and_offline_insight_fallback() -> None:
         api_key="",
     )
     assert "Correlation" in ins["insight_markdown"]
+
+    nudge_dist = coach.generate_live_nudge(
+        current_activity={"app_name": "Google Chrome", "domain": "tiktok.com", "productivity_level": -2, "streak_sec": 30},
+        today_summary={"productivity_pulse": 42.0, "focus_work_sec": 600, "distracting_sec": 900, "distraction_shifts_per_hour": 4.0},
+        focustime={"is_active": False},
+    )
+    assert nudge_dist["recommended_action"] == "start_focustime"
+    assert "tiktok.com" in nudge_dist["headline"]
+
+    nudge_break = coach.generate_live_nudge(
+        current_activity={"app_name": "Visual Studio Code", "domain": "", "productivity_level": 2, "streak_sec": 3300},
+        today_summary={"productivity_pulse": 92.0, "focus_work_sec": 3300, "distracting_sec": 0},
+        focustime={"is_active": True},
+    )
+    assert nudge_break["recommended_action"] == "take_break"

@@ -15,6 +15,9 @@ import hashlib
 import json
 import os
 import re
+import tomllib
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
@@ -361,6 +364,37 @@ def classify_activity_rule_based(title: str, notes: str = "") -> dict[str, Any]:
     return classify_rescuetime_activity(app_name="", domain="", title=f"{title} {notes}".strip())
 
 
+def _resolve_default_openai_key() -> str:
+    """Resolve `OPENAI_API_KEY` from process env or local git-ignored `.env` / `secrets.toml`."""
+    env_val = os.getenv("OPENAI_API_KEY", "").strip()
+    if env_val:
+        return env_val
+
+    repo_root = Path(__file__).resolve().parents[1]
+    dotenv_path = repo_root / ".env"
+    if dotenv_path.is_file():
+        try:
+            for raw_line in dotenv_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                line = raw_line.strip()
+                if line.startswith("OPENAI_API_KEY="):
+                    val = line.split("=", 1)[1].strip().strip('"').strip("'")
+                    if val:
+                        return val
+        except OSError:
+            pass
+
+    secrets_path = repo_root / ".streamlit" / "secrets.toml"
+    if secrets_path.is_file():
+        try:
+            parsed = tomllib.loads(secrets_path.read_text(encoding="utf-8", errors="ignore"))
+            val = str(parsed.get("OPENAI_API_KEY", "")).strip()
+            if val:
+                return val
+        except Exception:
+            pass
+    return ""
+
+
 class OpenAIStudyCoach:
     """
     Production OpenAI Smart Context Classifier & RescueTime Coach (`gpt-4o-mini`).
@@ -375,7 +409,9 @@ class OpenAIStudyCoach:
         model: str | None = None,
         timeout_sec: float = 15.0,
     ) -> None:
-        resolved_key = (api_key if api_key is not None else os.getenv("OPENAI_API_KEY", "")).strip()
+        resolved_key = (
+            api_key.strip() if api_key is not None else _resolve_default_openai_key()
+        )
         self.api_key = resolved_key
         self.model = (model or os.getenv("OPENAI_MODEL", "gpt-4o-mini")).strip()
         self.timeout_sec = timeout_sec
@@ -555,3 +591,138 @@ class OpenAIStudyCoach:
                 "insight_markdown": fallback_advice,
                 "disclaimer": "Correlation != Causation",
             }
+
+    def generate_live_nudge(
+        self,
+        current_activity: dict[str, Any],
+        today_summary: dict[str, Any],
+        focustime: dict[str, Any] | None = None,
+        force_refresh: bool = False,
+    ) -> dict[str, Any]:
+        """
+        Produce a proactive real-time Vietnamese AI suggestion for Tab 1 & the macOS Menu Bar
+        tailored to the exact foreground app/tab currently open.
+        """
+        ft = focustime or {}
+        ft_active = bool(ft.get("is_active", False))
+
+        safe_app = scrub_prompt_pii(str(current_activity.get("app_name") or "macOS"))[:60]
+        safe_dom = scrub_prompt_pii(str(current_activity.get("domain") or ""))[:80]
+        safe_title = scrub_prompt_pii(str(current_activity.get("title") or safe_app))[:110]
+        lvl = int(current_activity.get("productivity_level", 0))
+        streak_sec = float(current_activity.get("streak_sec", 0.0))
+
+        pulse = float(today_summary.get("productivity_pulse", 0.0))
+        focus_min = round(float(today_summary.get("focus_work_sec", 0.0)) / 60.0, 1)
+        dist_min = round(float(today_summary.get("distracting_sec", 0.0)) / 60.0, 1)
+        d_shifts = float(today_summary.get("distraction_shifts_per_hour", 0.0))
+        now_iso = datetime.now(timezone.utc).isoformat()
+
+        target_label = f"{safe_app} ({safe_dom})" if safe_dom else safe_app
+        streak_min = int(round(streak_sec / 60.0))
+
+        if streak_sec >= 3000:
+            default_action = "take_break"
+            fb_headline = f"🌿 Bạn đã tập trung liên tục {streak_min} phút trên {target_label}!"
+            fb_suggestion = (
+                "Não bộ xử lý tối ưu theo chu kỳ Ultradian 50 phút. "
+                "Hãy đứng dậy rời màn hình 5 phút, uống nước rồi quay lại phiên tiếp theo để giữ Pulse đỉnh cao."
+            )
+        elif lvl < 0 and not ft_active:
+            default_action = "start_focustime"
+            fb_headline = f"⚠️ Phát hiện ngữ cảnh xao nhãng ({lvl}) tại {target_label}"
+            fb_suggestion = (
+                f"Hôm nay bạn đã có {dist_min:.0f} phút xao nhãng ({d_shifts:.1f} lần trượt/giờ). "
+                "Hãy bấm '⚡ Bật FocusTime 25m' ngay bên cạnh để khoá tạm mạng xã hội và lấy lại nhịp học tập!"
+            )
+        elif lvl > 0:
+            default_action = "keep_going"
+            fb_headline = f"🔥 Đang vào guồng hiệu suất cao (+{lvl}) trên {target_label}!"
+            fb_suggestion = (
+                f"Bạn đã tích luỹ {focus_min:.1f} phút Focus Work (Pulse {pulse:.0f}/100). "
+                "Hãy giữ nguyên cửa sổ hiện tại thêm 20–25 phút nữa và tránh chuyển tab kiểm tra tin nhắn."
+            )
+        else:
+            default_action = "start_focustime" if (pulse < 55.0 and not ft_active) else "keep_going"
+            fb_headline = f"💡 Đang mở {target_label} · Productivity Pulse hiện đạt {pulse:.0f}/100"
+            fb_suggestion = (
+                f"Tiến độ Focus Work hôm nay đang ở mức {focus_min:.1f} phút. "
+                "Chọn ngay 1 đầu việc quan trọng nhất trong 25 phút tới trên IDE hoặc tài liệu học để kéo Pulse vượt mốc 75!"
+            )
+
+        fallback_obj = {
+            "headline": fb_headline,
+            "suggestion": fb_suggestion,
+            "recommended_action": default_action,
+            "provider": "rule_fallback",
+            "updated_at": now_iso,
+        }
+
+        if not self.is_configured:
+            return fallback_obj
+
+        bucket_90s = int(streak_sec // 90)
+        ctx_payload = json.dumps(
+            {
+                "app": safe_app,
+                "domain": safe_dom,
+                "title": safe_title,
+                "level": lvl,
+                "streak_bucket": bucket_90s,
+                "pulse": round(pulse, 0),
+                "focus_min": focus_min,
+                "dist_min": dist_min,
+                "distraction_shifts_hr": round(d_shifts, 1),
+                "focustime_active": ft_active,
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+        )
+        ckey = self._cache_key("live_nudge_v6", ctx_payload)
+        if not force_refresh and ckey in self._cache:
+            cached = dict(self._cache[ckey])
+            return cached
+
+        sys_prompt = (
+            "Bạn là AI Coach thời gian thực của ứng dụng macOS LifeAnalytics (kiểu RescueTime AI). "
+            "Dựa trên ứng dụng/tab người dùng ĐANG MỞ ngay lúc này và chỉ số hôm nay, hãy trả về JSON: "
+            '{"headline": "1 câu tiêu đề tiếng Việt ngắn gọn nhắc đúng tên app/web đang mở", '
+            '"suggestion": "2 câu gợi ý hành động cực kỳ cụ thể cho 15-25 phút tới bằng tiếng Việt", '
+            '"recommended_action": "start_focustime hoặc keep_going hoặc take_break"}. '
+            "Tuyệt đối không bịa số liệu ngoài JSON đầu vào."
+        )
+        try:
+            resp = requests.post(
+                self.OPENAI_ENDPOINT,
+                headers={
+                    "Authorization": f"Bearer {self.api_key}",
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "model": self.model,
+                    "temperature": 0.4,
+                    "max_tokens": 220,
+                    "response_format": {"type": "json_object"},
+                    "messages": [
+                        {"role": "system", "content": sys_prompt},
+                        {"role": "user", "content": f"Trạng thái trực tiếp:\n{ctx_payload}"},
+                    ],
+                },
+                timeout=6.0,
+            )
+            resp.raise_for_status()
+            parsed = json.loads(resp.json()["choices"][0]["message"]["content"])
+            rec_act = str(parsed.get("recommended_action") or default_action)
+            if rec_act not in {"start_focustime", "keep_going", "take_break"}:
+                rec_act = default_action
+            out = {
+                "headline": str(parsed.get("headline") or fb_headline).strip(),
+                "suggestion": str(parsed.get("suggestion") or fb_suggestion).strip(),
+                "recommended_action": rec_act,
+                "provider": f"openai:{self.model}",
+                "updated_at": now_iso,
+            }
+            self._cache[ckey] = out
+            return dict(out)
+        except (requests.RequestException, ValueError, KeyError, TypeError):
+            return fallback_obj

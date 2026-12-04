@@ -511,6 +511,10 @@ final class AgentViewModel: ObservableObject {
     @Published var selectedBlockLevel: Int = 1
     @Published var pausedUntil: Date? = nil
 
+    @Published var aiHeadline: String = "Đang đồng bộ gợi ý AI thời gian thực..."
+    @Published var aiSuggestion: String = "Mở IDE hoặc tài liệu học tập để nhận gợi ý hành động tự động."
+    @Published var aiProvider: String = "rule_fallback"
+
     let backendURL = ProcessInfo.processInfo.environment["BACKEND_URL"] ?? "http://127.0.0.1:8000"
     var onStatusBarUpdate: ((String) -> Void)?
 
@@ -645,6 +649,7 @@ final class AgentViewModel: ObservableObject {
             let cur = root["current_activity"] as? [String: Any] ?? [:]
             let today = root["today"] as? [String: Any] ?? [:]
             let ft = root["focustime"] as? [String: Any] ?? [:]
+            let nudge = root["live_ai_suggestion"] as? [String: Any] ?? [:]
 
             DispatchQueue.main.async {
                 self.backendOnline = true
@@ -663,7 +668,38 @@ final class AgentViewModel: ObservableObject {
 
                 self.focusTimeActive = (ft["is_active"] as? Bool) ?? false
                 self.focusTimeRemainingSec = (ft["remaining_sec"] as? Int) ?? 0
+
+                if let head = nudge["headline"] as? String, !head.isEmpty {
+                    self.aiHeadline = head
+                }
+                if let sug = nudge["suggestion"] as? String, !sug.isEmpty {
+                    self.aiSuggestion = sug
+                }
+                if let prov = nudge["provider"] as? String, !prov.isEmpty {
+                    self.aiProvider = prov
+                }
                 self.refreshMenuBarTitle()
+            }
+        }.resume()
+    }
+
+    func refreshAISuggestionNow() {
+        guard let url = URL(string: "\(backendURL)/api/v1/ai/refresh-live-suggestion") else { return }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 8.0
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let payload: [String: Any] = ["user_id": "local_user", "goal_hours": goalHours]
+        req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
+        URLSession.shared.dataTask(with: req) { data, resp, _ in
+            guard let http = resp as? HTTPURLResponse, http.statusCode == 200,
+                  let data = data,
+                  let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let nudge = root["live_ai_suggestion"] as? [String: Any] else { return }
+            DispatchQueue.main.async {
+                if let head = nudge["headline"] as? String { self.aiHeadline = head }
+                if let sug = nudge["suggestion"] as? String { self.aiSuggestion = sug }
+                if let prov = nudge["provider"] as? String { self.aiProvider = prov }
             }
         }.resume()
     }
@@ -781,6 +817,31 @@ struct PopoverDashboardView: View {
             .background(Color.white.opacity(0.06))
             .cornerRadius(10)
 
+            // Proactive Real-Time AI Smart Suggest Card
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text("🤖 AI Suggest · \(vm.aiProvider)")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundColor(.cyan)
+                    Spacer()
+                    Button("🔄") {
+                        vm.refreshAISuggestionNow()
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.system(size: 11))
+                }
+                Text(vm.aiHeadline)
+                    .font(.system(size: 11.5, weight: .bold))
+                    .lineLimit(2)
+                Text(vm.aiSuggestion)
+                    .font(.system(size: 10.5))
+                    .foregroundColor(.secondary)
+                    .lineLimit(3)
+            }
+            .padding(8)
+            .background(Color.cyan.opacity(0.10))
+            .cornerRadius(10)
+
             // Daily Goal Progress & Daily Review Metrics
             VStack(alignment: .leading, spacing: 7) {
                 HStack {
@@ -881,7 +942,7 @@ struct PopoverDashboardView: View {
             .font(.system(size: 11, weight: .semibold))
         }
         .padding(12)
-        .frame(width: 360, height: 550)
+        .frame(width: 360, height: 620)
         .preferredColorScheme(.dark)
     }
 }
@@ -902,7 +963,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusItem.button?.action = #selector(togglePopover(_:))
         statusItem.button?.target = self
 
-        popover.contentSize = NSSize(width: 360, height: 550)
+        popover.contentSize = NSSize(width: 360, height: 620)
         popover.behavior = .transient
         popover.contentViewController = NSHostingController(rootView: PopoverDashboardView(vm: viewModel))
 
