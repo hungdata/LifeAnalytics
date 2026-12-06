@@ -126,6 +126,7 @@ def test_compiled_macos_ui_preview_renders_daylight_porcelain_sheets(tmp_path: P
         "09_macos_shield.png",
         "10_macos_popover_permissions_needed.png",
         "11_macos_popover_extreme_edge.png",
+        "12_macos_shield_compact_560x390.png",
     ):
         fpath = tmp_path / fname
         assert fpath.exists() and fpath.stat().st_size > 10_000
@@ -134,12 +135,12 @@ def test_compiled_macos_ui_preview_renders_daylight_porcelain_sheets(tmp_path: P
         with Image.open(fpath) as img:
             rgb = img.convert("RGB")
             w, h = rgb.size
-            assert w >= 388 and h >= 400
+            assert w >= 388 and h >= 390
             # Sample background corners/midpoints to verify daylight porcelain luminance
             top_px = rgb.getpixel((12, 12))
             assert min(top_px) >= 235
-            if fname == "09_macos_shield.png":
-                # Verify 09_macos_shield.png renders non-background card + cobalt "Quay về" button pixels
+            if fname in ("09_macos_shield.png", "12_macos_shield_compact_560x390.png"):
+                # Verify shield renders non-background card + cobalt "Quay về" button pixels
                 raw = rgb.tobytes()
                 non_bg = 0
                 cobalt = 0
@@ -149,8 +150,8 @@ def test_compiled_macos_ui_preview_renders_daylight_porcelain_sheets(tmp_path: P
                         non_bg += 1
                     if b > 180 and (b - r) > 90:
                         cobalt += 1
-                assert non_bg > 5000, f"09_macos_shield.png appears blank (non_bg={non_bg})"
-                assert cobalt > 500, f"09_macos_shield.png missing cobalt button pixels (cobalt={cobalt})"
+                assert non_bg > 5000, f"{fname} appears blank (non_bg={non_bg})"
+                assert cobalt > 500, f"{fname} missing cobalt button pixels (cobalt={cobalt})"
 
 
 def test_swift_shield_eliminates_fullscreen_screensaver_lockup_invariants() -> None:
@@ -177,6 +178,10 @@ def test_swift_shield_eliminates_fullscreen_screensaver_lockup_invariants() -> N
     # Proper NSHostingView mounting + "Quay về" safe exit flow
     assert "hosting.sizingOptions = []" in swift_src
     assert "hosting.autoresizingMask = [.width, .height]" in swift_src
+    assert "win.isMovableByWindowBackground = false" in swift_src
+    assert "yieldActivation(to:" in swift_src
+    assert "final class LocalShieldHTTPServer" in swift_src
+    assert "SO_NOSIGPIPE" in swift_src
     assert 'Text("Quay về")' in swift_src
     assert 'defaultSafeReturnURL = "https://www.google.com"' in swift_src
     assert "func appleScriptEscaped(" in swift_src

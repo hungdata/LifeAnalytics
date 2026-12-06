@@ -1585,16 +1585,22 @@ def render_focustime_shield_banner_if_redirected(backend_url: str, goal_hours: f
                 </p>
                 <p class="dw-sanctuary-body" style="margin-bottom:0;">
                   Tiến độ hôm nay: <strong>{focus_done} / {goal_hours:.1f}h</strong>.
-                  Bấm <strong>Quay về</strong> để trở lại trang an toàn hoặc dùng <code>Cmd+Tab</code> để chuyển sang ứng dụng khác bình thường.
+                  Bấm <strong>Quay về</strong> để mở lại Google an toàn hoặc dùng <code>Cmd+Tab</code> để chuyển sang ứng dụng khác bình thường.
                 </p>
                 <div class="dw-sanctuary-actions">
-                  <a class="dw-sanctuary-cta" href="{escaped_return_url}" target="_top" rel="noopener noreferrer">Quay về</a>
-                  <a class="dw-sanctuary-secondary" href="/" target="_top">Mở bảng điều khiển</a>
+                  <a class="dw-sanctuary-cta" href="{escaped_return_url}" target="_blank" rel="noopener noreferrer">Quay về</a>
                 </div>
               </div>
             </div>
             """
         )
+        _, dash_col, _ = st.columns([1.2, 1.4, 1.2])
+        if dash_col.button("Mở bảng điều khiển", key="dw_shield_open_dash", use_container_width=True):
+            try:
+                st.query_params.clear()
+            except Exception:
+                pass
+            st.rerun()
         return True
     except Exception:
         return False

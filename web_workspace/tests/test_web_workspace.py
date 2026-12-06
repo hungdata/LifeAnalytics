@@ -151,8 +151,13 @@ def test_focustime_shield_banner_renders_on_backend_timeout_with_safe_quay_ve_ct
     captured_html: list[str] = []
     captured_timeouts: list[float] = []
 
+    class _DummyCol:
+        def button(self, *args: object, **kwargs: object) -> bool:
+            return False
+
     monkeypatch.setattr(st_app.st, "query_params", {"focustime_blocked": "1", "domain": "facebook.com"})
     monkeypatch.setattr(st_app.st, "markdown", lambda body, **kwargs: captured_html.append(str(body)))
+    monkeypatch.setattr(st_app.st, "columns", lambda *args, **kwargs: [_DummyCol(), _DummyCol(), _DummyCol()])
 
     def _timeout_get(*args: object, **kwargs: object) -> object:
         captured_timeouts.append(float(kwargs.get("timeout", -1)))
@@ -168,8 +173,8 @@ def test_focustime_shield_banner_renders_on_backend_timeout_with_safe_quay_ve_ct
     assert "deep-work-time" in body
     assert "Hyper Focus đang bật" in body
     assert "facebook.com" in body
-    assert '<a class="dw-sanctuary-cta" href="https://www.google.com" target="_top" rel="noopener noreferrer">Quay về</a>' in body
-    assert '<a class="dw-sanctuary-secondary" href="/" target="_top">Mở bảng điều khiển</a>' in body
+    assert '<a class="dw-sanctuary-cta" href="https://www.google.com" target="_blank" rel="noopener noreferrer">Quay về</a>' in body
+    assert "target=\"_top\"" not in body
 
 
 def test_focustime_shield_banner_sanitizes_empty_domain_and_unsafe_return_to(
@@ -186,7 +191,12 @@ def test_focustime_shield_banner_sanitizes_empty_domain_and_unsafe_return_to(
                 "today": {"focus_work_sec": 3600},
             }
 
+    class _DummyCol:
+        def button(self, *args: object, **kwargs: object) -> bool:
+            return False
+
     monkeypatch.setattr(st_app._http, "get", lambda *args, **kwargs: _FakeResp())
+    monkeypatch.setattr(st_app.st, "columns", lambda *args, **kwargs: [_DummyCol(), _DummyCol(), _DummyCol()])
 
     # 1. Empty/whitespace domain + javascript: XSS return_to
     captured_html: list[str] = []
