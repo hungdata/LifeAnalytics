@@ -139,3 +139,21 @@ class AuthSessionExchangeRequest(BaseModel):
 class DeviceTokenCreateRequest(BaseModel):
     user_id: str = Field(default="local_user", max_length=64)
     device_name: str = Field(default="LifeAnalytics macOS / Browser", min_length=1, max_length=100)
+
+
+class PairSessionInitRequest(BaseModel):
+    pair_code: str = Field(..., min_length=6, max_length=64)
+    claim_challenge: str = Field(..., min_length=64, max_length=64)
+    device_name: str = Field(default="LifeAnalytics macOS", min_length=1, max_length=100)
+
+
+class PairSessionApproveRequest(BaseModel):
+    user_id: str = Field(default="local_user", max_length=64)
+    pair_code: str = Field(..., min_length=6, max_length=64)
+    claim_challenge: str = Field(default="", max_length=64)
+    device_name: str = Field(default="", max_length=100)
+
+
+class PairSessionClaimRequest(BaseModel):
+    pair_code: str = Field(..., min_length=6, max_length=64)
+    claim_verifier: str = Field(..., min_length=16, max_length=256)

@@ -166,3 +166,46 @@ def resolve_effective_user_id(requested_user_id: str | None, auth: AuthContext |
     if not req_uid or req_uid == "local_user" or req_uid == auth.user_id:
         return auth.user_id
     raise HTTPException(status_code=403, detail="Cross-user access denied")
+
+
+def _pair_cipher_keys(pair_code: str, nonce: bytes) -> tuple[bytes, bytes]:
+    master = _signing_secret()
+    enc_key = hmac.new(master, b"pair-enc:" + pair_code.encode("utf-8") + b":" + nonce, hashlib.sha256).digest()
+    mac_key = hmac.new(master, b"pair-mac:" + pair_code.encode("utf-8") + b":" + nonce, hashlib.sha256).digest()
+    return enc_key, mac_key
+
+
+def wrap_pair_secret(raw_token: str, pair_code: str) -> str:
+    """Encrypt & authenticate a freshly issued Device Token for short-lived `la_pair_sessions` storage."""
+    nonce = secrets.token_bytes(16)
+    enc_key, mac_key = _pair_cipher_keys(pair_code, nonce)
+    plain = raw_token.encode("utf-8")
+    stream = bytearray()
+    counter = 0
+    while len(stream) < len(plain):
+        stream.extend(hashlib.sha256(enc_key + counter.to_bytes(4, "big")).digest())
+        counter += 1
+    cipher = bytes(a ^ b for a, b in zip(plain, stream[:len(plain)], strict=True))
+    tag = hmac.new(mac_key, nonce + cipher, hashlib.sha256).digest()
+    return f"{_b64url_encode(nonce)}.{_b64url_encode(cipher)}.{_b64url_encode(tag)}"
+
+
+def unwrap_pair_secret(wrapped: str, pair_code: str) -> str:
+    """Decrypt & verify a wrapped Device Token from `la_pair_sessions`."""
+    parts = wrapped.split(".")
+    if len(parts) != 3:
+        raise ValueError("Invalid wrapped pair secret")
+    nonce = _b64url_decode(parts[0])
+    cipher = _b64url_decode(parts[1])
+    tag = _b64url_decode(parts[2])
+    enc_key, mac_key = _pair_cipher_keys(pair_code, nonce)
+    expected_tag = hmac.new(mac_key, nonce + cipher, hashlib.sha256).digest()
+    if not hmac.compare_digest(tag, expected_tag):
+        raise ValueError("Corrupted wrapped pair secret")
+    stream = bytearray()
+    counter = 0
+    while len(stream) < len(cipher):
+        stream.extend(hashlib.sha256(enc_key + counter.to_bytes(4, "big")).digest())
+        counter += 1
+    plain = bytes(a ^ b for a, b in zip(cipher, stream[:len(cipher)], strict=True))
+    return plain.decode("utf-8")

@@ -1,4 +1,4 @@
-const DEFAULT_BACKEND_URL = "http://127.0.0.1:8000";
+const DEFAULT_BACKEND_URL = "https://lifeanalytics-api.onrender.com";
 const RING_CIRCUMFERENCE = 175.93;
 
 const CAT_VI = {
@@ -23,21 +23,125 @@ const PULSE_BAND_VI = {
 let focusActive = false;
 let selectedBlockLevel = 1;
 
-const DEFAULT_DASHBOARD_URL = "http://127.0.0.1:8501";
+const DEFAULT_DASHBOARD_URL = "https://deep-work-time.streamlit.app";
 
 async function resolveConfig() {
   try {
     if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.local) {
-      const cfg = await chrome.storage.local.get(["backendUrl", "userId", "apiKey", "dashboardUrl"]);
+      const cfg = await chrome.storage.local.get([
+        "backendUrl",
+        "userId",
+        "apiKey",
+        "dashboardUrl",
+        "userEmail",
+        "pendingPair"
+      ]);
       return {
         backendUrl: String(cfg.backendUrl || DEFAULT_BACKEND_URL).replace(/\/$/, ""),
         userId: String(cfg.userId || "local_user"),
         apiKey: String(cfg.apiKey || ""),
-        dashboardUrl: String(cfg.dashboardUrl || DEFAULT_DASHBOARD_URL).replace(/\/$/, "")
+        dashboardUrl: String(cfg.dashboardUrl || DEFAULT_DASHBOARD_URL).replace(/\/$/, ""),
+        userEmail: String(cfg.userEmail || ""),
+        pendingPair: cfg.pendingPair || null
       };
     }
   } catch (_) {}
-  return { backendUrl: DEFAULT_BACKEND_URL, userId: "local_user", apiKey: "", dashboardUrl: DEFAULT_DASHBOARD_URL };
+  return {
+    backendUrl: DEFAULT_BACKEND_URL,
+    userId: "local_user",
+    apiKey: "",
+    dashboardUrl: DEFAULT_DASHBOARD_URL,
+    userEmail: "",
+    pendingPair: null
+  };
+}
+
+function randomFriendlyPairCode() {
+  const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+  const arr = new Uint8Array(8);
+  crypto.getRandomValues(arr);
+  return Array.from(arr, (b) => chars[b % chars.length]).join("");
+}
+
+function randomClaimVerifier() {
+  const arr = new Uint8Array(32);
+  crypto.getRandomValues(arr);
+  return Array.from(arr, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+async function sha256Hex(text) {
+  const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  return Array.from(new Uint8Array(buf), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+async function startGooglePairing() {
+  const cfg = await resolveConfig();
+  const pairCode = randomFriendlyPairCode();
+  const claimVerifier = randomClaimVerifier();
+  const claimChallenge = await sha256Hex(claimVerifier);
+  const deviceName = "Chrome Extension";
+
+  if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.local) {
+    await chrome.storage.local.set({
+      pendingPair: {
+        pairCode,
+        claimVerifier,
+        backendUrl: cfg.backendUrl,
+        expiresAtMs: Date.now() + 10 * 60 * 1000
+      }
+    });
+  }
+
+  fetch(`${cfg.backendUrl}/api/v1/auth/pair-sessions/init`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      pair_code: pairCode,
+      claim_challenge: claimChallenge,
+      device_name: deviceName
+    })
+  }).catch(() => {});
+
+  const url = `${cfg.dashboardUrl}/?pair=${encodeURIComponent(pairCode)}&ch=${encodeURIComponent(claimChallenge)}&device=${encodeURIComponent(deviceName)}`;
+  if (typeof chrome !== "undefined" && chrome.tabs && chrome.tabs.create) {
+    chrome.tabs.create({ url });
+  } else {
+    window.open(url, "_blank");
+  }
+  const stEl = document.getElementById("pairStatusMsg");
+  if (stEl) {
+    stEl.textContent = `Đang chờ xác nhận Google (mã ${pairCode.slice(0, 4)}-${pairCode.slice(4)})...`;
+  }
+}
+
+async function checkPendingExtensionPair() {
+  try {
+    if (typeof chrome === "undefined" || !chrome.storage || !chrome.storage.local) return;
+    const cfg = await resolveConfig();
+    const p = cfg.pendingPair;
+    if (!p || !p.pairCode || !p.claimVerifier) return;
+    const resp = await fetch(`${String(p.backendUrl || cfg.backendUrl).replace(/\/$/, "")}/api/v1/auth/pair-sessions/claim`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ pair_code: p.pairCode, claim_verifier: p.claimVerifier })
+    });
+    if (resp.status === 410) {
+      await chrome.storage.local.remove("pendingPair");
+      return;
+    }
+    if (!resp.ok) return;
+    const data = await resp.json();
+    if (data && data.status === "approved" && data.device_token) {
+      await chrome.storage.local.set({
+        apiKey: data.device_token,
+        userEmail: data.email || "",
+        userDisplayName: data.display_name || ""
+      });
+      await chrome.storage.local.remove("pendingPair");
+      const keyEl = document.getElementById("cfgApiKey");
+      if (keyEl) keyEl.value = data.device_token;
+    }
+  } catch (_) {}
 }
 
 function apiHeaders(apiKey, withJson) {
@@ -65,6 +169,10 @@ async function initSettingsPanel() {
   backendEl.value = cfg.backendUrl;
   keyEl.value = cfg.apiKey;
   dashEl.value = cfg.dashboardUrl;
+  const gBtn = document.getElementById("googlePairBtn");
+  const gReBtn = document.getElementById("googleRePairBtn");
+  if (gBtn) gBtn.addEventListener("click", startGooglePairing);
+  if (gReBtn) gReBtn.addEventListener("click", startGooglePairing);
   saveBtn.addEventListener("click", async () => {
     const msg = document.getElementById("cfgMsg");
     const backendUrl = backendEl.value.trim().replace(/\/$/, "") || DEFAULT_BACKEND_URL;
@@ -147,7 +255,31 @@ document.querySelectorAll("#lvlSeg .seg-btn").forEach((btn) => {
 
 async function refreshPopup() {
   try {
-    const { backendUrl, userId, apiKey } = await resolveConfig();
+    await checkPendingExtensionPair();
+    const { backendUrl, userId, apiKey, userEmail, pendingPair } = await resolveConfig();
+    const pairCard = document.getElementById("pairCard");
+    const accBadge = document.getElementById("accountBadge");
+    if (pairCard) {
+      pairCard.hidden = Boolean(apiKey) && document.getElementById("connState").textContent !== "Cần đăng nhập Google";
+    }
+    if (accBadge) {
+      accBadge.textContent = apiKey
+        ? (userEmail ? `Đã kết nối: ${userEmail}` : "Đã kết nối thiết bị")
+        : "Chưa kết nối Google";
+    }
+    if (!apiKey && pendingPair && pendingPair.pairCode) {
+      const stEl = document.getElementById("pairStatusMsg");
+      if (stEl) {
+        const c = String(pendingPair.pairCode);
+        stEl.textContent = `Đang chờ xác nhận Google (mã ${c.slice(0, 4)}-${c.slice(4)})...`;
+      }
+    }
+    if (!apiKey && backendUrl.startsWith("https://")) {
+      document.getElementById("connDot").classList.remove("online");
+      document.getElementById("connState").textContent = "Chưa đăng nhập";
+      if (pairCard) pairCard.hidden = false;
+      return;
+    }
     const resp = await fetch(`${backendUrl}/api/v1/live/status?user_id=${encodeURIComponent(userId)}`, {
       headers: apiHeaders(apiKey, false)
     });
@@ -209,8 +341,12 @@ async function refreshPopup() {
     }
   } catch (err) {
     document.getElementById("connDot").classList.remove("online");
-    document.getElementById("connState").textContent =
-      err && err.message === "unauthorized" ? "Sai mã API Key" : "Ngoại tuyến";
+    const unauth = err && err.message === "unauthorized";
+    document.getElementById("connState").textContent = unauth ? "Cần đăng nhập Google" : "Ngoại tuyến";
+    if (unauth) {
+      const pairCard = document.getElementById("pairCard");
+      if (pairCard) pairCard.hidden = false;
+    }
   }
 }
 

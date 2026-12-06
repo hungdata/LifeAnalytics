@@ -1,13 +1,17 @@
 import ApplicationServices
 import Cocoa
+import CommonCrypto
 import CoreGraphics
 import CoreServices
 import Foundation
 import SwiftUI
 
 /// Server endpoints & shared secret. Resolution order: `defaults write io.hungdata.LifeAnalytics <key> <value>`
-/// -> environment variable -> local default. Lets the same build talk to localhost or a cloud backend (Render).
+/// -> environment variable -> cloud production default. Lets fresh installs connect seamlessly out of the box.
 enum LifeConfig {
+    static let defaultBackendURL = "https://lifeanalytics-api.onrender.com"
+    static let defaultDashboardURL = "https://deep-work-time.streamlit.app"
+
     private static func setting(_ defaultsKey: String, env envKey: String, fallback: String) -> String {
         if let v = UserDefaults.standard.string(forKey: defaultsKey)?.trimmingCharacters(in: .whitespacesAndNewlines),
            !v.isEmpty {
@@ -24,13 +28,16 @@ enum LifeConfig {
         s.hasSuffix("/") ? String(s.dropLast()) : s
     }
 
-    static var backendURL: String { stripSlash(setting("backendURL", env: "BACKEND_URL", fallback: "http://127.0.0.1:8000")) }
+    static var backendURL: String { stripSlash(setting("backendURL", env: "BACKEND_URL", fallback: defaultBackendURL)) }
     static var dashboardURL: String {
-        stripSlash(setting("dashboardURL", env: "STREAMLIT_DASHBOARD_URL", fallback: "http://127.0.0.1:8501"))
+        stripSlash(setting("dashboardURL", env: "STREAMLIT_DASHBOARD_URL", fallback: defaultDashboardURL))
     }
     static var dashboardHost: String { (URL(string: dashboardURL)?.host ?? "").lowercased() }
     static var apiKey: String { setting("apiKey", env: "LIFE_API_KEY", fallback: "") }
     static var deviceToken: String { setting("deviceToken", env: "LIFE_DEVICE_TOKEN", fallback: "") }
+    static var userEmail: String { setting("userEmail", env: "LIFE_USER_EMAIL", fallback: "") }
+    static var userDisplayName: String { setting("userDisplayName", env: "LIFE_USER_NAME", fallback: "") }
+    static var isPaired: Bool { !deviceToken.isEmpty || !apiKey.isEmpty }
 
     /// Attach `Authorization: Bearer` for scoped user/device tokens (`la_dev_...` / `la_sess_...`) or `X-API-Key`.
     static func authorize(_ req: inout URLRequest) {
@@ -1028,6 +1035,19 @@ final class AgentViewModel: ObservableObject {
     @Published var aiSuggestion: String = "Mở trình soạn thảo mã hoặc tài liệu học tập để nhận gợi ý hành động tự động."
     @Published var aiProvider: String = "rule_fallback"
 
+    @Published var isAuthenticated: Bool = LifeConfig.isPaired
+    @Published var accountEmail: String = LifeConfig.userEmail
+    @Published var accountName: String = LifeConfig.userDisplayName
+    @Published var isPairingInProgress: Bool = false
+    @Published var activePairCode: String = ""
+    @Published var pairingStatusText: String = ""
+    @Published var authUnauthorized: Bool = false
+
+    private var activeClaimVerifier: String = ""
+    private var activeClaimChallenge: String = ""
+    private var pairPollTimer: Timer?
+    private var pairPollTicks: Int = 0
+
     private static let categoryVI: [String: String] = [
         "Coding": "Lập trình",
         "Education": "Học tập",
@@ -1123,6 +1143,187 @@ final class AgentViewModel: ObservableObject {
     private var isGuardRunning: Bool = false
     private var graceCooldownUntil: Date = .distantPast
 
+    private static func randomFriendlyPairCode() -> String {
+        let chars = Array("ABCDEFGHJKLMNPQRSTUVWXYZ23456789")
+        var bytes = [UInt8](repeating: 0, count: 8)
+        _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        return String(bytes.map { chars[Int($0) % chars.count] })
+    }
+
+    private static func randomClaimVerifier() -> String {
+        var bytes = [UInt8](repeating: 0, count: 32)
+        _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        return Data(bytes).base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+    }
+
+    private static func sha256Hex(_ input: String) -> String {
+        let data = Data(input.utf8)
+        var digest = [UInt8](repeating: 0, count: Int(CC_SHA256_DIGEST_LENGTH))
+        data.withUnsafeBytes { rawBuf in
+            _ = CC_SHA256(rawBuf.baseAddress, CC_LONG(data.count), &digest)
+        }
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    func formattedPairCode(_ code: String) -> String {
+        let clean = code.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        if clean.count == 8 {
+            return "\(clean.prefix(4))-\(clean.suffix(4))"
+        }
+        return clean
+    }
+
+    func beginGoogleBrowserPairing(openBrowser: Bool = true) {
+        let reuseExisting = isPairingInProgress && !activePairCode.isEmpty && !activeClaimVerifier.isEmpty
+        let code = reuseExisting ? activePairCode : Self.randomFriendlyPairCode()
+        let verifier = reuseExisting ? activeClaimVerifier : Self.randomClaimVerifier()
+        let challenge = reuseExisting ? activeClaimChallenge : Self.sha256Hex(verifier)
+        let hostDev = (Host.current().localizedName ?? "MacBook").trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanDevName = hostDev.isEmpty ? "LifeAnalytics macOS" : "\(hostDev) (macOS)"
+
+        activePairCode = code
+        activeClaimVerifier = verifier
+        activeClaimChallenge = challenge
+        isPairingInProgress = true
+        pairPollTicks = 0
+        pairingStatusText = "Đang chờ bạn xác nhận Google trên trình duyệt..."
+        onLayoutNeedsSync?()
+
+        sendPairInit(pairCode: code, challenge: challenge, deviceName: cleanDevName)
+
+        if openBrowser {
+            var comps = URLComponents(string: LifeConfig.dashboardURL)
+            var items = comps?.queryItems ?? []
+            items.append(URLQueryItem(name: "pair", value: code))
+            items.append(URLQueryItem(name: "ch", value: challenge))
+            items.append(URLQueryItem(name: "device", value: cleanDevName))
+            comps?.queryItems = items
+            if let url = comps?.url {
+                NSWorkspace.shared.open(url)
+            }
+        }
+
+        pairPollTimer?.invalidate()
+        pairPollTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+            self?.pollPairClaim(deviceName: cleanDevName)
+        }
+    }
+
+    func completeDeepLinkPairing(emailHint: String = "", nameHint: String = "") {
+        stopPairingTimer()
+        if !emailHint.isEmpty {
+            UserDefaults.standard.set(emailHint, forKey: "userEmail")
+            accountEmail = emailHint
+        }
+        if !nameHint.isEmpty {
+            UserDefaults.standard.set(nameHint, forKey: "userDisplayName")
+            accountName = nameHint
+        }
+        isAuthenticated = true
+        authUnauthorized = false
+        pairingStatusText = ""
+        onLayoutNeedsSync?()
+        tickHeartbeat()
+    }
+
+    func stopPairingTimer() {
+        pairPollTimer?.invalidate()
+        pairPollTimer = nil
+        isPairingInProgress = false
+    }
+
+    func signOutAndResetAccount() {
+        stopPairingTimer()
+        UserDefaults.standard.removeObject(forKey: "deviceToken")
+        UserDefaults.standard.removeObject(forKey: "apiKey")
+        UserDefaults.standard.removeObject(forKey: "userEmail")
+        UserDefaults.standard.removeObject(forKey: "userDisplayName")
+        isAuthenticated = false
+        authUnauthorized = false
+        backendOnline = false
+        focusTimeActive = false
+        accountEmail = ""
+        accountName = ""
+        activePairCode = ""
+        activeClaimVerifier = ""
+        activeClaimChallenge = ""
+        HyperFocusShieldController.shared.dismissShield()
+        refreshMenuBarTitle()
+        onLayoutNeedsSync?()
+    }
+
+    private func sendPairInit(pairCode: String, challenge: String, deviceName: String) {
+        guard let url = URL(string: "\(backendURL)/api/v1/auth/pair-sessions/init") else { return }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 8.0
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try? JSONSerialization.data(
+            withJSONObject: [
+                "pair_code": pairCode,
+                "claim_challenge": challenge,
+                "device_name": deviceName,
+            ]
+        )
+        URLSession.shared.dataTask(with: req).resume()
+    }
+
+    private func pollPairClaim(deviceName: String) {
+        guard isPairingInProgress, !activePairCode.isEmpty, !activeClaimVerifier.isEmpty else {
+            stopPairingTimer()
+            return
+        }
+        pairPollTicks += 1
+        if pairPollTicks > 300 {
+            stopPairingTimer()
+            pairingStatusText = "Hết thời gian chờ (10 phút). Bấm 'Đăng nhập bằng Google' để thử lại."
+            onLayoutNeedsSync?()
+            return
+        }
+        // Re-send /init periodically in case Render Free tier was waking up when pairing started.
+        if pairPollTicks % 6 == 0 {
+            sendPairInit(pairCode: activePairCode, challenge: activeClaimChallenge, deviceName: deviceName)
+        }
+        guard let url = URL(string: "\(backendURL)/api/v1/auth/pair-sessions/claim") else { return }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 5.0
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try? JSONSerialization.data(
+            withJSONObject: [
+                "pair_code": activePairCode,
+                "claim_verifier": activeClaimVerifier,
+            ]
+        )
+        URLSession.shared.dataTask(with: req) { [weak self] data, resp, _ in
+            guard let self = self else { return }
+            guard let http = resp as? HTTPURLResponse,
+                  let data = data,
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                return
+            }
+            DispatchQueue.main.async {
+                if http.statusCode == 410 {
+                    self.stopPairingTimer()
+                    self.pairingStatusText = "Mã ghép nối đã hết hạn. Bấm nút bên trên để tạo lại."
+                    self.onLayoutNeedsSync?()
+                    return
+                }
+                let status = (json["status"] as? String) ?? ""
+                if status == "approved", let tok = json["device_token"] as? String, !tok.isEmpty {
+                    let email = (json["email"] as? String) ?? ""
+                    let name = (json["display_name"] as? String) ?? ""
+                    UserDefaults.standard.set(tok, forKey: "deviceToken")
+                    UserDefaults.standard.set(tok, forKey: "apiKey")
+                    self.completeDeepLinkPairing(emailHint: email, nameHint: name)
+                }
+            }
+        }.resume()
+    }
+
     var isPaused: Bool {
         if let until = pausedUntil, until > Date() { return true }
         return false
@@ -1169,7 +1370,9 @@ final class AgentViewModel: ObservableObject {
     }
 
     func refreshMenuBarTitle() {
-        if isPaused {
+        if !isAuthenticated {
+            onStatusBarUpdate?("circle.circle", " Đăng nhập")
+        } else if isPaused {
             onStatusBarUpdate?("pause.circle", " Tạm dừng")
         } else if focusTimeActive && focusTimeRemainingSec > 0 {
             onStatusBarUpdate?("timer", " \(formatHMS(Double(focusTimeRemainingSec)))")
@@ -1261,6 +1464,10 @@ final class AgentViewModel: ObservableObject {
     }
 
     func tickHeartbeat() {
+        if !isAuthenticated {
+            refreshMenuBarTitle()
+            return
+        }
         if isPaused {
             refreshMenuBarTitle()
             return
@@ -1362,8 +1569,12 @@ final class AgentViewModel: ObservableObject {
             guard let http = resp as? HTTPURLResponse, http.statusCode == 200,
                   let data = data,
                   let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
                 DispatchQueue.main.async {
                     self.backendOnline = false
+                    if status == 401 {
+                        self.authUnauthorized = true
+                    }
                     if let snap = fallbackSnap {
                         self.applyLocalObservationFallback(snap)
                     }
@@ -1380,6 +1591,7 @@ final class AgentViewModel: ObservableObject {
             DispatchQueue.main.async {
                 let wasActive = self.focusTimeActive
                 self.backendOnline = true
+                self.authUnauthorized = false
                 let isTracking = (cur["is_tracking"] as? Bool) ?? false
                 let srvApp = ((cur["app_name"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 if isTracking && !srvApp.isEmpty {
@@ -1657,9 +1869,12 @@ struct DaylightSegmentedControl<Value: Hashable>: View {
 struct PopoverDashboardView: View {
     @ObservedObject var vm: AgentViewModel
     @State private var showAccountConfig: Bool = false
+    @State private var showManualToken: Bool = false
+    @State private var showAdvancedBackend: Bool = false
     @State private var backendDraft: String = LifeConfig.backendURL
     @State private var tokenDraft: String = (!LifeConfig.deviceToken.isEmpty ? LifeConfig.deviceToken : LifeConfig.apiKey)
     @State private var saveNotice: String = ""
+    @State private var copiedPairCode: Bool = false
 
     private func badgePalette(_ lvl: Int) -> (bg: Color, fg: Color) {
         switch lvl {
@@ -1672,12 +1887,15 @@ struct PopoverDashboardView: View {
     }
 
     private var statusDotColor: Color {
+        if !vm.isAuthenticated || vm.authUnauthorized { return DeepWorkTheme.cobalt }
         if vm.isPaused { return DeepWorkTheme.amber }
         if vm.focusTimeActive { return DeepWorkTheme.cobalt }
         return vm.backendOnline ? DeepWorkTheme.mint : DeepWorkTheme.amber
     }
 
     private var statusLabelText: String {
+        if !vm.isAuthenticated { return vm.isPairingInProgress ? "Đang chờ Google" : "Chưa đăng nhập" }
+        if vm.authUnauthorized { return "Hết hạn phiên" }
         if vm.isPaused { return "Đang tạm dừng" }
         if vm.focusTimeActive { return "Hyper Focus" }
         return vm.backendOnline ? "Trực tiếp 2s" : "Ngoại tuyến"
@@ -1739,6 +1957,176 @@ struct PopoverDashboardView: View {
             Rectangle()
                 .fill(DeepWorkTheme.line)
                 .frame(height: 1)
+
+            if !vm.isAuthenticated {
+                VStack(alignment: .leading, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text("Chào mừng tới LifeAnalytics")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundColor(DeepWorkTheme.ink)
+                        Text("Đăng nhập bằng Google để bắt đầu đo thời gian tập trung, bật Khiên Hyper Focus và đồng bộ dữ liệu riêng của bạn.")
+                            .font(.system(size: 12))
+                            .foregroundColor(DeepWorkTheme.muted)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    Button(action: { vm.beginGoogleBrowserPairing(openBrowser: true) }) {
+                        HStack(spacing: 8) {
+                            Image(systemName: "person.badge.key.fill")
+                            Text(vm.isPairingInProgress ? "Mở lại trang đăng nhập Google" : "Đăng nhập bằng Google")
+                        }
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(.white)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 10)
+                        .background(DeepWorkTheme.cobalt)
+                        .cornerRadius(8)
+                    }
+                    .buttonStyle(.plain)
+
+                    if vm.isPairingInProgress || !vm.pairingStatusText.isEmpty {
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(spacing: 7) {
+                                if vm.isPairingInProgress {
+                                    Circle()
+                                        .fill(DeepWorkTheme.cobalt)
+                                        .frame(width: 7, height: 7)
+                                }
+                                Text(vm.pairingStatusText)
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundColor(DeepWorkTheme.ink)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            if !vm.activePairCode.isEmpty {
+                                HStack {
+                                    Text("Mã ghép nối:")
+                                        .font(.system(size: 11))
+                                        .foregroundColor(DeepWorkTheme.muted)
+                                    Text(vm.formattedPairCode(vm.activePairCode))
+                                        .font(.system(size: 12.5, weight: .bold).monospacedDigit())
+                                        .foregroundColor(DeepWorkTheme.cobalt)
+                                    Spacer()
+                                    Button(copiedPairCode ? "Đã chép" : "Chép mã") {
+                                        let pb = NSPasteboard.general
+                                        pb.clearContents()
+                                        pb.setString(vm.activePairCode, forType: .string)
+                                        copiedPairCode = true
+                                    }
+                                    .font(.system(size: 11, weight: .medium))
+                                    .buttonStyle(.plain)
+                                    .foregroundColor(DeepWorkTheme.cobalt)
+                                }
+                            }
+                        }
+                        .padding(10)
+                        .background(DeepWorkTheme.cobaltSoft)
+                        .cornerRadius(8)
+                    }
+
+                    Button(action: {
+                        showManualToken.toggle()
+                        vm.onLayoutNeedsSync?()
+                    }) {
+                        Text(showManualToken ? "Ẩn nhập Device Token thủ công" : "Hoặc dán Device Token có sẵn (la_dev_...)")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundColor(DeepWorkTheme.muted)
+                    }
+                    .buttonStyle(.plain)
+
+                    if showManualToken {
+                        VStack(alignment: .leading, spacing: 6) {
+                            SecureField("Dán Device Token (la_dev_...)", text: $tokenDraft)
+                                .textFieldStyle(.roundedBorder)
+                                .font(.system(size: 11))
+                            if showAdvancedBackend {
+                                TextField("Backend URL (mặc định: cloud)", text: $backendDraft)
+                                    .textFieldStyle(.roundedBorder)
+                                    .font(.system(size: 11))
+                            }
+                            HStack {
+                                Button("Lưu & Kết nối") {
+                                    let cleanBackend = backendDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                                    let cleanToken = tokenDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                                    if !cleanBackend.isEmpty {
+                                        UserDefaults.standard.set(cleanBackend, forKey: "backendURL")
+                                    }
+                                    guard !cleanToken.isEmpty else { return }
+                                    UserDefaults.standard.set(cleanToken, forKey: "deviceToken")
+                                    UserDefaults.standard.set(cleanToken, forKey: "apiKey")
+                                    vm.completeDeepLinkPairing()
+                                }
+                                .font(.system(size: 11, weight: .semibold))
+                                Spacer()
+                                Button(showAdvancedBackend ? "Ẩn máy chủ" : "Đổi máy chủ") {
+                                    showAdvancedBackend.toggle()
+                                    vm.onLayoutNeedsSync?()
+                                }
+                                .font(.system(size: 10.5))
+                                .buttonStyle(.plain)
+                                .foregroundColor(DeepWorkTheme.muted)
+                            }
+                        }
+                        .padding(9)
+                        .background(DeepWorkTheme.well)
+                        .cornerRadius(8)
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 14)
+                .background(DeepWorkTheme.surface)
+
+                Rectangle()
+                    .fill(DeepWorkTheme.line)
+                    .frame(height: 1)
+
+                HStack {
+                    Button(action: {
+                        if let url = URL(string: LifeConfig.dashboardURL) {
+                            NSWorkspace.shared.open(url)
+                        }
+                    }) {
+                        Text("Mở trang web")
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundColor(DeepWorkTheme.cobalt)
+                    Spacer()
+                    Button(action: { NSApplication.shared.terminate(nil) }) {
+                        Text("Thoát")
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundColor(DeepWorkTheme.muted)
+                }
+                .font(.system(size: 11.5, weight: .medium))
+                .padding(.horizontal, 16)
+                .padding(.vertical, 9)
+                .background(DeepWorkTheme.well)
+            } else {
+
+            if vm.authUnauthorized {
+                HStack(spacing: 8) {
+                    Text("Phiên đăng nhập đã hết hạn hoặc bị thu hồi.")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(DeepWorkTheme.ink)
+                    Spacer()
+                    Button("Đăng nhập lại") {
+                        vm.beginGoogleBrowserPairing(openBrowser: true)
+                    }
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(DeepWorkTheme.cobalt)
+                    .cornerRadius(6)
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+                .background(DeepWorkTheme.amberSoft)
+
+                Rectangle()
+                    .fill(DeepWorkTheme.line)
+                    .frame(height: 1)
+            }
 
             // 2. Centerpiece: Live Chronometer & Circular Productivity Pulse Dial
             VStack(alignment: .leading, spacing: 13) {
@@ -2050,38 +2438,86 @@ struct PopoverDashboardView: View {
                 .frame(height: 1)
 
             if showAccountConfig {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Kết nối tài khoản (Device Token)")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundColor(DeepWorkTheme.ink)
-                    TextField("Backend URL (https://...)", text: $backendDraft)
-                        .textFieldStyle(.roundedBorder)
-                        .font(.system(size: 11))
-                    SecureField("Device Token (la_dev_...)", text: $tokenDraft)
-                        .textFieldStyle(.roundedBorder)
-                        .font(.system(size: 11))
+                VStack(alignment: .leading, spacing: 7) {
                     HStack {
-                        Button("Lưu & Kết nối") {
-                            let cleanBackend = backendDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-                            let cleanToken = tokenDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-                            if !cleanBackend.isEmpty {
-                                UserDefaults.standard.set(cleanBackend, forKey: "backendURL")
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(vm.accountEmail.isEmpty ? "Tài khoản đã kết nối" : vm.accountEmail)
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundColor(DeepWorkTheme.ink)
+                                .lineLimit(1)
+                            if !vm.accountName.isEmpty {
+                                Text(vm.accountName)
+                                    .font(.system(size: 10.5))
+                                    .foregroundColor(DeepWorkTheme.muted)
                             }
-                            UserDefaults.standard.set(cleanToken, forKey: "deviceToken")
-                            UserDefaults.standard.set(cleanToken, forKey: "apiKey")
-                            saveNotice = "Đã lưu cấu hình."
-                            vm.tickHeartbeat()
+                        }
+                        Spacer()
+                        Button("Đăng xuất") {
+                            vm.signOutAndResetAccount()
+                            showAccountConfig = false
+                        }
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(DeepWorkTheme.coral)
+                        .buttonStyle(.plain)
+                    }
+
+                    HStack(spacing: 8) {
+                        Button("Kết nối Google / Đổi tài khoản") {
+                            vm.beginGoogleBrowserPairing(openBrowser: true)
                         }
                         .font(.system(size: 11, weight: .semibold))
-                        if !saveNotice.isEmpty {
-                            Text(saveNotice)
-                                .font(.system(size: 10.5))
-                                .foregroundColor(DeepWorkTheme.mint)
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(DeepWorkTheme.cobalt)
+                        .cornerRadius(6)
+                        .buttonStyle(.plain)
+
+                        Button(showAdvancedBackend ? "Ẩn nâng cao" : "Nâng cao") {
+                            showAdvancedBackend.toggle()
+                            vm.onLayoutNeedsSync?()
+                        }
+                        .font(.system(size: 11))
+                        .foregroundColor(DeepWorkTheme.muted)
+                        .buttonStyle(.plain)
+                    }
+
+                    if vm.isPairingInProgress && !vm.activePairCode.isEmpty {
+                        Text("Đang chờ Google (mã \(vm.formattedPairCode(vm.activePairCode)))...")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundColor(DeepWorkTheme.cobalt)
+                    }
+
+                    if showAdvancedBackend {
+                        TextField("Backend URL (https://...)", text: $backendDraft)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 11))
+                        SecureField("Device Token (la_dev_...)", text: $tokenDraft)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 11))
+                        HStack {
+                            Button("Lưu & Kết nối") {
+                                let cleanBackend = backendDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                                let cleanToken = tokenDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                                if !cleanBackend.isEmpty {
+                                    UserDefaults.standard.set(cleanBackend, forKey: "backendURL")
+                                }
+                                UserDefaults.standard.set(cleanToken, forKey: "deviceToken")
+                                UserDefaults.standard.set(cleanToken, forKey: "apiKey")
+                                saveNotice = "Đã lưu cấu hình."
+                                vm.tickHeartbeat()
+                            }
+                            .font(.system(size: 11, weight: .semibold))
+                            if !saveNotice.isEmpty {
+                                Text(saveNotice)
+                                    .font(.system(size: 10.5))
+                                    .foregroundColor(DeepWorkTheme.mint)
+                            }
                         }
                     }
                 }
                 .padding(.horizontal, 16)
-                .padding(.vertical, 8)
+                .padding(.vertical, 9)
                 .background(DeepWorkTheme.surface)
 
                 Rectangle()
@@ -2134,6 +2570,7 @@ struct PopoverDashboardView: View {
             .padding(.horizontal, 16)
             .padding(.vertical, 9)
             .background(DeepWorkTheme.well)
+            }
         }
         .frame(width: 388)
         .background(DeepWorkTheme.surface)
@@ -2219,6 +2656,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guardTimer = Timer.scheduledTimer(withTimeInterval: 0.6, repeats: true) { [weak self] _ in
             self?.viewModel.tickFastHyperFocusGuard()
         }
+
+        if !LifeConfig.isPaired {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                guard let self = self, !LifeConfig.isPaired else { return }
+                if let button = self.statusItem?.button, !self.popover.isShown {
+                    self.syncPopoverContentSize()
+                    self.popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+                    NSApplication.shared.activate(ignoringOtherApps: true)
+                }
+                self.viewModel.beginGoogleBrowserPairing(openBrowser: true)
+            }
+        }
     }
 
     func application(_ application: NSApplication, open urls: [URL]) {
@@ -2226,17 +2675,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard url.scheme?.lowercased() == "lifeanalytics",
                   let comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else { continue }
             let q = comps.queryItems ?? []
-            if let tok = q.first(where: { $0.name == "token" })?.value, !tok.isEmpty {
-                UserDefaults.standard.set(tok, forKey: "deviceToken")
-                UserDefaults.standard.set(tok, forKey: "apiKey")
-            }
             if let b = q.first(where: { $0.name == "backend" })?.value, !b.isEmpty {
                 UserDefaults.standard.set(b, forKey: "backendURL")
             }
             if let d = q.first(where: { $0.name == "dashboard" })?.value, !d.isEmpty {
                 UserDefaults.standard.set(d, forKey: "dashboardURL")
             }
-            viewModel.tickHeartbeat()
+            if let tok = q.first(where: { $0.name == "token" })?.value, !tok.isEmpty {
+                UserDefaults.standard.set(tok, forKey: "deviceToken")
+                UserDefaults.standard.set(tok, forKey: "apiKey")
+                let em = q.first(where: { $0.name == "email" })?.value ?? ""
+                let nm = q.first(where: { $0.name == "name" })?.value ?? ""
+                viewModel.completeDeepLinkPairing(emailHint: em, nameHint: nm)
+            } else {
+                viewModel.tickHeartbeat()
+            }
         }
         if let button = statusItem?.button, !popover.isShown {
             syncPopoverContentSize()
@@ -2296,6 +2749,7 @@ if let idx = CommandLine.arguments.firstIndex(of: "--render-ui-preview"),
 
     let snap = MacOSCollectorEngine.shared.captureSnapshot(enrichBrowser: false)
     let previewVM = AgentViewModel()
+    previewVM.isAuthenticated = true
     previewVM.axTrusted = snap.ax_trusted
     previewVM.automationStatus = snap.automation_status
     previewVM.applyLocalObservationFallback(snap)
@@ -2308,6 +2762,7 @@ if let idx = CommandLine.arguments.firstIndex(of: "--render-ui-preview"),
     )
 
     let ungrantedVM = AgentViewModel()
+    ungrantedVM.isAuthenticated = true
     ungrantedVM.backendOnline = true
     ungrantedVM.axTrusted = false
     ungrantedVM.automationStatus = "needs_consent"
@@ -2350,6 +2805,7 @@ if let idx = CommandLine.arguments.firstIndex(of: "--render-ui-preview"),
     )
 
     let extremeVM = AgentViewModel()
+    extremeVM.isAuthenticated = true
     extremeVM.backendOnline = true
     extremeVM.axTrusted = true
     extremeVM.automationStatus = "granted"

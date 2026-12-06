@@ -59,4 +59,7 @@ fi
 
 /usr/bin/codesign --force --deep --sign - --identifier "io.hungdata.LifeAnalytics" "${APP_BUNDLE}" >/dev/null 2>&1 || true
 
+MACOS_ZIP="${SCRIPT_DIR}/dist/LifeAnalytics-macOS.zip"
+/usr/bin/ditto -c -k --sequesterRsrc --keepParent "${APP_BUNDLE}" "${MACOS_ZIP}"
 echo "Built native macOS bundle: ${APP_BUNDLE}"
+echo "Packaged macOS zip: ${MACOS_ZIP}"

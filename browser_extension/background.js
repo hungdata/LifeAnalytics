@@ -8,7 +8,7 @@
  * - Enforces FocusTime Shield by redirecting `-2` distracting sites to `blocked.html`
  */
 
-const DEFAULT_BACKEND = "http://127.0.0.1:8000";
+const DEFAULT_BACKEND = "https://lifeanalytics-api.onrender.com";
 const HARD_BLOCKED_DOMAINS = [
   "facebook.com",
   "fb.com",
@@ -183,8 +183,46 @@ function shouldSkipPrivacy(url, title) {
   return PRIVACY_SKIP_KEYWORDS.some((kw) => combined.includes(kw));
 }
 
+async function pollPendingPairSession() {
+  try {
+    if (!chrome.storage || !chrome.storage.local) return;
+    const st = await chrome.storage.local.get(["pendingPair"]);
+    const pending = st && st.pendingPair;
+    if (!pending || !pending.pairCode || !pending.claimVerifier) return;
+    if (pending.expiresAtMs && Date.now() > Number(pending.expiresAtMs)) {
+      await chrome.storage.local.remove("pendingPair");
+      return;
+    }
+    const backendUrl = String(pending.backendUrl || DEFAULT_BACKEND).replace(/\/$/, "");
+    const resp = await fetch(`${backendUrl}/api/v1/auth/pair-sessions/claim`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        pair_code: pending.pairCode,
+        claim_verifier: pending.claimVerifier
+      })
+    });
+    if (resp.status === 410) {
+      await chrome.storage.local.remove("pendingPair");
+      return;
+    }
+    if (!resp.ok) return;
+    const data = await resp.json();
+    if (data && data.status === "approved" && data.device_token) {
+      await chrome.storage.local.set({
+        apiKey: data.device_token,
+        userEmail: data.email || "",
+        userDisplayName: data.display_name || ""
+      });
+      await chrome.storage.local.remove("pendingPair");
+      await sendActiveTabHeartbeat();
+    }
+  } catch (_) {}
+}
+
 async function sendActiveTabHeartbeat() {
   try {
+    await pollPendingPairSession();
     const tabs = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
     if (!tabs || tabs.length === 0) return;
     const tab = tabs[0];
@@ -193,6 +231,9 @@ async function sendActiveTabHeartbeat() {
     const backendUrl = (cfg.backendUrl || DEFAULT_BACKEND).replace(/\/$/, "");
     const userId = cfg.userId || "local_user";
     const apiKey = cfg.apiKey || "";
+    if (!apiKey && backendUrl.startsWith("https://")) {
+      return;
+    }
     if (!cachedFocusTime.is_active && cfg.focustimeCache) {
       applyFocusTimeSnapshot(cfg.focustimeCache);
     }
@@ -265,6 +306,7 @@ chrome.tabs.onActivated.addListener(() => {
 chrome.tabs.onUpdated.addListener((_tabId, changeInfo) => {
   if (changeInfo.status === "complete" || changeInfo.title) {
     sendActiveTabHeartbeat();
+    setTimeout(pollPendingPairSession, 2500);
   }
 });
 

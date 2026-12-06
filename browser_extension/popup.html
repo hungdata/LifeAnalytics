@@ -240,6 +240,19 @@
       margin-top: 8px; width: 100%; padding: 6px; border: 0; border-radius: 6px;
       background: var(--cobalt); color: #fff; font-weight: 600; cursor: pointer;
     }
+    .pair-card {
+      margin: 10px 14px 0; padding: 10px 12px; border-radius: 9px;
+      background: #EDF4FF; border: 1px solid #C8DCF9;
+    }
+    .pair-card-title { font-size: 12px; font-weight: 600; color: var(--ink); margin-bottom: 4px; }
+    .pair-card-sub { font-size: 11px; color: var(--muted); line-height: 1.4; margin-bottom: 8px; }
+    .pair-btn {
+      width: 100%; padding: 8px 10px; border: 0; border-radius: 7px;
+      background: var(--cobalt); color: #fff; font-family: inherit;
+      font-size: 12px; font-weight: 600; cursor: pointer;
+    }
+    .pair-btn:hover { background: #1752C9; }
+    .pair-status { margin-top: 6px; font-size: 11px; color: #1549B8; font-weight: 500; }
     #cfgMsg { margin-top: 6px; text-align: center; min-height: 14px; }
     @media (prefers-reduced-motion: reduce) {
       .goal-fill, button.primary-btn, .seg-btn {
@@ -261,6 +274,13 @@
       <span class="conn-dot" id="connDot"></span>
       <span id="connState">Đang kết nối</span>
     </span>
+  </div>
+
+  <div class="pair-card" id="pairCard" hidden>
+    <div class="pair-card-title">Kết nối tài khoản Google</div>
+    <div class="pair-card-sub">Đăng nhập 1 chạm để đồng bộ lịch sử duyệt web và Khiên Hyper Focus lên tài khoản của bạn.</div>
+    <button id="googlePairBtn" class="pair-btn" type="button">Đăng nhập bằng Google</button>
+    <div id="pairStatusMsg" class="pair-status"></div>
   </div>
 
   <div class="hero-band">
@@ -299,19 +319,21 @@
     <button id="focusTimeBtn" class="primary-btn" type="button">Bật Hyper Focus 30 phút</button>
 
     <div class="foot">
-      <a id="dashboardLink" href="http://127.0.0.1:8501" target="_blank" rel="noreferrer">Mở bảng phân tích đầy đủ</a>
+      <a id="dashboardLink" href="https://deep-work-time.streamlit.app" target="_blank" rel="noreferrer">Mở bảng phân tích đầy đủ</a>
     </div>
 
     <details class="cfg">
-      <summary>Cài đặt máy chủ</summary>
+      <summary>Cài đặt tài khoản &amp; máy chủ</summary>
+      <div id="accountBadge" style="margin-top:6px;text-align:center;color:#0E1E2E;font-weight:500;"></div>
+      <button id="googleRePairBtn" type="button">Kết nối / Đổi tài khoản Google</button>
       <label>Địa chỉ Backend
-        <input id="cfgBackend" type="url" placeholder="https://ten-app.onrender.com" />
+        <input id="cfgBackend" type="url" placeholder="https://lifeanalytics-api.onrender.com" />
       </label>
       <label>Device Token cá nhân (la_dev_...)
-        <input id="cfgApiKey" type="password" placeholder="la_dev_... (tạo trên web dashboard)" />
+        <input id="cfgApiKey" type="password" placeholder="Tự động điền sau khi đăng nhập Google" />
       </label>
       <label>Địa chỉ Dashboard
-        <input id="cfgDashboard" type="url" placeholder="https://ten-app.streamlit.app" />
+        <input id="cfgDashboard" type="url" placeholder="https://deep-work-time.streamlit.app" />
       </label>
       <button id="cfgSave" type="button">Lưu cài đặt</button>
       <div id="cfgMsg"></div>

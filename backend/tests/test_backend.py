@@ -622,3 +622,87 @@ def test_openai_daily_quota_per_user_and_custom_key_bypass(monkeypatch) -> None:
     assert rb.status_code == 200
     assert rb.json()["quota_exceeded"] is False
     assert rb.json()["ai_quota"]["remaining"] == 0
+
+
+def test_pkce_pair_session_google_approval_and_one_time_claim(monkeypatch) -> None:
+    import hashlib
+
+    repo.reset()
+    monkeypatch.setenv("LIFE_API_KEY", "bff-admin-secret")
+    monkeypatch.setenv("AUTH_SECRET", "pair-signing-secret-for-tests-32chars")
+    admin_hdr = {"X-API-Key": "bff-admin-secret"}
+
+    alice = client.post(
+        "/api/v1/auth/session",
+        headers=admin_hdr,
+        json={"provider": "google", "subject": "pair_alice", "email": "alice@gmail.com", "display_name": "Alice"},
+    ).json()
+    alice_hdr = {"Authorization": f"Bearer {alice['session_token']}"}
+
+    pair_code = "K9M2X4P8"
+    verifier = "super_secret_pkce_verifier_1234567890"
+    challenge = hashlib.sha256(verifier.encode("utf-8")).hexdigest()
+
+    # 1. Public device calls init (unauthenticated)
+    r_init = client.post(
+        "/api/v1/auth/pair-sessions/init",
+        json={"pair_code": pair_code, "claim_challenge": challenge, "device_name": "Alice MacBook"},
+    )
+    assert r_init.status_code == 200
+    assert r_init.json()["status"] == "pending"
+
+    # 2. Poll before user signs in on Google -> still pending
+    r_pending = client.post(
+        "/api/v1/auth/pair-sessions/claim",
+        json={"pair_code": pair_code, "claim_verifier": verifier},
+    )
+    assert r_pending.status_code == 200
+    assert r_pending.json()["status"] == "pending"
+
+    # 3. Unauthenticated caller cannot approve
+    r_unauth_approve = client.post(
+        "/api/v1/auth/pair-sessions/approve",
+        json={"pair_code": pair_code, "claim_challenge": challenge},
+    )
+    assert r_unauth_approve.status_code == 401
+
+    # 4. Signed-in Google user approves pairing -> mints scoped Device Token
+    r_approve = client.post(
+        "/api/v1/auth/pair-sessions/approve",
+        headers=alice_hdr,
+        json={"user_id": alice["user_id"], "pair_code": pair_code, "claim_challenge": challenge},
+    )
+    assert r_approve.status_code == 200
+    assert r_approve.json()["status"] == "approved"
+
+    # 5. Wrong PKCE verifier gets HTTP 403 and never reveals Device Token
+    r_wrong = client.post(
+        "/api/v1/auth/pair-sessions/claim",
+        json={"pair_code": pair_code, "claim_verifier": "wrong_verifier_attacker_attempt"},
+    )
+    assert r_wrong.status_code == 403
+
+    # 6. Legitimate device with matching verifier claims the la_dev_... token once
+    r_claim = client.post(
+        "/api/v1/auth/pair-sessions/claim",
+        json={"pair_code": pair_code, "claim_verifier": verifier},
+    )
+    assert r_claim.status_code == 200
+    claimed = r_claim.json()
+    assert claimed["status"] == "approved"
+    assert claimed["device_token"].startswith("la_dev_")
+    assert claimed["user_id"] == alice["user_id"]
+    assert claimed["email"] == "alice@gmail.com"
+
+    # 7. Single-use enforcement: replay claim returns 410 Gone
+    r_replay = client.post(
+        "/api/v1/auth/pair-sessions/claim",
+        json={"pair_code": pair_code, "claim_verifier": verifier},
+    )
+    assert r_replay.status_code == 410
+
+    # 8. Claimed token actually authenticates /api/v1/auth/me as Alice
+    me = client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {claimed['device_token']}"})
+    assert me.status_code == 200
+    assert me.json()["user_id"] == alice["user_id"]
+    assert me.json()["email"] == "alice@gmail.com"

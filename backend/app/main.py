@@ -18,6 +18,7 @@ import hashlib
 import hmac
 import logging
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -41,7 +42,9 @@ from backend.app.auth import (
     is_cloud_auth_enforced,
     issue_session_token,
     resolve_effective_user_id,
+    unwrap_pair_secret,
     verify_session_token,
+    wrap_pair_secret,
 )
 from backend.app.persistence import build_store_from_env, load_local_env_files
 from backend.app.privacy import is_excluded_web_source, sanitize_text, sanitize_url
@@ -59,6 +62,9 @@ from backend.app.schemas import (
     FocusTimeStopRequest,
     LiveHeartbeatRequest,
     MacOSPermissionTriggerRequest,
+    PairSessionApproveRequest,
+    PairSessionClaimRequest,
+    PairSessionInitRequest,
     RefreshLiveSuggestionRequest,
     RuleOverrideRequest,
     UserGoalRequest,
@@ -133,6 +139,8 @@ class RescueTimeStateRepository:
         # Multi-user directory & in-memory token store (used when Postgres is disabled)
         self.users_by_id: dict[str, dict[str, Any]] = {}
         self.device_tokens_by_hash: dict[str, dict[str, Any]] = {}
+        self.pair_sessions: dict[str, dict[str, Any]] = {}
+        self._pair_rate_window: dict[str, list[float]] = {}
         self.loaded_users: set[str] = set()
         self._user_last_access: dict[str, float] = {}
         self._user_locks: dict[str, threading.RLock] = {}
@@ -168,6 +176,8 @@ class RescueTimeStateRepository:
         self.goals.clear()
         self.users_by_id.clear()
         self.device_tokens_by_hash.clear()
+        self.pair_sessions.clear()
+        self._pair_rate_window.clear()
         self.loaded_users.clear()
         self._user_last_access.clear()
         device_token_cache.clear()
@@ -465,10 +475,18 @@ def _extract_auth_context(request: Request) -> AuthContext | None:
     return None
 
 
+_PUBLIC_API_PATHS = {
+    "/api/v1/auth/pair-sessions/init",
+    "/api/v1/auth/pair-sessions/claim",
+}
+
+
 @app.middleware("http")
 async def _authenticate_api_requests(request: Request, call_next):  # noqa: ANN001, ANN202
     """Enforce `LIFE_API_KEY` or user-scoped Bearer/Device Token on every `/api/*` endpoint."""
     if request.url.path.startswith("/api/") and request.method != "OPTIONS":
+        if request.url.path in _PUBLIC_API_PATHS:
+            return await call_next(request)
         ctx = _extract_auth_context(request)
         if ctx is None:
             return JSONResponse(status_code=401, content={"detail": "Missing or invalid credentials"})
@@ -630,7 +648,7 @@ def exchange_user_session(req: AuthSessionExchangeRequest, request: Request) -> 
     else:
         user_id = derive_google_user_id(req.subject, req.email)
 
-    clean_email = sanitize_text(req.email).strip().lower()[:200]
+    clean_email = "".join(ch for ch in req.email.strip().lower() if ch.isprintable() and not ch.isspace())[:200]
     clean_name = sanitize_text(req.display_name).strip()[:120] or clean_email.split("@")[0] or "User"
     clean_avatar = sanitize_url(req.avatar_url)[:500]
     email_hash = hashlib.sha256(clean_email.encode("utf-8")).hexdigest() if clean_email else ""
@@ -767,6 +785,253 @@ def revoke_user_device_token(
     if not revoked:
         raise HTTPException(status_code=404, detail="Device token not found")
     return {"status": "revoked", "token_id": token_id, "user_id": uid}
+
+
+_PAIR_CODE_RE = re.compile(r"^[A-Za-z0-9_-]{6,64}$")
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _check_pair_rate_limit(request: Request, bucket: str, max_hits: int = 90) -> None:
+    fwd = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+    ip = fwd or (request.client.host if request.client else "unknown")
+    key = f"{bucket}:{ip}"
+    now_m = time.monotonic()
+    with repo.ai_lock:
+        if len(repo._pair_rate_window) > 4096:
+            repo._pair_rate_window.clear()
+        hits = [ts for ts in repo._pair_rate_window.get(key, []) if now_m - ts < 60.0]
+        if len(hits) >= max_hits:
+            raise HTTPException(status_code=429, detail="Too many pairing requests; retry shortly")
+        hits.append(now_m)
+        repo._pair_rate_window[key] = hits
+
+
+def _normalize_pair_code(raw: str) -> str:
+    clean = raw.strip().upper().replace("-", "")
+    if not _PAIR_CODE_RE.match(clean):
+        raise HTTPException(status_code=422, detail="Invalid pair_code format")
+    return clean
+
+
+@app.post("/api/v1/auth/pair-sessions/init")
+def init_pair_session(req: PairSessionInitRequest, request: Request) -> dict[str, Any]:
+    """Public PKCE pairing initializer called by a fresh macOS app or Chrome Extension on launch."""
+    _check_pair_rate_limit(request, "pair_init", max_hits=60)
+    pair_code = _normalize_pair_code(req.pair_code)
+    ch = req.claim_challenge.strip().lower()
+    if not _SHA256_HEX_RE.match(ch):
+        raise HTTPException(status_code=422, detail="claim_challenge must be 64-char SHA-256 hex")
+
+    clean_dev = sanitize_text(req.device_name).strip()[:100] or "LifeAnalytics Device"
+    now_utc = datetime.now(timezone.utc)
+    expires_at = now_utc + timedelta(minutes=10)
+
+    if persistence_store is not None:
+        persistence_store.init_pair_session(
+            pair_code=pair_code,
+            claim_challenge=ch,
+            device_name=clean_dev,
+            expires_at_iso=expires_at.isoformat(),
+        )
+    else:
+        with repo.ai_lock:
+            if pair_code not in repo.pair_sessions:
+                repo.pair_sessions[pair_code] = {
+                    "pair_code": pair_code,
+                    "claim_challenge": ch,
+                    "device_name": clean_dev,
+                    "user_id": "",
+                    "wrapped_token": "",
+                    "user_email": "",
+                    "user_display_name": "",
+                    "failed_attempts": 0,
+                    "expires_at": expires_at,
+                    "approved_at": None,
+                    "claimed_at": None,
+                }
+    return {"pair_code": pair_code, "status": "pending", "expires_at": expires_at.isoformat()}
+
+
+@app.post("/api/v1/auth/pair-sessions/approve")
+def approve_pair_session(req: PairSessionApproveRequest, request: Request) -> dict[str, Any]:
+    """Authenticated endpoint called by Streamlit after Google login to mint & lock a Device Token."""
+    auth = _auth_for(request)
+    uid = resolve_effective_user_id(req.user_id, auth)
+    repo.ensure_user_loaded(uid, persistence_store)
+
+    pair_code = _normalize_pair_code(req.pair_code)
+    ch = req.claim_challenge.strip().lower()
+    if ch and not _SHA256_HEX_RE.match(ch):
+        raise HTTPException(status_code=422, detail="claim_challenge must be 64-char SHA-256 hex")
+
+    clean_dev = sanitize_text(req.device_name).strip()[:100]
+    profile: dict[str, Any] | None = repo.users_by_id.get(uid)
+    if profile is None and persistence_store is not None:
+        try:
+            profile = persistence_store.get_user(uid)
+        except Exception:  # noqa: BLE001
+            profile = None
+    user_email = str((profile or {}).get("email") or auth.email or "")
+    user_name = str((profile or {}).get("display_name") or auth.display_name or uid)
+
+    raw_token, token_id, token_hash, token_prefix = generate_device_token()
+    effective_dev = clean_dev or "LifeAnalytics Device"
+    wrapped = wrap_pair_secret(raw_token, pair_code)
+    expires_at = datetime.now(timezone.utc) + timedelta(minutes=10)
+
+    if persistence_store is not None:
+        persistence_store.create_device_token(
+            token_id=token_id,
+            user_id=uid,
+            token_hash=token_hash,
+            token_prefix=token_prefix,
+            device_name=effective_dev,
+        )
+        try:
+            res = persistence_store.approve_pair_session(
+                pair_code=pair_code,
+                claim_challenge=ch,
+                user_id=uid,
+                wrapped_token=wrapped,
+                device_name=clean_dev,
+                user_email=user_email,
+                user_display_name=user_name,
+                expires_at_iso=expires_at.isoformat(),
+            )
+        except ValueError as exc:
+            persistence_store.revoke_device_token(user_id=uid, token_id=token_id)
+            reason = str(exc)
+            if reason == "already_claimed":
+                raise HTTPException(status_code=410, detail="Pair code already claimed") from exc
+            if reason == "expired":
+                raise HTTPException(status_code=410, detail="Pair code expired") from exc
+            if reason == "missing_challenge":
+                raise HTTPException(
+                    status_code=404,
+                    detail="Pair code not initialized yet; open the link from the desktop app or retry",
+                ) from exc
+            raise HTTPException(status_code=409, detail="Pair challenge mismatch") from exc
+    else:
+        with repo.ai_lock:
+            row = repo.pair_sessions.get(pair_code)
+            now_utc = datetime.now(timezone.utc)
+            if row is not None:
+                if row.get("claimed_at") is not None:
+                    raise HTTPException(status_code=410, detail="Pair code already claimed")
+                if row["expires_at"] <= now_utc:
+                    raise HTTPException(status_code=410, detail="Pair code expired")
+                if ch and row.get("claim_challenge") and not hmac.compare_digest(row["claim_challenge"], ch):
+                    raise HTTPException(status_code=409, detail="Pair challenge mismatch")
+                effective_dev = clean_dev or row.get("device_name") or "LifeAnalytics Device"
+                row.update(
+                    {
+                        "user_id": uid,
+                        "wrapped_token": wrapped,
+                        "device_name": effective_dev,
+                        "user_email": user_email,
+                        "user_display_name": user_name,
+                        "approved_at": now_utc,
+                        "expires_at": expires_at,
+                    }
+                )
+            else:
+                if not ch:
+                    raise HTTPException(
+                        status_code=404,
+                        detail="Pair code not initialized yet; open the link from the desktop app or retry",
+                    )
+                repo.pair_sessions[pair_code] = {
+                    "pair_code": pair_code,
+                    "claim_challenge": ch,
+                    "device_name": effective_dev,
+                    "user_id": uid,
+                    "wrapped_token": wrapped,
+                    "user_email": user_email,
+                    "user_display_name": user_name,
+                    "failed_attempts": 0,
+                    "expires_at": expires_at,
+                    "approved_at": now_utc,
+                    "claimed_at": None,
+                }
+            repo.device_tokens_by_hash[token_hash] = {
+                "token_id": token_id,
+                "user_id": uid,
+                "token_prefix": token_prefix,
+                "device_name": effective_dev,
+                "created_at": now_utc.isoformat(),
+                "token_hash": token_hash,
+                "revoked_at": None,
+            }
+            res = {"pair_code": pair_code, "device_name": effective_dev, "status": "approved"}
+
+    return {
+        **res,
+        "user_id": uid,
+        "email": user_email,
+        "display_name": user_name,
+        "token_id": token_id,
+        "token_prefix": token_prefix,
+        "token": raw_token,
+    }
+
+
+@app.post("/api/v1/auth/pair-sessions/claim")
+def claim_pair_session(req: PairSessionClaimRequest, request: Request) -> dict[str, Any]:
+    """Public PKCE claim endpoint polled by `LifeAnalytics.app` / Chrome Extension until approved."""
+    _check_pair_rate_limit(request, "pair_claim", max_hits=120)
+    pair_code = _normalize_pair_code(req.pair_code)
+    computed_ch = hashlib.sha256(req.claim_verifier.strip().encode("utf-8")).hexdigest()
+
+    if persistence_store is not None:
+        res = persistence_store.claim_pair_session(pair_code=pair_code, claim_challenge=computed_ch)
+    else:
+        with repo.ai_lock:
+            row = repo.pair_sessions.get(pair_code)
+            now_utc = datetime.now(timezone.utc)
+            if row is None:
+                res = {"status": "pending"}
+            elif row.get("claimed_at") is not None:
+                res = {"status": "claimed"}
+            elif row["expires_at"] <= now_utc:
+                res = {"status": "expired"}
+            elif row.get("approved_at") is None or not row.get("wrapped_token"):
+                res = {"status": "pending"}
+            elif int(row.get("failed_attempts", 0)) >= 5:
+                res = {"status": "locked"}
+            elif not hmac.compare_digest(row["claim_challenge"], computed_ch):
+                row["failed_attempts"] = int(row.get("failed_attempts", 0)) + 1
+                res = {"status": "invalid_verifier"}
+            else:
+                wrapped_tok = str(row["wrapped_token"])
+                row["claimed_at"] = now_utc
+                row["wrapped_token"] = ""
+                res = {
+                    "status": "approved",
+                    "wrapped_token": wrapped_tok,
+                    "user_id": row["user_id"],
+                    "email": row.get("user_email", ""),
+                    "display_name": row.get("user_display_name", ""),
+                    "device_name": row.get("device_name", ""),
+                }
+
+    st_val = res["status"]
+    if st_val == "pending":
+        return {"status": "pending", "pair_code": pair_code}
+    if st_val in ("expired", "claimed", "locked"):
+        raise HTTPException(status_code=410, detail=f"Pair session {st_val}")
+    if st_val == "invalid_verifier":
+        raise HTTPException(status_code=403, detail="Invalid PKCE claim_verifier")
+
+    raw_token = unwrap_pair_secret(str(res["wrapped_token"]), pair_code)
+    return {
+        "status": "approved",
+        "pair_code": pair_code,
+        "device_token": raw_token,
+        "user_id": res["user_id"],
+        "email": res.get("email", ""),
+        "display_name": res.get("display_name", ""),
+        "device_name": res.get("device_name", ""),
+    }
 
 
 # ---------------------------------------------------------------------- Live Tracking & FocusTime

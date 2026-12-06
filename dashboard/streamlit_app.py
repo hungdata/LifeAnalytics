@@ -12,8 +12,10 @@ LifeAnalytics — Daylight Chronometer Deep Work Studio (`@st.fragment(run_every
 from __future__ import annotations
 
 import html
+import json
 import os
 import sys
+import time
 from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
 from pathlib import Path
@@ -74,6 +76,147 @@ if LIFE_API_KEY:
     _http.headers["X-API-Key"] = LIFE_API_KEY
 DEFAULT_TIMEZONE = resolve_config_value("TIMEZONE", "Asia/Ho_Chi_Minh")
 DEFAULT_OPENAI_MODEL = resolve_config_value("OPENAI_MODEL", "gpt-4o-mini")
+MACOS_DOWNLOAD_URL = resolve_config_value(
+    "MACOS_DOWNLOAD_URL",
+    "https://github.com/hungdata/LifeAnalytics/releases/latest/download/LifeAnalytics-macOS.zip",
+)
+EXTENSION_DOWNLOAD_URL = resolve_config_value(
+    "EXTENSION_DOWNLOAD_URL",
+    "https://github.com/hungdata/LifeAnalytics/releases/latest/download/LifeAnalytics-Chrome-Extension.zip",
+)
+
+
+def extract_pair_request() -> dict[str, str] | None:
+    """Read pending PKCE pairing info (`pair`, `ch`, `device`) from query params or fallback cookies."""
+    pair_code = ""
+    challenge = ""
+    device_name = ""
+    try:
+        qp = st.query_params
+        pair_code = str(qp.get("pair") or "").strip().upper().replace("-", "")
+        challenge = str(qp.get("ch") or "").strip().lower()
+        device_name = str(qp.get("device") or "").strip()
+    except Exception:
+        pass
+
+    if not pair_code:
+        try:
+            ck = st.context.cookies
+            pair_code = str(ck.get("la_pair_code") or "").strip().upper().replace("-", "")
+            challenge = str(ck.get("la_pair_ch") or "").strip().lower()
+            device_name = str(ck.get("la_pair_dev") or "").strip()
+        except Exception:
+            pass
+
+    if not pair_code:
+        return None
+    return {
+        "pair_code": pair_code,
+        "claim_challenge": challenge,
+        "device_name": device_name or "LifeAnalytics Device",
+    }
+
+
+def persist_pair_request_in_browser(pair_req: dict[str, str]) -> None:
+    """Persist pending pair params in cookie + localStorage so they survive `st.login('google')` redirect."""
+    payload_json = json.dumps(
+        {
+            "pair": pair_req["pair_code"],
+            "ch": pair_req.get("claim_challenge", ""),
+            "device": pair_req.get("device_name", "LifeAnalytics Device"),
+            "ts": int(time.time()),
+        },
+        ensure_ascii=False,
+    )
+    code_js = json.dumps(pair_req["pair_code"])
+    ch_js = json.dumps(pair_req.get("claim_challenge", ""))
+    dev_js = json.dumps(pair_req.get("device_name", "LifeAnalytics Device"))
+    components.html(
+        f"""
+        <script>
+        (function() {{
+          try {{
+            var sec = window.location.protocol === "https:" ? "; Secure" : "";
+            var opts = "; path=/; max-age=600; SameSite=Lax" + sec;
+            document.cookie = "la_pair_code=" + encodeURIComponent({code_js}) + opts;
+            document.cookie = "la_pair_ch=" + encodeURIComponent({ch_js}) + opts;
+            document.cookie = "la_pair_dev=" + encodeURIComponent({dev_js}) + opts;
+            var raw = {json.dumps(payload_json)};
+            localStorage.setItem("la_pair_req", raw);
+            if (window.parent && window.parent !== window && window.parent.localStorage) {{
+              window.parent.localStorage.setItem("la_pair_req", raw);
+            }}
+          }} catch (e) {{}}
+        }})();
+        </script>
+        """,
+        height=0,
+    )
+
+
+def restore_pair_request_if_needed() -> None:
+    """After Google OAuth redirects to `/` cleanly, replay pending pair params from `localStorage` once."""
+    components.html(
+        """
+        <script>
+        (function() {
+          try {
+            var raw = localStorage.getItem("la_pair_req")
+              || (window.parent && window.parent !== window && window.parent.localStorage ? window.parent.localStorage.getItem("la_pair_req") : "");
+            if (!raw) return;
+            var obj = JSON.parse(raw);
+            if (!obj || !obj.pair || (obj.ts && (Date.now() / 1000 - obj.ts > 600))) {
+              localStorage.removeItem("la_pair_req");
+              return;
+            }
+            var guardKey = "la_pair_restored_" + obj.pair;
+            if (sessionStorage.getItem(guardKey)) return;
+            sessionStorage.setItem(guardKey, "1");
+            var tgtWin = (window.parent && window.parent !== window) ? window.parent : window;
+            var u = new URL(tgtWin.location.href);
+            if (!u.searchParams.get("pair")) {
+              u.searchParams.set("pair", obj.pair);
+              if (obj.ch) u.searchParams.set("ch", obj.ch);
+              if (obj.device) u.searchParams.set("device", obj.device);
+              localStorage.removeItem("la_pair_req");
+              try { tgtWin.localStorage.removeItem("la_pair_req"); } catch (_) {}
+              tgtWin.location.replace(u.toString());
+            }
+          } catch (e) {}
+        })();
+        </script>
+        """,
+        height=0,
+    )
+
+
+def clear_browser_pair_storage() -> None:
+    components.html(
+        """
+        <script>
+        (function() {
+          try {
+            var exp = "; path=/; max-age=0; SameSite=Lax";
+            document.cookie = "la_pair_code=" + exp;
+            document.cookie = "la_pair_ch=" + exp;
+            document.cookie = "la_pair_dev=" + exp;
+            localStorage.removeItem("la_pair_req");
+            if (window.parent && window.parent !== window && window.parent.localStorage) {
+              window.parent.localStorage.removeItem("la_pair_req");
+            }
+          } catch (e) {}
+        })();
+        </script>
+        """,
+        height=0,
+    )
+
+
+def format_pair_code_pretty(code: str) -> str:
+    clean = code.strip().upper().replace("-", "")
+    if len(clean) == 8:
+        return f"{clean[:4]}-{clean[4:]}"
+    return clean
 
 
 def _sync_http_api_key(api_key: str, *, bearer_token: str = "") -> None:
@@ -211,10 +354,13 @@ def resolve_active_auth(backend_url: str, admin_key: str) -> dict[str, Any] | No
 
 
 def render_login_gate(backend_url: str, admin_key: str) -> None:
-    """Render Daylight Chronometer Sign-In Gate with Google OAuth & Device Token login."""
+    """Render Daylight Chronometer Sign-In Gate with Google OAuth, Auto-Pairing & Device Token login."""
     provider = get_google_oidc_provider()
     is_local_host = ("127.0.0.1" in backend_url) or ("localhost" in backend_url)
     auth_err = str(st.session_state.get("auth_error") or "")
+    pair_req = extract_pair_request()
+    if pair_req is not None:
+        persist_pair_request_in_browser(pair_req)
 
     render_html(
         """
@@ -239,6 +385,14 @@ def render_login_gate(backend_url: str, admin_key: str) -> None:
             st.markdown("### Đăng nhập vào không gian tập trung của bạn")
             st.caption("Mỗi tài khoản có dữ liệu thời gian, Khiên Hyper Focus, Device Token và hạn mức OpenAI tách biệt hoàn toàn.")
 
+            if pair_req is not None:
+                pretty_code = format_pair_code_pretty(pair_req["pair_code"])
+                safe_dev = html.escape(pair_req["device_name"])
+                st.success(
+                    f"Đang chờ kết nối tự động với **{safe_dev}** (mã `{pretty_code}`). "
+                    "Hãy đăng nhập Google ngay bên dưới — ứng dụng sẽ tự chạy ngay sau bước này!"
+                )
+
             if is_google_logged_in() and auth_err:
                 if auth_err == "unreachable":
                     st.warning("Đã xác thực Google, đang chờ máy chủ Render thức dậy (~30–50 giây). Bấm thử lại ngay bên dưới.")
@@ -254,7 +408,8 @@ def render_login_gate(backend_url: str, admin_key: str) -> None:
                 return
 
             if provider is not None:
-                if st.button("Đăng nhập bằng Google", type="primary", use_container_width=True):
+                btn_label = "Đăng nhập Google & Kích hoạt thiết bị" if pair_req else "Đăng nhập bằng Google"
+                if st.button(btn_label, type="primary", use_container_width=True):
                     st.login("google" if provider == "google" else None)
             else:
                 st.info(
@@ -277,7 +432,7 @@ def render_login_gate(backend_url: str, admin_key: str) -> None:
                         st.session_state["local_dev_signed_in"] = True
                         st.rerun()
 
-            with st.expander("Hoặc đăng nhập bằng Device Token (la_dev_...)", expanded=(provider is None)):
+            with st.expander("Hoặc đăng nhập bằng Device Token (la_dev_...)", expanded=False):
                 tok_in = st.text_input("Dán Device Token cá nhân", value="", type="password", placeholder="la_dev_...").strip()
                 if st.button("Vào bằng Device Token", use_container_width=True) and tok_in:
                     prof = verify_device_token_session(backend_url, tok_in)
@@ -287,6 +442,12 @@ def render_login_gate(backend_url: str, admin_key: str) -> None:
                         st.rerun()
                     else:
                         st.error("Device Token không hợp lệ, đã bị thu hồi hoặc máy chủ Render đang ngủ.")
+
+            with st.expander("Tải ứng dụng cài trên máy (kiểu RescueTime)", expanded=(pair_req is None)):
+                st.caption("Tải `LifeAnalytics.app` cho macOS hoặc Extension Chrome — mở lên là tự bật trang đăng nhập Google để đồng bộ ngay.")
+                dl1, dl2 = st.columns(2)
+                dl1.link_button("Tải cho macOS (.zip)", MACOS_DOWNLOAD_URL, use_container_width=True)
+                dl2.link_button("Tải Extension Chrome (.zip)", EXTENSION_DOWNLOAD_URL, use_container_width=True)
 
 LEVEL_ACCENT: dict[int, tuple[str, str, str]] = {
     2: ("#1D63ED", "#EDF4FF", "#1549B8"),
@@ -2122,6 +2283,30 @@ def render_setup_and_deploy_tab(
     clean_dash = (dashboard_url or "https://deep-work-time.streamlit.app").rstrip("/")
     safe_backend = html.escape(clean_backend)
 
+    st.markdown('<h3 class="dw-section-heading">Tải ứng dụng &amp; Ghép nối nhanh</h3>', unsafe_allow_html=True)
+    with st.container(border=True):
+        c_dl1, c_dl2 = st.columns(2)
+        c_dl1.link_button("Tải LifeAnalytics.app cho macOS (.zip)", MACOS_DOWNLOAD_URL, use_container_width=True)
+        c_dl2.link_button("Tải Extension Chrome (.zip)", EXTENSION_DOWNLOAD_URL, use_container_width=True)
+        st.caption("Sau khi cài `LifeAnalytics.app` hoặc Extension, bạn chỉ cần mở app để tự kết nối Google — hoặc nhập mã ghép nối 8 ký tự trên app tại đây:")
+        mc1, mc2 = st.columns([2.0, 1.1])
+        manual_pair = mc1.text_input("Mã ghép nối hiển thị trên app (vd: K9M2-X4P8)", value="", placeholder="XXXX-XXXX")
+        if mc2.button("Kích hoạt mã ghép nối", use_container_width=True) and manual_pair.strip():
+            clean_code = manual_pair.strip().upper().replace("-", "")
+            try:
+                r_ap = _http.post(
+                    f"{clean_backend}/api/v1/auth/pair-sessions/approve",
+                    json={"user_id": active_user_id, "pair_code": clean_code},
+                    timeout=10.0,
+                )
+                if r_ap.ok:
+                    st.success(f"Đã kích hoạt mã `{format_pair_code_pretty(clean_code)}`! App sẽ tự chạy trong 1–2 giây.")
+                else:
+                    detail = r_ap.json().get("detail", f"HTTP {r_ap.status_code}") if r_ap.headers.get("content-type", "").startswith("application/json") else f"HTTP {r_ap.status_code}"
+                    st.error(f"Không kích hoạt được mã ({detail}).")
+            except requests.RequestException:
+                st.error("Không kết nối được tới máy chủ Backend.")
+
     st.markdown('<h3 class="dw-section-heading">Kết nối thiết bị &amp; Device Token cá nhân</h3>', unsafe_allow_html=True)
     st.markdown(
         '<p class="dw-section-lead">Mỗi người dùng tạo Device Token riêng (<code>la_dev_...</code>) để dán vào <strong>LifeAnalytics.app</strong> trên macOS hoặc tiện ích Chrome Extension mà không lộ mã quản trị hệ thống.</p>',
@@ -2285,6 +2470,57 @@ def main() -> None:
     active_token = str(active_auth.get("session_token") or "")
     _sync_http_api_key(effective_admin_key, bearer_token=active_token)
 
+    pair_req = extract_pair_request()
+    if pair_req is None:
+        restore_pair_request_if_needed()
+    else:
+        already_done = st.session_state.get("approved_pair_code") == pair_req["pair_code"]
+        if not already_done:
+            try:
+                r_pair = _http.post(
+                    f"{backend_url}/api/v1/auth/pair-sessions/approve",
+                    json={
+                        "user_id": active_user_id,
+                        "pair_code": pair_req["pair_code"],
+                        "claim_challenge": pair_req.get("claim_challenge", ""),
+                        "device_name": pair_req.get("device_name", "LifeAnalytics Device"),
+                    },
+                    timeout=12.0,
+                )
+                if r_pair.ok:
+                    pair_res = r_pair.json()
+                    st.session_state["approved_pair_code"] = pair_req["pair_code"]
+                    st.session_state["approved_pair_result"] = pair_res
+                    clear_browser_pair_storage()
+                    try:
+                        for qp_k in ("pair", "ch", "device"):
+                            st.query_params.pop(qp_k, None)
+                    except Exception:
+                        pass
+                else:
+                    st.warning(f"Chưa hoàn tất ghép nối thiết bị (HTTP {r_pair.status_code}). Bạn có thể bấm 'Mở lại' từ ứng dụng macOS.")
+            except requests.RequestException:
+                st.warning("Máy chủ Render đang khởi động — tải lại trang sau vài giây để hoàn tất ghép nối thiết bị.")
+
+    approved_info = st.session_state.get("approved_pair_result")
+    if isinstance(approved_info, dict) and approved_info.get("pair_code"):
+        dev_lbl = html.escape(str(approved_info.get("device_name") or "Thiết bị mới"))
+        st.success(
+            f"Đã kết nối tự động với **{dev_lbl}**! Bạn có thể quay lại **LifeAnalytics.app** hoặc Chrome Extension — ứng dụng sẽ bắt đầu ghi nhận ngay."
+        )
+        raw_pair_tok = str(approved_info.get("token") or "")
+        if raw_pair_tok and "chrome" not in dev_lbl.lower():
+            deep_pair = (
+                f"lifeanalytics://pair?token={quote(raw_pair_tok, safe='')}"
+                f"&backend={quote(backend_url, safe='')}"
+                f"&dashboard={quote(dashboard_public_url, safe='')}"
+            )
+            bc1, bc2 = st.columns([1.6, 1.0])
+            bc1.markdown(f"[Mở ngay LifeAnalytics.app nếu app chưa tự chuyển màn hình]({deep_pair})")
+            if bc2.button("Ẩn thông báo ghép nối", use_container_width=True):
+                st.session_state.pop("approved_pair_result", None)
+                st.rerun()
+
     with st.sidebar:
         st.divider()
         disp_name = html.escape(str(active_auth.get("display_name") or active_user_id))
@@ -2301,6 +2537,8 @@ def main() -> None:
             st.session_state.pop("device_auth_profile", None)
             st.session_state.pop("local_dev_signed_in", None)
             st.session_state.pop("newly_created_device_token", None)
+            st.session_state.pop("approved_pair_code", None)
+            st.session_state.pop("approved_pair_result", None)
             if is_google_logged_in():
                 st.logout()
             st.rerun()

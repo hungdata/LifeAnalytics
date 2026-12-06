@@ -14,6 +14,7 @@ Design aligned with Neon & multi-user SaaS best practices:
 from __future__ import annotations
 
 import argparse
+import hmac
 import json
 import logging
 import os
@@ -94,6 +95,21 @@ CREATE TABLE IF NOT EXISTS la_events (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 CREATE INDEX IF NOT EXISTS la_events_user_start_idx ON la_events (user_id, start_time);
+CREATE TABLE IF NOT EXISTS la_pair_sessions (
+    pair_code TEXT PRIMARY KEY,
+    claim_challenge TEXT NOT NULL,
+    device_name TEXT NOT NULL DEFAULT 'LifeAnalytics Device',
+    user_id TEXT NOT NULL DEFAULT '',
+    wrapped_token TEXT NOT NULL DEFAULT '',
+    user_email TEXT NOT NULL DEFAULT '',
+    user_display_name TEXT NOT NULL DEFAULT '',
+    failed_attempts INTEGER NOT NULL DEFAULT 0,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    expires_at TIMESTAMPTZ NOT NULL,
+    approved_at TIMESTAMPTZ,
+    claimed_at TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS la_pair_sessions_exp_idx ON la_pair_sessions (expires_at);
 CREATE TABLE IF NOT EXISTS la_state (
     state_key TEXT PRIMARY KEY,
     payload JSONB NOT NULL,
@@ -404,6 +420,154 @@ class PostgresUserStore:
             "email": row[3],
             "display_name": row[4],
         }
+
+    # ------------------------------------------------------------------ PKCE device pair sessions
+    def init_pair_session(
+        self,
+        *,
+        pair_code: str,
+        claim_challenge: str,
+        device_name: str,
+        expires_at_iso: str,
+    ) -> None:
+        self.ensure_schema()
+        with self._connect(direct=False) as conn, conn.cursor() as cur:
+            cur.execute("DELETE FROM la_pair_sessions WHERE expires_at < NOW() - INTERVAL '24 hours'")
+            cur.execute(
+                """
+                INSERT INTO la_pair_sessions (pair_code, claim_challenge, device_name, expires_at)
+                VALUES (%s, %s, %s, %s::timestamptz)
+                ON CONFLICT (pair_code) DO NOTHING
+                """,
+                (pair_code, claim_challenge, device_name, expires_at_iso),
+            )
+
+    def approve_pair_session(
+        self,
+        *,
+        pair_code: str,
+        claim_challenge: str,
+        user_id: str,
+        wrapped_token: str,
+        device_name: str,
+        user_email: str,
+        user_display_name: str,
+        expires_at_iso: str,
+    ) -> dict[str, Any]:
+        self.ensure_schema()
+        with self._connect(direct=False) as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT claim_challenge, claimed_at, (expires_at <= NOW()), device_name
+                FROM la_pair_sessions
+                WHERE pair_code = %s
+                FOR UPDATE
+                """,
+                (pair_code,),
+            )
+            row = cur.fetchone()
+            if row:
+                existing_ch, claimed_at, is_expired, existing_dev = row
+                if claimed_at is not None:
+                    raise ValueError("already_claimed")
+                if is_expired:
+                    raise ValueError("expired")
+                if claim_challenge and existing_ch and not hmac.compare_digest(existing_ch, claim_challenge):
+                    raise ValueError("challenge_mismatch")
+                effective_dev = (device_name or "").strip() or existing_dev or "LifeAnalytics Device"
+                cur.execute(
+                    """
+                    UPDATE la_pair_sessions
+                    SET user_id = %s,
+                        wrapped_token = %s,
+                        device_name = %s,
+                        user_email = %s,
+                        user_display_name = %s,
+                        approved_at = NOW(),
+                        expires_at = %s::timestamptz
+                    WHERE pair_code = %s
+                    """,
+                    (user_id, wrapped_token, effective_dev, user_email, user_display_name, expires_at_iso, pair_code),
+                )
+            else:
+                if not claim_challenge:
+                    raise ValueError("missing_challenge")
+                effective_dev = (device_name or "").strip() or "LifeAnalytics Device"
+                cur.execute(
+                    """
+                    INSERT INTO la_pair_sessions (
+                        pair_code, claim_challenge, device_name, user_id, wrapped_token,
+                        user_email, user_display_name, expires_at, approved_at
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s::timestamptz, NOW())
+                    """,
+                    (
+                        pair_code,
+                        claim_challenge,
+                        effective_dev,
+                        user_id,
+                        wrapped_token,
+                        user_email,
+                        user_display_name,
+                        expires_at_iso,
+                    ),
+                )
+        return {"pair_code": pair_code, "device_name": effective_dev, "status": "approved"}
+
+    def claim_pair_session(self, *, pair_code: str, claim_challenge: str) -> dict[str, Any]:
+        self.ensure_schema()
+        with self._connect(direct=False) as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT claim_challenge, device_name, user_id, wrapped_token, user_email,
+                       user_display_name, failed_attempts, (expires_at <= NOW()), approved_at, claimed_at
+                FROM la_pair_sessions
+                WHERE pair_code = %s
+                FOR UPDATE
+                """,
+                (pair_code,),
+            )
+            row = cur.fetchone()
+            if not row:
+                return {"status": "pending"}
+            (
+                row_ch,
+                dev_name,
+                uid,
+                wrapped_token,
+                user_email,
+                user_display_name,
+                failed_attempts,
+                is_expired,
+                approved_at,
+                claimed_at,
+            ) = row
+            if claimed_at is not None:
+                return {"status": "claimed"}
+            if is_expired:
+                return {"status": "expired"}
+            if approved_at is None or not wrapped_token:
+                return {"status": "pending"}
+            if int(failed_attempts or 0) >= 5:
+                return {"status": "locked"}
+            if not hmac.compare_digest(str(row_ch), claim_challenge):
+                cur.execute(
+                    "UPDATE la_pair_sessions SET failed_attempts = failed_attempts + 1 WHERE pair_code = %s",
+                    (pair_code,),
+                )
+                return {"status": "invalid_verifier"}
+            cur.execute(
+                "UPDATE la_pair_sessions SET claimed_at = NOW(), wrapped_token = '' WHERE pair_code = %s",
+                (pair_code,),
+            )
+            return {
+                "status": "approved",
+                "wrapped_token": wrapped_token,
+                "user_id": uid,
+                "email": user_email,
+                "display_name": user_display_name,
+                "device_name": dev_name,
+            }
 
     # ------------------------------------------------------------------ per-user state & events
     def load_user(self, repo: Any, user_id: str, *, since_iso: str) -> int:

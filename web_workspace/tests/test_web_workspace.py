@@ -139,6 +139,8 @@ def test_browser_extension_mv3_csp_localization_and_2_level_controls() -> None:
     assert "Phiên bảo vệ đã hoàn tất" in blocked_js
     assert "LEVEL2_COMM_DOMAINS" in bg_js
     assert "chat.zalo.me" in bg_js
+    assert "startGooglePairing" in popup_js
+    assert "/api/v1/auth/pair-sessions/claim" in bg_js
 
 
 def test_streamlit_css_injection_prevents_commonmark_html_block_split(monkeypatch: pytest.MonkeyPatch) -> None:
