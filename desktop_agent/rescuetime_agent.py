@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
@@ -257,11 +258,14 @@ def run_agent_loop(
     user_id: str = "local_user",
     interval_sec: float = 2.0,
     once: bool = False,
+    api_key: str = "",
 ) -> dict[str, object]:
     """Poll desktop activity and stream heartbeats to FastAPI with FocusTime enforcement."""
     endpoint = f"{backend_url.rstrip('/')}/api/v1/live/heartbeat"
     queue: deque[dict[str, object]] = deque(maxlen=250)
     http = requests.Session()
+    if api_key.strip():
+        http.headers["X-API-Key"] = api_key.strip()
 
     while True:
         snap = collect_desktop_snapshot(enrich_browser=not once)
@@ -297,7 +301,16 @@ def run_agent_loop(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="LifeAnalytics RescueTime Background Collector")
-    parser.add_argument("--backend", default="http://127.0.0.1:8000", help="FastAPI Backend URL")
+    parser.add_argument(
+        "--backend",
+        default=os.getenv("BACKEND_URL", "http://127.0.0.1:8000"),
+        help="FastAPI Backend URL (or env BACKEND_URL)",
+    )
+    parser.add_argument(
+        "--api-key",
+        default=os.getenv("LIFE_API_KEY", ""),
+        help="Cloud backend X-API-Key (or env LIFE_API_KEY)",
+    )
     parser.add_argument("--user", default="local_user", help="User identifier")
     parser.add_argument("--interval", type=float, default=2.0, help="Polling interval in seconds")
     parser.add_argument("--once", action="store_true", help="Capture a single snapshot and exit")
@@ -307,6 +320,7 @@ def main() -> None:
         user_id=args.user,
         interval_sec=args.interval,
         once=args.once,
+        api_key=args.api_key,
     )
 
 

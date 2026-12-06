@@ -230,3 +230,210 @@ def test_idempotent_batch_ingest_privacy_and_erasure() -> None:
         ).json()["deleted_events"]
         == 1
     )
+
+
+def test_root_deepwork_portal_renders_bright_html() -> None:
+    resp = client.get("/")
+    assert resp.status_code == 200
+    assert "text/html" in resp.headers.get("content-type", "")
+    assert "LifeAnalytics" in resp.text
+    assert "#F7FBFF" in resp.text
+    assert "/api/v1/live/status" in resp.text
+
+
+def test_api_key_guard_only_when_configured(monkeypatch) -> None:
+    monkeypatch.delenv("LIFE_API_KEY", raising=False)
+    assert client.get("/api/v1/goals").status_code == 200
+
+    monkeypatch.setenv("LIFE_API_KEY", "s3cret-key")
+    assert client.get("/api/v1/goals").status_code == 401
+    assert client.get("/api/v1/goals", headers={"X-API-Key": "wrong"}).status_code == 401
+    assert client.get("/api/v1/goals", headers={"X-API-Key": "s3cret-key"}).status_code == 200
+    # Health check & portal stay public for Render health probes
+    assert client.get("/health").status_code == 200
+    assert client.get("/health").json()["api_key_required"] is True
+
+
+def test_persistence_snapshot_roundtrip_restores_datetimes_and_tuples() -> None:
+    from backend.app.persistence import STATE_FIELDS, dumps_state, loads_state
+
+    now = datetime.now(timezone.utc)
+    state = {f: {} for f in STATE_FIELDS}
+    state["open_sessions"] = {
+        "u1": {"sig": ("code", "", "main.py"), "start_dt": now, "end_dt": now, "duration_sec": 4.0}
+    }
+    state["focustime_by_user"] = {"u1": {"is_active": True, "ends_at": now + timedelta(minutes=5)}}
+    restored = loads_state(dumps_state(state))
+    sess = restored["open_sessions"]["u1"]
+    assert sess["sig"] == ("code", "", "main.py")
+    assert sess["start_dt"] == now
+    assert restored["focustime_by_user"]["u1"]["ends_at"] == now + timedelta(minutes=5)
+
+
+def test_api_key_401_includes_cors_headers_and_cloud_dashboard_not_blocked(monkeypatch) -> None:
+    repo.reset()
+    monkeypatch.setenv("LIFE_API_KEY", "s3cret-key")
+    resp = client.get("/api/v1/goals", headers={"Origin": "https://focus-time.streamlit.app"})
+    assert resp.status_code == 401
+    assert resp.headers.get("access-control-allow-origin") == "*"
+
+    monkeypatch.setenv("STREAMLIT_DASHBOARD_URL", "https://focus-time.streamlit.app")
+    hdrs = {"X-API-Key": "s3cret-key"}
+    client.post(
+        "/api/v1/focustime/start",
+        headers=hdrs,
+        json={"user_id": "cloud_tester", "target_minutes": 30, "block_level": 2},
+    )
+    hb = client.post(
+        "/api/v1/live/heartbeat",
+        headers=hdrs,
+        json={
+            "user_id": "cloud_tester",
+            "source": "browser_extension",
+            "app_name": "Google Chrome",
+            "domain": "focus-time.streamlit.app",
+            "window_title": "Dashboard",
+            "url": "https://focus-time.streamlit.app/",
+            "idle_seconds": 0.0,
+        },
+    )
+    assert hb.status_code == 200
+    assert hb.json()["focustime"]["should_block"] is False
+
+
+def test_postgres_snapshot_store_flush_and_load_roundtrip(monkeypatch) -> None:
+    import json
+    import sys
+    import types
+
+    from backend.app.main import RescueTimeStateRepository
+    from backend.app.persistence import PostgresSnapshotStore, build_store_from_env
+
+    # 1. Env parsing & postgres:// normalization
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    assert build_store_from_env() is None
+    monkeypatch.setenv("DATABASE_URL", "postgres://user:pass@ep-cool.neon.tech/neondb?sslmode=require")
+    monkeypatch.delenv("LIFE_DISABLE_PERSISTENCE", raising=False)
+    store = build_store_from_env()
+    assert store is not None
+    assert store.dsn.startswith("postgresql://")
+    monkeypatch.setenv("LIFE_DISABLE_PERSISTENCE", "1")
+    assert build_store_from_env() is None
+
+    # 2. Fake psycopg2 backed by in-memory dicts simulating Neon tables
+    events_table: dict[str, dict[str, object]] = {}
+    state_table: dict[str, str] = {}
+
+    class FakeJson:
+        def __init__(self, adapted):
+            self.adapted = adapted
+
+    class FakeCursor:
+        def __init__(self) -> None:
+            self._rows: list[tuple[object, ...]] = []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args) -> None:
+            return None
+
+        def execute(self, sql: str, params=None) -> None:
+            if "SELECT idempotency_key, payload FROM la_events" in sql:
+                self._rows = [(k, v) for k, v in events_table.items()]
+            elif "SELECT payload FROM la_state" in sql:
+                raw = state_table.get("repo")
+                self._rows = [(json.loads(raw),)] if raw else []
+            elif "DELETE FROM la_events" in sql:
+                for k in params[0]:
+                    events_table.pop(k, None)
+            elif "INSERT INTO la_state" in sql:
+                state_table["repo"] = params[0]
+
+        def fetchall(self):
+            return list(self._rows)
+
+        def fetchone(self):
+            return self._rows[0] if self._rows else None
+
+    class FakeConn:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args) -> None:
+            return None
+
+        def cursor(self) -> FakeCursor:
+            return FakeCursor()
+
+        def close(self) -> None:
+            return None
+
+    def fake_execute_values(_cur, _sql: str, rows) -> None:
+        for idem, _uid, _st, payload_json in rows:
+            events_table[idem] = dict(payload_json.adapted)
+
+    fake_psycopg2 = types.ModuleType("psycopg2")
+    fake_psycopg2.connect = lambda *_a, **_kw: FakeConn()
+    fake_extras = types.ModuleType("psycopg2.extras")
+    fake_extras.Json = FakeJson
+    fake_extras.execute_values = fake_execute_values
+    monkeypatch.setitem(sys.modules, "psycopg2", fake_psycopg2)
+    monkeypatch.setitem(sys.modules, "psycopg2.extras", fake_extras)
+
+    src_repo = RescueTimeStateRepository()
+    now = datetime.now(timezone.utc)
+    src_repo.events_by_key["k1"] = {
+        "idempotency_key": "k1",
+        "user_id": "u1",
+        "start_time": now.isoformat(),
+        "productivity_level": 2,
+        "category": "Coding",
+        "duration_sec": 120.0,
+    }
+    src_repo.open_sessions["u1"] = {
+        "idempotency_key": "k2",
+        "sig": ("code", "", "app.py"),
+        "source": "macos_native_app",
+        "app_name": "Code",
+        "domain": "",
+        "title": "app.py",
+        "url": "",
+        "category": "Coding",
+        "productivity_level": 2,
+        "start_dt": now,
+        "end_dt": now,
+        "last_seen_dt": now,
+        "duration_sec": 6.0,
+    }
+    src_repo.goals.append({"user_id": "u1", "title": "Deep Work", "target_study_hours": 4.0, "is_completed": False})
+
+    writer = PostgresSnapshotStore("postgresql://fake")
+    assert writer.flush(src_repo) == {"upserted": 1, "deleted": 0, "state": 1}
+    assert writer.flush(src_repo) == {"upserted": 0, "deleted": 0, "state": 0}
+
+    # Update + delete flow
+    src_repo.events_by_key["k1"]["productivity_level"] = 1
+    assert writer.flush(src_repo) == {"upserted": 1, "deleted": 0, "state": 0}
+    del src_repo.events_by_key["k1"]
+    assert writer.flush(src_repo) == {"upserted": 0, "deleted": 1, "state": 0}
+    assert events_table == {}
+
+    # Re-insert and load into a brand-new repository (simulating Render restart after sleep)
+    src_repo.events_by_key["k1"] = {
+        "idempotency_key": "k1",
+        "user_id": "u1",
+        "start_time": now.isoformat(),
+        "productivity_level": 2,
+        "category": "Coding",
+        "duration_sec": 90.0,
+    }
+    writer.flush(src_repo)
+
+    restored_repo = RescueTimeStateRepository()
+    loader = PostgresSnapshotStore("postgresql://fake")
+    assert loader.load_into(restored_repo) == 1
+    assert restored_repo.events_by_key["k1"]["duration_sec"] == 90.0
+    assert restored_repo.open_sessions["u1"]["sig"] == ("code", "", "app.py")
+    assert restored_repo.open_sessions["u1"]["start_dt"] == now
+    assert len(restored_repo.goals) == 1

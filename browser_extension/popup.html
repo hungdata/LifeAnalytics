@@ -2,95 +2,320 @@
 <html lang="vi">
 <head>
   <meta charset="utf-8" />
-  <title>LifeAnalytics RescueTime AI</title>
+  <title>LifeAnalytics</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700&display=swap" rel="stylesheet" />
   <style>
-    body {
-      width: 320px;
+    :root {
+      --air: #F7FBFF;
+      --surface: #FFFFFF;
+      --well: #F8FAFC;
+      --stone: #EEF4FA;
+      --line: #E1EAF3;
+      --ink: #0E1E2E;
+      --muted: #5B6E82;
+      --cobalt: #1D63ED;
+      --cobalt-soft: #EDF4FF;
+      --emerald: #138A63;
+      --rose: #D92D4B;
+    }
+    * { box-sizing: border-box; }
+    html, body {
       margin: 0;
-      padding: 16px;
-      background: #0f172a;
-      color: #f8fafc;
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      padding: 0;
+      background: var(--surface);
+    }
+    body {
+      width: 340px;
+      background: var(--surface);
+      color: var(--ink);
+      font-family: "Be Vietnam Pro", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      -webkit-font-smoothing: antialiased;
     }
     .header {
       display: flex;
       justify-content: space-between;
       align-items: center;
-      margin-bottom: 12px;
+      padding: 14px 16px 12px;
+      border-bottom: 1px solid var(--line);
     }
-    .brand { font-weight: 800; font-size: 15px; color: #38bdf8; }
-    .pulse-card {
-      background: #1e293b;
-      border-radius: 12px;
-      padding: 14px;
-      text-align: center;
-      margin-bottom: 12px;
+    .brand-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
     }
-    .pulse-num { font-size: 38px; font-weight: 800; color: #10b981; line-height: 1.1; }
-    .pulse-lbl { font-size: 12px; color: #94a3b8; margin-top: 4px; }
+    .brand {
+      font-weight: 600;
+      font-size: 15px;
+      letter-spacing: -0.015em;
+      color: var(--ink);
+    }
+    .conn-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 11px;
+      font-weight: 500;
+      color: var(--muted);
+      background: var(--well);
+      border: 1px solid var(--line);
+      padding: 3px 9px;
+      border-radius: 999px;
+    }
+    .conn-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: #94A3B8;
+    }
+    .conn-dot.online { background: var(--emerald); }
+    .hero-band {
+      padding: 16px;
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      border-bottom: 1px solid var(--line);
+    }
+    .ring-wrap {
+      position: relative;
+      width: 62px;
+      height: 62px;
+      flex-shrink: 0;
+    }
+    .ring-svg {
+      width: 62px;
+      height: 62px;
+      transform: rotate(-90deg);
+    }
+    .ring-num {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 18px;
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+      letter-spacing: -0.02em;
+      color: var(--ink);
+    }
+    .hero-meta {
+      min-width: 0;
+      flex: 1;
+    }
+    .pulse-title {
+      font-size: 13.5px;
+      font-weight: 600;
+      color: var(--ink);
+    }
+    .pulse-sub {
+      font-size: 12px;
+      color: var(--muted);
+      margin-top: 2px;
+      font-variant-numeric: tabular-nums;
+    }
+    .goal-track {
+      margin-top: 8px;
+      height: 5px;
+      border-radius: 3px;
+      background: var(--stone);
+      overflow: hidden;
+    }
+    .goal-fill {
+      height: 100%;
+      width: 0%;
+      border-radius: 3px;
+      background: var(--cobalt);
+      transition: width 0.35s ease;
+    }
+    .ledger {
+      border-bottom: 1px solid var(--line);
+    }
     .row {
       display: flex;
       justify-content: space-between;
-      background: rgba(255,255,255,0.05);
-      padding: 8px 10px;
-      border-radius: 8px;
+      align-items: center;
+      gap: 8px;
+      padding: 9px 16px;
       font-size: 12px;
-      margin-bottom: 8px;
+      border-top: 1px solid #F1F5FA;
+      font-variant-numeric: tabular-nums;
+    }
+    .row:first-child { border-top: none; }
+    .row-lbl { color: var(--muted); flex-shrink: 0; }
+    .row-val {
+      font-weight: 600;
+      color: var(--ink);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      text-align: right;
     }
     .live-badge {
       padding: 2px 8px;
-      border-radius: 999px;
-      font-weight: 700;
+      border-radius: 5px;
+      font-weight: 600;
       font-size: 11px;
-      background: #2563eb;
+      background: var(--stone);
+      color: var(--ink);
+      white-space: nowrap;
     }
-    button {
+    .dock {
+      padding: 14px 16px 15px;
+      background: var(--well);
+    }
+    .seg-row {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 3px;
+      background: #E7EEF6;
+      padding: 3px;
+      border-radius: 8px;
+      margin-bottom: 10px;
+    }
+    .seg-btn {
       width: 100%;
-      padding: 10px;
+      border: none;
+      background: transparent;
+      color: var(--muted);
+      padding: 6px 7px;
+      border-radius: 6px;
+      font-family: inherit;
+      font-size: 11px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: background-color 0.15s ease, color 0.15s ease;
+    }
+    .seg-btn.active {
+      background: var(--surface);
+      color: var(--ink);
+      font-weight: 600;
+      box-shadow: 0 1px 2px rgba(14, 30, 46, 0.06);
+    }
+    .seg-btn:disabled {
+      cursor: not-allowed;
+      opacity: 0.65;
+    }
+    button.primary-btn {
+      width: 100%;
+      padding: 10px 14px;
       border: none;
       border-radius: 8px;
-      font-weight: 700;
-      font-size: 13px;
+      font-family: inherit;
+      font-weight: 600;
+      font-size: 12.5px;
       cursor: pointer;
-      background: #2563eb;
-      color: #ffffff;
-      margin-top: 6px;
+      background: var(--cobalt);
+      color: #FFFFFF;
+      font-variant-numeric: tabular-nums;
+      transition: background-color 0.15s ease;
     }
-    button.stop { background: #ef4444; }
+    button.primary-btn:hover { background: #1752C9; }
+    button.primary-btn.stop { background: var(--rose); }
+    button.primary-btn.stop:hover { background: #BE1E3C; }
+    button:focus-visible, a:focus-visible {
+      outline: 2px solid var(--cobalt);
+      outline-offset: 2px;
+    }
     .foot {
       margin-top: 10px;
-      font-size: 11px;
-      color: #64748b;
+      font-size: 11.5px;
       text-align: center;
     }
-    a { color: #38bdf8; text-decoration: none; }
+    .foot a {
+      color: var(--muted);
+      font-weight: 500;
+      text-decoration: none;
+    }
+    .foot a:hover { color: var(--ink); text-decoration: underline; }
+    details.cfg { margin-top: 10px; font-size: 11.5px; color: var(--muted); }
+    details.cfg summary { cursor: pointer; text-align: center; list-style: none; }
+    details.cfg label { display: block; margin-top: 8px; font-weight: 500; }
+    details.cfg input {
+      width: 100%; box-sizing: border-box; margin-top: 3px; padding: 6px 8px;
+      border: 1px solid #D5DEE8; border-radius: 6px; font-size: 12px; color: var(--ink);
+    }
+    details.cfg button {
+      margin-top: 8px; width: 100%; padding: 6px; border: 0; border-radius: 6px;
+      background: var(--cobalt); color: #fff; font-weight: 600; cursor: pointer;
+    }
+    #cfgMsg { margin-top: 6px; text-align: center; min-height: 14px; }
+    @media (prefers-reduced-motion: reduce) {
+      .goal-fill, button.primary-btn, .seg-btn {
+        transition: none !important;
+      }
+    }
   </style>
 </head>
 <body>
   <div class="header">
-    <span class="brand">⚡ LifeAnalytics AI</span>
-    <span id="connState" style="font-size:11px;color:#94a3b8;">Đang kết nối...</span>
+    <div class="brand-row">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+        <circle cx="12" cy="12" r="9.5" stroke="#0E1E2E" stroke-width="2" />
+        <circle cx="12" cy="12" r="3.5" fill="#1D63ED" />
+      </svg>
+      <span class="brand">LifeAnalytics</span>
+    </div>
+    <span class="conn-pill">
+      <span class="conn-dot" id="connDot"></span>
+      <span id="connState">Đang kết nối</span>
+    </span>
   </div>
 
-  <div class="pulse-card">
-    <div class="pulse-num" id="pulseVal">--</div>
-    <div class="pulse-lbl" id="pulseBand">Productivity Pulse (0–100)</div>
+  <div class="hero-band">
+    <div class="ring-wrap">
+      <svg class="ring-svg" viewBox="0 0 68 68">
+        <circle cx="34" cy="34" r="28" fill="none" stroke="#EEF4FA" stroke-width="5.5" />
+        <circle id="pulseRing" cx="34" cy="34" r="28" fill="none" stroke="#94A3B8" stroke-width="5.5"
+                stroke-linecap="round" stroke-dasharray="175.93" stroke-dashoffset="175.93" />
+      </svg>
+      <div class="ring-num" id="pulseVal">--</div>
+    </div>
+    <div class="hero-meta">
+      <div class="pulse-title" id="pulseBand">Nhịp hiệu suất hôm nay</div>
+      <div class="pulse-sub" id="focusWorkText">Tập trung sâu: 0m / 4.0h</div>
+      <div class="goal-track"><div class="goal-fill" id="goalBar"></div></div>
+    </div>
   </div>
 
-  <div class="row">
-    <span>🎯 Focus Work hôm nay</span>
-    <strong id="focusWorkText">0m / 240m</strong>
+  <div class="ledger">
+    <div class="row">
+      <span class="row-lbl">Đang mở</span>
+      <span class="row-val" id="liveAppName">Chưa ghi nhận</span>
+    </div>
+    <div class="row">
+      <span class="row-lbl">Phân loại</span>
+      <span class="live-badge" id="liveLevelBadge">Chờ tín hiệu</span>
+    </div>
   </div>
 
-  <div class="row">
-    <span id="liveAppName">Chưa có hoạt động</span>
-    <span class="live-badge" id="liveLevelBadge">0</span>
-  </div>
+  <div class="dock">
+    <div class="seg-row" id="lvlSeg" role="group" aria-label="Phạm vi bảo vệ Hyper Focus">
+      <button type="button" class="seg-btn active" data-level="1">Chặn mạng xã hội</button>
+      <button type="button" class="seg-btn" data-level="2">Chặn cả tin nhắn</button>
+    </div>
 
-  <button id="focusTimeBtn">⚡ Start 30m FocusTime</button>
+    <button id="focusTimeBtn" class="primary-btn" type="button">Bật Hyper Focus 30 phút</button>
 
-  <div class="foot">
-    <a href="http://localhost:8501" target="_blank">Mở Full RescueTime AI Dashboard ↗</a>
+    <div class="foot">
+      <a id="dashboardLink" href="http://127.0.0.1:8501" target="_blank" rel="noreferrer">Mở bảng phân tích đầy đủ</a>
+    </div>
+
+    <details class="cfg">
+      <summary>Cài đặt máy chủ</summary>
+      <label>Địa chỉ Backend
+        <input id="cfgBackend" type="url" placeholder="https://ten-app.onrender.com" />
+      </label>
+      <label>Mã truy cập (LIFE_API_KEY)
+        <input id="cfgApiKey" type="password" placeholder="để trống nếu chạy local" />
+      </label>
+      <label>Địa chỉ Dashboard
+        <input id="cfgDashboard" type="url" placeholder="https://ten-app.streamlit.app" />
+      </label>
+      <button id="cfgSave" type="button">Lưu cài đặt</button>
+      <div id="cfgMsg"></div>
+    </details>
   </div>
 
   <script src="popup.js"></script>

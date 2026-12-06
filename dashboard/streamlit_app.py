@@ -1,26 +1,26 @@
 """
-LifeAnalytics — RescueTime AI Live Dashboard (`@st.fragment(run_every=2)`).
+LifeAnalytics — Daylight Chronometer Deep Work Studio (`@st.fragment(run_every=2)`).
 
-v4.0 Clean-Room REA Parity Edition:
 1. Real-Time 2s Live Tracking fed by Native macOS `LifeAnalytics.app` (`macos_app/`),
    CLI `desktop_agent`, and Chrome Extension Manifest V3 (`browser_extension/`).
-2. FocusTime Shield Banner when redirected via `?focustime_blocked=1&domain=...`.
-3. 2-Level FocusTime Controller (`Level 1: -2 MXH` vs `Level 2: -2 MXH & -1 Chat/Comms`)
+2. Daylight Shield Gate when redirected via `?focustime_blocked=1&domain=...`.
+3. 2-Level Hyper Focus Controller (`Level 1: -2 MXH` vs `Level 2: -2 MXH & -1 Chat/Comms`)
    + Daily Review shift metrics (`Distraction shifts/hr`, `Comm shifts/hr`, `Goal Pace`).
-4. Official OpenAI `gpt-4o-mini` Smart Context Coach + 35/30/20/15 Simulator.
+4. Official OpenAI `gpt-4o-mini` Context Advisor + 35/30/20/15 Simulator.
 """
 
 from __future__ import annotations
 
+import html
 import os
 import sys
 from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import pandas as pd
-import plotly.express as px
 import plotly.graph_objects as go
 import requests
 import streamlit as st
@@ -43,32 +43,867 @@ from ml_engine.analytics.web_stats import (  # noqa: E402
     summarize_web_behavior,
 )
 from ml_engine.insights.insight_generator import generate_non_causal_insights  # noqa: E402
-from ml_engine.openai_service import LEVEL_LABELS, VALID_CATEGORIES  # noqa: E402
+from ml_engine.openai_service import VALID_CATEGORIES  # noqa: E402
 from ml_engine.scoring.focus_score import (  # noqa: E402
     calculate_focus_score,
     calculate_productivity_pulse,
 )
 from web_workspace.focus_room import build_focus_room_html  # noqa: E402
 
-DEFAULT_BACKEND_URL = os.getenv("BACKEND_URL", "http://127.0.0.1:8000").rstrip("/")
-DEFAULT_TIMEZONE = os.getenv("TIMEZONE", "Asia/Ho_Chi_Minh")
-DEFAULT_OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
+def resolve_config_value(key: str, default: str = "") -> str:
+    """Resolve configuration from process env first, then Streamlit Secrets."""
+    env_val = os.getenv(key, "").strip()
+    if env_val:
+        return env_val
+    try:
+        secret_val = str(st.secrets.get(key, "")).strip()
+        if secret_val:
+            return secret_val
+    except Exception:
+        pass
+    return default
 
-LEVEL_COLORS: dict[str, str] = {
-    "+2 Rất Hiệu Quả (Very Productive)": "#2563EB",
-    "+1 Hiệu Quả (Productive)": "#06B6D4",
-    "0 Trung Tính (Neutral)": "#64748B",
-    "-1 Xao Nhãng (Distracting)": "#F59E0B",
-    "-2 Rất Xao Nhãng (Very Distracting)": "#EF4444",
+
+DEFAULT_BACKEND_URL = resolve_config_value("BACKEND_URL", "http://127.0.0.1:8000").rstrip("/")
+LIFE_API_KEY = resolve_config_value("LIFE_API_KEY", "")
+
+# One pooled HTTP session that always carries the X-API-Key header when configured.
+_http = requests.Session()
+if LIFE_API_KEY:
+    _http.headers["X-API-Key"] = LIFE_API_KEY
+DEFAULT_TIMEZONE = resolve_config_value("TIMEZONE", "Asia/Ho_Chi_Minh")
+DEFAULT_OPENAI_MODEL = resolve_config_value("OPENAI_MODEL", "gpt-4o-mini")
+
+
+def _sync_http_api_key(api_key: str) -> None:
+    clean = api_key.strip()
+    if clean:
+        _http.headers["X-API-Key"] = clean
+    else:
+        _http.headers.pop("X-API-Key", None)
+
+LEVEL_ACCENT: dict[int, tuple[str, str, str]] = {
+    2: ("#1D63ED", "#EDF4FF", "#1549B8"),
+    1: ("#138A63", "#E8F7F1", "#0B6B4C"),
+    0: ("#64748B", "#EEF4FA", "#334155"),
+    -1: ("#C97A16", "#FEF3C7", "#92400E"),
+    -2: ("#D92D4B", "#FFF0F3", "#A61B38"),
 }
 
-BADGE_HEX: dict[int, str] = {
-    2: "#2563EB",
-    1: "#0891B2",
-    0: "#475569",
-    -1: "#D97706",
-    -2: "#DC2626",
+CATEGORY_VI: dict[str, str] = {
+    "Coding": "Lập trình",
+    "Education": "Học tập",
+    "Productivity": "Hiệu suất",
+    "Neutral": "Trung tính",
+    "Personal": "Cá nhân",
+    "Social Media": "Mạng xã hội",
+    "Entertainment": "Giải trí",
+    "Other": "Khác",
 }
+
+PULSE_BAND_VI: dict[str, str] = {
+    "Very Productive": "Tập trung cao",
+    "Productive": "Hiệu quả",
+    "Neutral": "Trung tính",
+    "Distracted": "Đang phân tán",
+    "Chưa ghi nhận": "Chưa ghi nhận",
+}
+
+PACE_VI: dict[str, str] = {
+    "Goal met!": "Đạt mục tiêu ngày",
+    "On pace": "Đúng tiến độ",
+    "Tight pace": "Cần tăng nhịp",
+}
+
+SOURCE_VI: dict[str, str] = {
+    "macos_native_app": "Menu Bar macOS",
+    "desktop_agent": "Desktop Agent",
+    "browser_extension": "Tiện ích trình duyệt",
+    "web_focus_room": "Phòng tập trung Web",
+    "github_web": "GitHub",
+    "calendar_ics": "Lịch .ics",
+    "csv_upload": "Tệp .csv",
+}
+
+LEVEL_LABELS_VI: dict[int, str] = {
+    2: "Rất tập trung (+2)",
+    1: "Hiệu quả (+1)",
+    0: "Trung tính (0)",
+    -1: "Xao nhãng nhẹ (-1)",
+    -2: "Gây đứt mạch (-2)",
+}
+
+WEEKDAY_VI: dict[int, str] = {
+    0: "Thứ Hai",
+    1: "Thứ Ba",
+    2: "Thứ Tư",
+    3: "Thứ Năm",
+    4: "Thứ Sáu",
+    5: "Thứ Bảy",
+    6: "Chủ Nhật",
+}
+
+
+def vi_category(raw: Any) -> str:
+    s = str(raw or "Neutral")
+    return CATEGORY_VI.get(s, s)
+
+
+def vi_pulse_band(raw: Any) -> str:
+    s = str(raw or "Chưa ghi nhận")
+    return PULSE_BAND_VI.get(s, s)
+
+
+def vi_pace(raw: Any) -> str:
+    s = str(raw or "On pace")
+    return PACE_VI.get(s, s)
+
+
+def vi_source(raw: Any) -> str:
+    s = str(raw or "")
+    return SOURCE_VI.get(s, s or "Thiết bị trực tiếp")
+
+
+def vi_provider(raw: Any) -> str:
+    s = str(raw or "")
+    if s.startswith("openai"):
+        return "Gợi ý trực tiếp từ OpenAI"
+    return "Ghi chú nhịp làm việc"
+
+
+def render_html(markup: str) -> None:
+    """Render raw HTML/CSS in Streamlit without CommonMark 4-space code-block or blank-line splits."""
+    compact = "\n".join(line.lstrip() for line in markup.splitlines() if line.strip())
+    st.markdown(compact, unsafe_allow_html=True)
+
+
+def inject_deepwork_studio_css() -> None:
+    """Inject the Daylight Chronometer typographic, color, and architectural sheet system."""
+    render_html(
+        """
+        <style>
+          @import url('https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700&display=swap');
+          :root {
+            --dw-sans: "Be Vietnam Pro", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+            --dw-air: #F7FBFF;
+            --dw-surface: #FFFFFF;
+            --dw-well: #F8FAFC;
+            --dw-stone: #EEF4FA;
+            --dw-line: #E1EAF3;
+            --dw-hairline: #ECF2F8;
+            --dw-ink: #0E1E2E;
+            --dw-muted: #5B6E82;
+            --dw-cobalt: #1D63ED;
+            --dw-cobalt-soft: #EDF4FF;
+            --dw-emerald: #138A63;
+            --dw-emerald-soft: #E8F7F1;
+            --dw-ochre: #C97A16;
+            --dw-rose: #D92D4B;
+          }
+          .stApp {
+            background: var(--dw-air) !important;
+            color: var(--dw-ink);
+            font-family: var(--dw-sans);
+            -webkit-font-smoothing: antialiased;
+          }
+          header[data-testid="stHeader"] {
+            background: transparent !important;
+          }
+          [data-testid="stDeployButton"],
+          .stAppDeployButton,
+          #MainMenu,
+          footer {
+            display: none !important;
+          }
+          .block-container {
+            max-width: 1140px !important;
+            padding-top: 1.6rem !important;
+            padding-bottom: 3.5rem !important;
+          }
+          section[data-testid="stSidebar"] {
+            background: #F1F6FB !important;
+            border-right: 1px solid var(--dw-line) !important;
+          }
+          section[data-testid="stSidebar"] .block-container {
+            padding-top: 1.4rem !important;
+          }
+          div[data-testid="stTabs"] button[data-baseweb="tab"] {
+            font-family: var(--dw-sans) !important;
+            font-size: 13.5px !important;
+            font-weight: 500 !important;
+            color: var(--dw-muted) !important;
+            padding: 10px 14px !important;
+          }
+          div[data-testid="stTabs"] button[data-baseweb="tab"][aria-selected="true"] {
+            color: var(--dw-ink) !important;
+            font-weight: 600 !important;
+          }
+          div.stButton > button[kind="primary"] {
+            background-color: var(--dw-cobalt) !important;
+            border: 1px solid var(--dw-cobalt) !important;
+            color: #FFFFFF !important;
+            border-radius: 9px !important;
+            font-family: var(--dw-sans) !important;
+            font-weight: 600 !important;
+            font-size: 13.5px !important;
+            padding: 0.56rem 1rem !important;
+            box-shadow: none !important;
+          }
+          div.stButton > button[kind="primary"]:hover {
+            background-color: #1752C9 !important;
+            border-color: #1752C9 !important;
+          }
+          div.stButton > button[kind="secondary"] {
+            background-color: var(--dw-surface) !important;
+            border: 1px solid var(--dw-line) !important;
+            color: var(--dw-ink) !important;
+            border-radius: 8px !important;
+            font-family: var(--dw-sans) !important;
+            font-weight: 500 !important;
+            font-size: 13px !important;
+          }
+          div.stButton > button[kind="secondary"]:hover {
+            background-color: var(--dw-stone) !important;
+          }
+          div.stButton > button:focus-visible {
+            outline: 2px solid var(--dw-cobalt) !important;
+            outline-offset: 2px !important;
+          }
+          div[data-testid="stPlotlyChart"] {
+            background: var(--dw-surface);
+            border: 1px solid var(--dw-line);
+            border-radius: 12px;
+            padding: 6px 10px;
+            overflow: hidden;
+          }
+          .dw-topbar {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            gap: 16px;
+            flex-wrap: wrap;
+            padding-bottom: 14px;
+            margin-bottom: 10px;
+            border-bottom: 1px solid var(--dw-line);
+          }
+          .dw-brand-cluster {
+            display: flex;
+            align-items: center;
+            gap: 11px;
+          }
+          .stApp [data-testid="stMarkdownContainer"] .dw-title,
+          .dw-title {
+            font-family: var(--dw-sans) !important;
+            font-size: 20px !important;
+            font-weight: 600 !important;
+            letter-spacing: -0.02em !important;
+            line-height: 1.1 !important;
+            color: var(--dw-ink) !important;
+            margin: 0 !important;
+            padding: 0 !important;
+          }
+          .dw-date-sep {
+            width: 1px;
+            height: 14px;
+            background: var(--dw-line);
+          }
+          .dw-date-lbl {
+            font-size: 13px;
+            font-weight: 500;
+            color: var(--dw-muted);
+          }
+          .dw-meta-pills {
+            display: flex;
+            gap: 8px;
+            flex-wrap: wrap;
+            align-items: center;
+          }
+          .dw-pill {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            background: var(--dw-surface);
+            border: 1px solid var(--dw-line);
+            border-radius: 7px;
+            padding: 5px 11px;
+            font-size: 12px;
+            font-weight: 500;
+            color: var(--dw-muted);
+            font-variant-numeric: tabular-nums;
+          }
+          .dw-pill strong {
+            color: var(--dw-ink);
+            font-weight: 600;
+          }
+          .dw-sheet {
+            background: var(--dw-surface);
+            border: 1px solid var(--dw-line);
+            border-radius: 14px;
+            box-shadow: 0 2px 10px rgba(14, 30, 46, 0.03);
+            overflow: hidden;
+            margin-bottom: 14px;
+          }
+          .dw-hero-body {
+            padding: 24px 28px 22px;
+          }
+          .dw-stream-head {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            gap: 12px;
+            flex-wrap: wrap;
+            margin-bottom: 16px;
+          }
+          .dw-live-status {
+            display: inline-flex;
+            align-items: center;
+            gap: 8px;
+            font-size: 12.5px;
+            font-weight: 500;
+            color: var(--dw-muted);
+          }
+          .dw-live-dot {
+            width: 7px;
+            height: 7px;
+            border-radius: 50%;
+            background: var(--dw-emerald);
+          }
+          .dw-live-dot.idle {
+            background: #94A3B8;
+          }
+          .dw-badge {
+            display: inline-flex;
+            align-items: center;
+            padding: 4px 10px;
+            border-radius: 6px;
+            font-size: 12px;
+            font-weight: 600;
+          }
+          .dw-chrono-grid {
+            display: grid;
+            grid-template-columns: auto 1px 1fr;
+            gap: 24px;
+            align-items: center;
+          }
+          .dw-chrono-sep {
+            width: 1px;
+            height: 54px;
+            background: var(--dw-hairline);
+          }
+          .dw-streak {
+            font-size: 44px;
+            font-weight: 600;
+            font-variant-numeric: tabular-nums;
+            letter-spacing: -0.035em;
+            color: var(--dw-ink);
+            line-height: 1;
+          }
+          .dw-streak-sub {
+            font-size: 12px;
+            color: var(--dw-muted);
+            margin-top: 6px;
+          }
+          .stApp [data-testid="stMarkdownContainer"] .dw-horizon-app,
+          .dw-horizon-app {
+            font-family: var(--dw-sans) !important;
+            font-size: 22px !important;
+            font-weight: 600 !important;
+            letter-spacing: -0.02em !important;
+            color: var(--dw-ink) !important;
+            margin: 0 0 4px !important;
+            padding: 0 !important;
+            line-height: 1.25 !important;
+          }
+          .dw-horizon-ctx {
+            font-size: 13.5px;
+            color: var(--dw-muted);
+            margin: 0;
+            max-width: 65ch;
+            line-height: 1.5;
+          }
+          .dw-blocks-strip {
+            margin-top: 20px;
+            padding-top: 16px;
+            border-top: 1px solid var(--dw-hairline);
+          }
+          .dw-goal-head {
+            display: flex;
+            justify-content: space-between;
+            align-items: baseline;
+            flex-wrap: wrap;
+            gap: 8px 12px;
+            font-size: 12.5px;
+            font-weight: 500;
+            color: var(--dw-muted);
+            margin-bottom: 9px;
+            font-variant-numeric: tabular-nums;
+          }
+          .dw-goal-head strong {
+            color: var(--dw-ink);
+            font-weight: 600;
+            white-space: nowrap;
+          }
+          .dw-block-grid {
+            display: grid;
+            grid-template-columns: repeat(16, 1fr);
+            gap: 5px;
+          }
+          .dw-block-cell {
+            height: 10px;
+            border-radius: 3px;
+            background: var(--dw-stone);
+            overflow: hidden;
+          }
+          .dw-block-fill {
+            height: 100%;
+            background: var(--dw-cobalt);
+          }
+          .dw-ledger {
+            border-top: 1px solid var(--dw-line);
+            background: var(--dw-well);
+            display: grid;
+            grid-template-columns: repeat(5, minmax(0, 1fr));
+          }
+          .dw-ledger-cell {
+            padding: 15px 20px;
+            border-left: 1px solid var(--dw-hairline);
+          }
+          .dw-ledger-cell:first-child {
+            border-left: none;
+            padding-left: 28px;
+          }
+          .dw-ledger-label {
+            font-size: 12px;
+            font-weight: 500;
+            color: var(--dw-muted);
+            margin-bottom: 4px;
+          }
+          .dw-ledger-value {
+            font-size: 21px;
+            font-weight: 600;
+            color: var(--dw-ink);
+            font-variant-numeric: tabular-nums;
+            letter-spacing: -0.02em;
+            line-height: 1.2;
+          }
+          .dw-ledger-note {
+            font-size: 12px;
+            font-weight: 500;
+            color: var(--dw-emerald);
+            margin-top: 4px;
+            font-variant-numeric: tabular-nums;
+          }
+          .dw-ledger-note.warn {
+            color: var(--dw-ochre);
+          }
+          .dw-ledger-note.neutral {
+            color: var(--dw-muted);
+          }
+          .dw-note {
+            background: var(--dw-surface);
+            border: 1px solid var(--dw-line);
+            border-radius: 11px;
+            padding: 15px 18px;
+          }
+          .dw-note-meta {
+            font-size: 11.5px;
+            font-weight: 500;
+            color: var(--dw-muted);
+            margin-bottom: 3px;
+          }
+          .stApp [data-testid="stMarkdownContainer"] .dw-note-title,
+          .dw-note-title {
+            font-family: var(--dw-sans) !important;
+            font-size: 14.5px !important;
+            font-weight: 600 !important;
+            color: var(--dw-ink) !important;
+            margin: 0 0 3px !important;
+            padding: 0 !important;
+            line-height: 1.35 !important;
+          }
+          .dw-note-body {
+            font-size: 13px;
+            color: var(--dw-muted);
+            margin: 0;
+            line-height: 1.5;
+            max-width: 70ch;
+          }
+          .dw-analytics-sheet {
+            background: var(--dw-surface);
+            border: 1px solid var(--dw-line);
+            border-radius: 14px;
+            display: grid;
+            grid-template-columns: 1.38fr 1fr;
+            overflow: hidden;
+            margin: 14px 0 18px;
+          }
+          .dw-panel-left {
+            padding: 22px 26px;
+          }
+          .dw-panel-right {
+            padding: 22px 26px;
+            border-left: 1px solid var(--dw-line);
+            background: var(--dw-well);
+          }
+          .dw-panel-head {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            gap: 10px;
+            flex-wrap: wrap;
+            margin-bottom: 16px;
+          }
+          .stApp [data-testid="stMarkdownContainer"] .dw-panel-title,
+          .dw-panel-title {
+            font-family: var(--dw-sans) !important;
+            font-size: 14.5px !important;
+            font-weight: 600 !important;
+            letter-spacing: -0.01em !important;
+            line-height: 1.3 !important;
+            color: var(--dw-ink) !important;
+            margin: 0 !important;
+            padding: 0 !important;
+          }
+          .dw-legend {
+            display: flex;
+            gap: 12px;
+            font-size: 11.5px;
+            color: var(--dw-muted);
+          }
+          .dw-leg-item {
+            display: inline-flex;
+            align-items: center;
+            gap: 5px;
+          }
+          .dw-leg-dot {
+            width: 8px;
+            height: 8px;
+            border-radius: 2px;
+          }
+          .dw-hourly-grid {
+            display: grid;
+            grid-template-columns: repeat(24, minmax(0, 1fr));
+            gap: 5px;
+            height: 118px;
+            align-items: end;
+          }
+          .dw-hr-col {
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: flex-end;
+            gap: 6px;
+            height: 100%;
+          }
+          .dw-hr-well {
+            width: 100%;
+            height: 92px;
+            background: #F1F5FA;
+            border-radius: 3px;
+            display: flex;
+            flex-direction: column-reverse;
+            overflow: hidden;
+          }
+          .dw-hr-col.now .dw-hr-well {
+            background: #EDF4FF;
+            box-shadow: inset 0 0 0 1px #B8D0F8;
+          }
+          .dw-hr-lbl {
+            font-size: 10px;
+            color: var(--dw-muted);
+            font-variant-numeric: tabular-nums;
+            line-height: 1;
+          }
+          .dw-hr-col.now .dw-hr-lbl {
+            color: var(--dw-cobalt);
+            font-weight: 600;
+          }
+          .dw-spec-list {
+            display: flex;
+            flex-direction: column;
+            gap: 12px;
+          }
+          .dw-spec-head {
+            display: flex;
+            justify-content: space-between;
+            font-size: 12.5px;
+            margin-bottom: 5px;
+            font-variant-numeric: tabular-nums;
+          }
+          .dw-spec-head span:last-child {
+            color: var(--dw-muted);
+          }
+          .dw-spec-track {
+            height: 6px;
+            border-radius: 3px;
+            background: #E4ECF5;
+            overflow: hidden;
+          }
+          .dw-spec-fill {
+            height: 100%;
+            border-radius: 3px;
+          }
+          .dw-calm-notice {
+            background: var(--dw-surface);
+            border: 1px solid var(--dw-line);
+            border-radius: 12px;
+            padding: 20px 24px;
+            margin-bottom: 14px;
+          }
+          .stApp [data-testid="stMarkdownContainer"] .dw-calm-notice h3,
+          .dw-calm-notice h3 {
+            font-family: var(--dw-sans) !important;
+            font-size: 17px !important;
+            font-weight: 600 !important;
+            color: var(--dw-ink) !important;
+            margin: 0 0 6px !important;
+            padding: 0 !important;
+          }
+          .dw-calm-notice p {
+            font-size: 13.5px;
+            color: var(--dw-muted);
+            margin: 0;
+            line-height: 1.55;
+            max-width: 68ch;
+          }
+          .dw-sanctuary-wrap {
+            max-width: 620px;
+            margin: 42px auto 18px;
+          }
+          .dw-sanctuary-shield {
+            background: var(--dw-surface);
+            border: 1px solid var(--dw-line);
+            border-radius: 16px;
+            padding: 36px 34px;
+            margin-bottom: 18px;
+            text-align: left;
+            box-shadow: 0 8px 28px rgba(14, 30, 46, 0.05);
+          }
+          .dw-sanctuary-pills {
+            display: flex;
+            gap: 8px;
+            flex-wrap: wrap;
+            margin-bottom: 16px;
+          }
+          .dw-sanctuary-tag {
+            display: inline-block;
+            background: var(--dw-cobalt-soft);
+            color: #1549B8;
+            font-size: 12px;
+            font-weight: 600;
+            padding: 4px 10px;
+            border-radius: 6px;
+            font-variant-numeric: tabular-nums;
+          }
+          .dw-sanctuary-tag.mint {
+            background: var(--dw-emerald-soft);
+            color: #0B6B4C;
+          }
+          .dw-sanctuary-tag.slate {
+            background: var(--dw-stone);
+            color: var(--dw-muted);
+          }
+          .stApp [data-testid="stMarkdownContainer"] .dw-sanctuary-title,
+          .dw-sanctuary-title {
+            font-family: var(--dw-sans) !important;
+            font-size: 26px !important;
+            font-weight: 600 !important;
+            letter-spacing: -0.02em !important;
+            color: var(--dw-ink) !important;
+            margin: 0 0 12px !important;
+            padding: 0 !important;
+            line-height: 1.28 !important;
+          }
+          .dw-sanctuary-body {
+            font-size: 14.5px;
+            color: var(--dw-muted);
+            margin: 0 0 14px;
+            max-width: 60ch;
+            line-height: 1.6;
+          }
+          .dw-sanctuary-actions {
+            margin-top: 24px;
+            display: flex;
+            gap: 12px;
+            flex-wrap: wrap;
+          }
+          .stApp [data-testid="stMarkdownContainer"] a.dw-sanctuary-cta,
+          a.dw-sanctuary-cta {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            padding: 11px 20px;
+            border-radius: 9px;
+            background: var(--dw-cobalt);
+            color: #FFFFFF !important;
+            font-family: var(--dw-sans);
+            font-weight: 600;
+            font-size: 13.5px;
+            text-decoration: none !important;
+            transition: background-color 0.15s ease;
+          }
+          a.dw-sanctuary-cta:hover {
+            background: #1752C9;
+          }
+          a.dw-sanctuary-cta:focus-visible {
+            outline: 2px solid var(--dw-cobalt);
+            outline-offset: 2px;
+          }
+          .dw-deploy-grid {
+            display: grid;
+            grid-template-columns: repeat(3, minmax(0, 1fr));
+          }
+          .dw-deploy-cell {
+            padding: 22px 24px;
+            border-left: 1px solid var(--dw-line);
+          }
+          .dw-deploy-cell:first-child {
+            border-left: none;
+          }
+          .stApp [data-testid="stMarkdownContainer"] .dw-deploy-title,
+          .dw-deploy-title {
+            font-family: var(--dw-sans) !important;
+            font-size: 14.5px !important;
+            font-weight: 600 !important;
+            color: var(--dw-ink) !important;
+            margin: 0 0 8px !important;
+            padding: 0 !important;
+            line-height: 1.35 !important;
+          }
+          .dw-deploy-copy {
+            font-size: 13px;
+            color: var(--dw-muted);
+            margin: 0 0 10px;
+            line-height: 1.55;
+          }
+          .dw-deploy-cmd {
+            background: var(--dw-well);
+            border: 1px solid var(--dw-hairline);
+            border-radius: 7px;
+            padding: 8px 11px;
+            font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+            font-size: 12px;
+            color: var(--dw-ink);
+            line-height: 1.5;
+            overflow-x: auto;
+          }
+          .stApp [data-testid="stMarkdownContainer"] .dw-section-heading,
+          .dw-section-heading {
+            font-family: var(--dw-sans) !important;
+            font-size: 16px !important;
+            font-weight: 600 !important;
+            letter-spacing: -0.01em !important;
+            color: var(--dw-ink) !important;
+            margin: 12px 0 8px !important;
+            padding: 0 !important;
+          }
+          .dw-section-lead {
+            font-size: 13.5px;
+            color: var(--dw-muted);
+            margin: 0 0 16px;
+            max-width: 66ch;
+            line-height: 1.55;
+          }
+          .dw-sim-result {
+            background: var(--dw-surface);
+            border: 1px solid var(--dw-line);
+            border-radius: 12px;
+            padding: 18px 22px;
+            margin-top: 12px;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            flex-wrap: wrap;
+            gap: 12px;
+          }
+          @media (max-width: 900px) {
+            .dw-ledger {
+              grid-template-columns: repeat(2, minmax(0, 1fr));
+            }
+            .dw-ledger-cell {
+              border-bottom: 1px solid var(--dw-hairline);
+              padding-left: 20px !important;
+            }
+            .dw-ledger-cell:last-child {
+              grid-column: 1 / -1;
+              border-left: none;
+              border-bottom: none;
+            }
+            .dw-analytics-sheet,
+            .dw-deploy-grid {
+              grid-template-columns: 1fr;
+            }
+            .dw-panel-right,
+            .dw-deploy-cell {
+              border-left: none;
+              border-top: 1px solid var(--dw-line);
+            }
+            .dw-deploy-cell:first-child {
+              border-top: none;
+            }
+            .dw-chrono-grid {
+              grid-template-columns: 1fr;
+              gap: 12px;
+            }
+            .dw-chrono-sep {
+              display: none;
+            }
+          }
+          @media (max-width: 560px) {
+            .dw-ledger {
+              grid-template-columns: 1fr;
+            }
+            .dw-ledger-cell {
+              border-left: none;
+            }
+            .dw-hourly-grid {
+              gap: 3px;
+            }
+            .dw-hr-col.minor .dw-hr-lbl {
+              visibility: hidden;
+            }
+          }
+          @media (prefers-reduced-motion: reduce) {
+            * {
+              animation: none !important;
+              transition: none !important;
+            }
+          }
+        </style>
+        """
+    )
+
+
+def style_daylight_figure(
+    fig: go.Figure,
+    height: int = 280,
+    title_text: str | None = None,
+    margin_right: int = 18,
+) -> go.Figure:
+    """Apply clean Be Vietnam Pro typography and matte porcelain planes to Plotly figures."""
+    layout_kwargs: dict[str, Any] = dict(
+        height=height,
+        paper_bgcolor="rgba(255,255,255,1)",
+        plot_bgcolor="rgba(255,255,255,1)",
+        font=dict(
+            family="Be Vietnam Pro, -apple-system, BlinkMacSystemFont, sans-serif",
+            color="#0E1E2E",
+            size=12,
+        ),
+        margin=dict(t=46, b=18, l=18, r=margin_right),
+    )
+    if title_text is not None:
+        layout_kwargs["title"] = dict(
+            text=title_text,
+            x=0.01,
+            font=dict(
+                family="Be Vietnam Pro, -apple-system, BlinkMacSystemFont, sans-serif",
+                color="#0E1E2E",
+                size=15,
+            ),
+        )
+    fig.update_layout(**layout_kwargs)
+    return fig
 
 
 def live_fragment(run_every_sec: int = 2) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
@@ -79,16 +914,7 @@ def live_fragment(run_every_sec: int = 2) -> Callable[[Callable[..., Any]], Call
 
 
 def resolve_server_openai_key() -> str:
-    env_key = os.getenv("OPENAI_API_KEY", "").strip()
-    if env_key:
-        return env_key
-    try:
-        secret_val = str(st.secrets.get("OPENAI_API_KEY", "")).strip()
-        if secret_val:
-            return secret_val
-    except Exception:
-        pass
-    return ""
+    return resolve_config_value("OPENAI_API_KEY", "")
 
 
 def fmt_duration(seconds: float) -> str:
@@ -98,7 +924,7 @@ def fmt_duration(seconds: float) -> str:
     mins, rem_s = divmod(sec, 60)
     hrs, rem_m = divmod(mins, 60)
     if hrs > 0:
-        return f"{hrs}h {rem_m:02d}m {rem_s:02d}s"
+        return f"{hrs}h {rem_m:02d}m"
     return f"{mins}m {rem_s:02d}s"
 
 
@@ -109,6 +935,94 @@ def fmt_clock_hms(seconds: float) -> str:
     return f"{hrs:02d}:{mins:02d}:{rem_s:02d}"
 
 
+def build_16_blocks_html(focus_sec: float, goal_hours: float) -> str:
+    block_sec = max(60.0, (goal_hours * 3600.0) / 16.0)
+    cells: list[str] = []
+    for idx in range(16):
+        rem = max(0.0, focus_sec - idx * block_sec)
+        pct = min(100.0, (rem / block_sec) * 100.0)
+        cells.append(
+            f'<div class="dw-block-cell"><div class="dw-block-fill" style="width:{pct:.0f}%;"></div></div>'
+        )
+    return "".join(cells)
+
+
+def build_24h_rhythm_and_spectrum_html(today: dict[str, Any]) -> str:
+    now_hr = datetime.now(ZoneInfo(DEFAULT_TIMEZONE)).hour
+    bucket_map = {int(b.get("hour", 0)): b for b in (today.get("hourly_buckets") or [])}
+    cols_html: list[str] = []
+    for hr in range(24):
+        b = bucket_map.get(hr, {})
+        f_min = float(b.get("focus_min") or 0.0)
+        n_min = float(b.get("neutral_min") or 0.0)
+        d_min = float(b.get("distracting_min") or 0.0)
+        f_pct = min(100.0, (f_min / 60.0) * 100.0)
+        n_pct = min(100.0 - f_pct, (n_min / 60.0) * 100.0)
+        d_pct = min(100.0 - f_pct - n_pct, (d_min / 60.0) * 100.0)
+        is_tick = (hr % 3 == 0 or hr == 23) and abs(hr - now_hr) > 1
+        show_lbl = (hr == now_hr) or is_tick
+        is_minor = hr != now_hr and (hr % 6 != 0)
+        cls_parts = ["dw-hr-col"]
+        if hr == now_hr:
+            cls_parts.append("now")
+        elif is_minor:
+            cls_parts.append("minor")
+        cls = " ".join(cls_parts)
+        lbl = f"{hr:02d}h" if show_lbl else "&nbsp;"
+        tip = html.escape(f"{hr:02d}:00: Tập trung {f_min:.0f}p, Xao nhãng {d_min:.0f}p")
+        cols_html.append(
+            f'<div class="{cls}" title="{tip}">'
+            f'<div class="dw-hr-well">'
+            f'<div style="height:{f_pct:.1f}%;background:#1D63ED;width:100%;"></div>'
+            f'<div style="height:{n_pct:.1f}%;background:#94A3B8;width:100%;"></div>'
+            f'<div style="height:{d_pct:.1f}%;background:#D92D4B;width:100%;"></div>'
+            f"</div>"
+            f'<span class="dw-hr-lbl">{lbl}</span>'
+            f"</div>"
+        )
+
+    fl = today.get("five_level_breakdown") or {}
+    total_sec = max(1.0, float(today.get("total_active_sec") or 0.0))
+    levels = [
+        ("Tập trung sâu", float(fl.get("level_plus_2_sec") or 0.0), "#1D63ED"),
+        ("Hiệu quả", float(fl.get("level_plus_1_sec") or 0.0), "#138A63"),
+        ("Trung tính", float(fl.get("level_0_sec") or 0.0), "#94A3B8"),
+        ("Trò chuyện & tin tức", float(fl.get("level_minus_1_sec") or 0.0), "#C97A16"),
+        ("Giải trí & mạng xã hội", float(fl.get("level_minus_2_sec") or 0.0), "#D92D4B"),
+    ]
+    spec_rows: list[str] = []
+    for lbl, sec, col in levels:
+        pct = min(100.0, (sec / total_sec) * 100.0) if float(today.get("total_active_sec") or 0.0) > 0 else 0.0
+        spec_rows.append(
+            f"<div>"
+            f'<div class="dw-spec-head"><span>{lbl}</span><span>{fmt_duration(sec)} ({pct:.0f}%)</span></div>'
+            f'<div class="dw-spec-track"><div class="dw-spec-fill" style="width:{pct:.1f}%;background:{col};"></div></div>'
+            f"</div>"
+        )
+
+    return f"""
+    <div class="dw-analytics-sheet">
+      <div class="dw-panel-left">
+        <div class="dw-panel-head">
+          <h3 class="dw-panel-title">Nhịp hoạt động 24 giờ hôm nay</h3>
+          <div class="dw-legend">
+            <span class="dw-leg-item"><span class="dw-leg-dot" style="background:#1D63ED;"></span>Tập trung</span>
+            <span class="dw-leg-item"><span class="dw-leg-dot" style="background:#94A3B8;"></span>Trung tính</span>
+            <span class="dw-leg-item"><span class="dw-leg-dot" style="background:#D92D4B;"></span>Xao nhãng</span>
+          </div>
+        </div>
+        <div class="dw-hourly-grid">{"".join(cols_html)}</div>
+      </div>
+      <div class="dw-panel-right">
+        <div class="dw-panel-head">
+          <h3 class="dw-panel-title">Phân bổ 5 mức nhận thức</h3>
+        </div>
+        <div class="dw-spec-list">{"".join(spec_rows)}</div>
+      </div>
+    </div>
+    """
+
+
 def init_state() -> None:
     if "web_events" not in st.session_state:
         st.session_state["web_events"] = []
@@ -116,17 +1030,28 @@ def init_state() -> None:
         st.session_state["last_ai_insight"] = None
 
 
+def _set_backend_error(kind: str) -> None:
+    try:
+        st.session_state["last_backend_error"] = kind
+    except Exception:
+        pass
+
+
 def fetch_live_status(backend_url: str, goal_hours: float) -> dict[str, Any] | None:
     try:
-        resp = requests.get(
+        resp = _http.get(
             f"{backend_url}/api/v1/live/status",
             params={"user_id": "local_user", "goal_hours": goal_hours},
-            timeout=1.8,
+            timeout=4.0,
         )
         if resp.ok:
+            _set_backend_error("")
             return resp.json()
+        _set_backend_error("unauthorized" if resp.status_code == 401 else f"http_{resp.status_code}")
+    except requests.Timeout:
+        _set_backend_error("timeout")
     except requests.RequestException:
-        pass
+        _set_backend_error("unreachable")
     return None
 
 
@@ -138,18 +1063,20 @@ def trigger_focustime(backend_url: str, start: bool, minutes: int = 30, block_le
         else {"user_id": "local_user"}
     )
     try:
-        requests.post(f"{backend_url}{path}", json=payload, timeout=2.0)
+        resp = _http.post(f"{backend_url}{path}", json=payload, timeout=4.0)
+        if resp.status_code == 401:
+            st.error("Sai hoặc thiếu mã LIFE_API_KEY để điều khiển Khiên Hyper Focus.")
     except requests.RequestException:
-        st.error("Không kết nối được FastAPI Backend để bật/tắt FocusTime.")
+        st.error("Không kết nối được máy chủ FastAPI để cập nhật Khiên Hyper Focus.")
 
 
 def trigger_macos_permissions(backend_url: str) -> bool:
     """Trigger `LifeAnalytics.app` to pop official macOS Accessibility & Automation dialogs."""
     try:
-        resp = requests.post(
+        resp = _http.post(
             f"{backend_url}/api/v1/macos/request-permissions",
             json={"user_id": "local_user", "open_settings_immediately": True},
-            timeout=2.5,
+            timeout=4.0,
         )
         return resp.ok
     except requests.RequestException:
@@ -157,12 +1084,12 @@ def trigger_macos_permissions(backend_url: str) -> bool:
 
 
 def refresh_live_ai_nudge(backend_url: str, goal_hours: float, api_key: str = "") -> bool:
-    """Force an immediate synchronous refresh of the live AI Smart Suggest card."""
+    """Force an immediate synchronous refresh of the live context note."""
     headers: dict[str, str] = {}
     if api_key:
         headers["X-OpenAI-Api-Key"] = api_key
     try:
-        resp = requests.post(
+        resp = _http.post(
             f"{backend_url}/api/v1/ai/refresh-live-suggestion",
             json={"user_id": "local_user", "goal_hours": goal_hours},
             headers=headers,
@@ -173,34 +1100,83 @@ def refresh_live_ai_nudge(backend_url: str, goal_hours: float, api_key: str = ""
         return False
 
 
-def render_focustime_shield_banner_if_redirected() -> None:
-    """Show full-width Hyper-Focus Shield screen when native AppleScript / Extension redirects Facebook/MXH."""
+def render_focustime_shield_banner_if_redirected(backend_url: str, goal_hours: float = 4.0) -> bool:
+    """Render dedicated full-page Daylight Shield Gate when redirected via `?focustime_blocked=1`."""
     try:
         qp = st.query_params
-        if str(qp.get("focustime_blocked", "")) == "1":
-            dom = sanitize_text(str(qp.get("domain", "facebook.com")))
-            st.markdown(
-                f"""
-                <div style="background:linear-gradient(135deg,#450a0a 0%,#0f172a 100%);
-                            border:2px solid #ef4444;border-radius:18px;padding:28px 24px;
-                            text-align:center;margin-bottom:20px;box-shadow:0 16px 40px rgba(239,68,68,0.28);">
-                  <div style="font-size:46px;">🛡️</div>
-                  <div style="font-size:24px;font-weight:900;color:#fca5a5;margin-top:6px;">
-                    HYPER FOCUS ĐANG BẬT — ĐÃ CHẶN CỨNG <code>{dom}</code>!
-                  </div>
-                  <div style="font-size:15px;color:#e2e8f0;margin-top:10px;">
-                    LifeAnalytics đã tự động thu hồi tab xao nhãng để bảo vệ chu kỳ Deep Work của bạn.
-                    Hãy quay lại cửa sổ IDE hoặc tài liệu học tập ngay nhé!
-                  </div>
+        if str(qp.get("focustime_blocked", "")) != "1":
+            return False
+
+        dom = html.escape(sanitize_text(str(qp.get("domain", "facebook.com"))))
+        status = fetch_live_status(backend_url, goal_hours)
+        ft = (status or {}).get("focustime") or {}
+        today = (status or {}).get("today") or {}
+
+        rem_sec = float(ft.get("remaining_sec") or 0)
+        rem_tag = (
+            f"Còn lại {fmt_clock_hms(rem_sec)[3:] if rem_sec < 3600 else fmt_clock_hms(rem_sec)}"
+            if rem_sec > 0
+            else "Phiên bảo vệ đang hoạt động"
+        )
+        blocked_cnt = max(1, int(ft.get("blocked_attempts") or 1))
+        focus_done = fmt_duration(float(today.get("focus_work_sec") or 0.0))
+
+        render_html(
+            f"""
+            <style>
+              section[data-testid="stSidebar"] {{ display: none !important; }}
+            </style>
+            <div class="dw-sanctuary-wrap">
+              <div class="dw-sanctuary-shield">
+                <div class="dw-sanctuary-pills">
+                  <span class="dw-sanctuary-tag">Hyper Focus đang bật</span>
+                  <span class="dw-sanctuary-tag mint">{rem_tag}</span>
+                  <span class="dw-sanctuary-tag slate">Đã giữ nhịp {blocked_cnt} lần</span>
                 </div>
-                """,
-                unsafe_allow_html=True,
-            )
-            if st.button("🚀 Đã Hiểu — Quay Lại Bảng Điều Khiển Tập Trung", type="primary", use_container_width=True):
-                st.query_params.clear()
-                st.rerun()
+                <h1 class="dw-sanctuary-title">Đã giữ nhịp làm việc sâu trước {dom}</h1>
+                <p class="dw-sanctuary-body">
+                  Mỗi lần chuyển sang trang giải trí khiến não bộ cần trung bình 23 phút để lấy lại độ sâu tập trung.
+                  Tab gây xao nhãng vừa được chuyển hướng tự động để bảo vệ phiên làm việc hiện tại.
+                </p>
+                <p class="dw-sanctuary-body" style="margin-bottom:0;">
+                  Tiến độ hôm nay: <strong>{focus_done} / {goal_hours:.1f}h</strong>.
+                  Hãy đóng tab này để quay về trình soạn thảo mã hoặc tài liệu học tập.
+                </p>
+                <div class="dw-sanctuary-actions">
+                  <a class="dw-sanctuary-cta" href="/" target="_self">Quay lại bảng điều khiển</a>
+                </div>
+              </div>
+            </div>
+            """
+        )
+        return True
     except Exception:
-        pass
+        return False
+
+
+def render_studio_masthead(daily_goal_hours: float, ft_block_level: int) -> None:
+    now_loc = datetime.now(ZoneInfo(DEFAULT_TIMEZONE))
+    date_str = f"{WEEKDAY_VI.get(now_loc.weekday(), 'Hôm nay')}, {now_loc.strftime('%d/%m')}"
+    shield_mode = "Chặn mạng xã hội" if ft_block_level == 1 else "Chặn cả tin nhắn"
+    render_html(
+        f"""
+        <div class="dw-topbar">
+          <div class="dw-brand-cluster">
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <circle cx="12" cy="12" r="9.5" stroke="#0E1E2E" stroke-width="1.8" />
+              <circle cx="12" cy="12" r="3.5" fill="#1D63ED" />
+            </svg>
+            <h1 class="dw-title">LifeAnalytics</h1>
+            <span class="dw-date-sep" aria-hidden="true"></span>
+            <span class="dw-date-lbl">{date_str}</span>
+          </div>
+          <div class="dw-meta-pills">
+            <span class="dw-pill">Mục tiêu <strong>{daily_goal_hours:.1f}h</strong></span>
+            <span class="dw-pill">Khiên <strong>{shield_mode}</strong></span>
+          </div>
+        </div>
+        """
+    )
 
 
 def render_rescuetime_live_tab(
@@ -213,15 +1189,63 @@ def render_rescuetime_live_tab(
     def _live_panel() -> None:
         status = fetch_live_status(backend_url, daily_goal_hours)
         if status is None:
-            st.warning(
-                "⚡ **Chưa kết nối tới FastAPI Live Heartbeat Server (`http://127.0.0.1:8000`):** "
-                "Khởi chạy Backend cùng ứng dụng Menu Bar gốc `LifeAnalytics.app` (hoặc `desktop_agent`):"
-            )
-            st.code(
-                "PYTHONPATH=. uvicorn backend.app.main:app --host 127.0.0.1 --port 8000\n"
-                "open macos_app/dist/LifeAnalytics.app   # Hoặc: PYTHONPATH=. python3 -m desktop_agent.rescuetime_agent",
-                language="bash",
-            )
+            last_err = str(st.session_state.get("last_backend_error", ""))
+            safe_url = html.escape(backend_url)
+            is_local = ("127.0.0.1" in backend_url) or ("localhost" in backend_url)
+            if last_err == "unauthorized":
+                render_html(
+                    f"""
+                    <div class="dw-calm-notice">
+                      <h3>Máy chủ từ chối kết nối (401 — Sai hoặc thiếu LIFE_API_KEY)</h3>
+                      <p>
+                        Backend tại <code>{safe_url}</code> yêu cầu mã <code>LIFE_API_KEY</code>.
+                        Hãy dán đúng mã từ Render vào mục <strong>Secrets</strong> của Streamlit Cloud hoặc ô
+                        <strong>Mã truy cập Backend</strong> ở thanh bên trái.
+                      </p>
+                    </div>
+                    """
+                )
+            elif not is_local:
+                render_html(
+                    f"""
+                    <div class="dw-calm-notice">
+                      <h3>Đang chờ máy chủ backend tại {safe_url}</h3>
+                      <p>
+                        Nếu bạn đang dùng gói <strong>Render Free</strong>, máy chủ tự ngủ sau ~15 phút không có truy cập
+                        và lần đánh thức đầu tiên mất khoảng <strong>30–50 giây</strong>.
+                      </p>
+                    </div>
+                    """
+                )
+                if st.button("Đánh thức máy chủ Render ngay (chờ tối đa 55 giây)", use_container_width=False):
+                    with st.spinner("Đang đánh thức máy chủ Render..."):
+                        try:
+                            r_health = _http.get(f"{backend_url}/health", timeout=55.0)
+                            if r_health.ok:
+                                st.success("Máy chủ đã thức dậy! Đang tải lại số liệu...")
+                                st.rerun()
+                            else:
+                                st.warning(f"Máy chủ phản hồi mã HTTP {r_health.status_code}.")
+                        except requests.RequestException as exc:
+                            st.error(f"Chưa kết nối được tới {backend_url}: {exc}")
+            else:
+                render_html(
+                    f"""
+                    <div class="dw-calm-notice">
+                      <h3>Chưa kết nối máy chủ nhịp tim ({safe_url})</h3>
+                      <p>
+                        Nếu chạy trên máy Mac, hãy bật dịch vụ FastAPI và mở <strong>LifeAnalytics.app</strong>.
+                        Nếu đang xem bản web trên <strong>Streamlit Cloud</strong>, hãy cài biến <code>BACKEND_URL</code>
+                        trong Secrets (hoặc thanh bên trái) trỏ tới địa chỉ Backend trên Render.
+                      </p>
+                    </div>
+                    """
+                )
+                st.code(
+                    "PYTHONPATH=. uvicorn backend.app.main:app --host 127.0.0.1 --port 8000\n"
+                    "open macos_app/dist/LifeAnalytics.app",
+                    language="bash",
+                )
             return
 
         cur = status["current_activity"]
@@ -230,231 +1254,233 @@ def render_rescuetime_live_tab(
         perms = status.get("permissions") or {}
         nudge = status.get("live_ai_suggestion") or {}
 
+        goal_sec = max(1.0, daily_goal_hours * 3600.0)
+        focus_sec = float(today["focus_work_sec"])
+        prog_pct = min(100.0, (focus_sec / goal_sec) * 100.0)
+        raw_pace = str(today.get("goal_pace_message", "On pace"))
+        pace_msg = html.escape(vi_pace(raw_pace))
+        blocks_html = build_16_blocks_html(focus_sec, daily_goal_hours)
+        block_min = int(round((daily_goal_hours * 60.0) / 16.0))
+
+        total_act_sec = float(today.get("total_active_sec") or 0.0)
+        pulse_num = float(today["productivity_pulse"])
+        pulse_val = f"{pulse_num:.0f} / 100"
+        pulse_band = html.escape(vi_pulse_band(today["pulse_band"]))
+        pulse_note_cls = (
+            "dw-ledger-note neutral"
+            if total_act_sec <= 0
+            else (
+                "dw-ledger-note"
+                if pulse_num >= 60.0
+                else ("dw-ledger-note neutral" if pulse_num >= 45.0 else "dw-ledger-note warn")
+            )
+        )
+        pace_note_cls = (
+            "dw-ledger-note neutral"
+            if total_act_sec <= 0
+            else ("dw-ledger-note warn" if "tight" in raw_pace.lower() else "dw-ledger-note")
+        )
+        focus_dur = fmt_duration(focus_sec)
+        dist_shifts = f"{today.get('distraction_shifts_per_hour', 0.0):.1f}/h"
+        sess_done = f"{today.get('focus_sessions_completed', 0)} phiên hoàn tất"
+        comm_shifts = f"{today.get('comm_shifts_per_hour', 0.0):.1f}/h"
+        ctx_switches = f"{today['context_switches']} lần chuyển cửa sổ"
+        dist_dur = fmt_duration(today["distracting_sec"])
+        f_score = f"Điểm tập trung {today['focus_score']:.1f}"
+
         if cur["is_tracking"]:
             lvl = int(cur["productivity_level"])
-            badge_bg = BADGE_HEX.get(lvl, "#475569")
-            state_icon = "💤 ĐANG NGHỈ (IDLE)" if cur["is_idle"] else "🔴 LIVE NOW"
-            app_disp = cur["app_name"] or "Desktop"
-            ctx_disp = f"{cur['domain']} — {cur['title']}" if cur["domain"] else cur["title"]
+            is_idle_now = bool(cur["is_idle"])
+            _, pill_bg, pill_fg = (
+                ("#64748B", "#EEF4FA", "#334155")
+                if is_idle_now
+                else LEVEL_ACCENT.get(lvl, ("#64748B", "#EEF4FA", "#334155"))
+            )
+            dot_cls = "dw-live-dot idle" if is_idle_now else "dw-live-dot"
+            src_label = html.escape(vi_source(cur.get("source")))
+            state_txt = (
+                f"Đang nghỉ ({cur['idle_seconds']}s không thao tác)"
+                if is_idle_now
+                else f"Trực tiếp 2s từ {src_label}"
+            )
+            app_disp = html.escape(str(cur["app_name"] or "Màn hình chính macOS"))
+            raw_ctx = f"{cur['domain']} ({cur['title']})" if cur["domain"] else str(cur["title"] or "Đang mở cửa sổ làm việc")
+            ctx_disp = html.escape(raw_ctx[:115])
+            cat_vi = vi_category(cur.get("category"))
+            badge_txt = "Đang nghỉ" if is_idle_now else html.escape(cat_vi)
             streak_hms = fmt_clock_hms(float(cur["streak_sec"]))
-            st.markdown(
-                f"""
-                <div style="background:linear-gradient(90deg,#0f172a,#1e293b);border:1px solid #334155;
-                            border-radius:14px;padding:16px 20px;margin-bottom:12px;
-                            display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;">
-                  <div>
-                    <div style="font-size:12px;color:#94a3b8;font-weight:700;">
-                      {state_icon} · Nguồn: <code>{cur['source']}</code> · Idle phần cứng: {cur['idle_seconds']}s
-                    </div>
-                    <div style="font-size:20px;font-weight:800;color:#f8fafc;margin-top:4px;">
-                      🖥️ {app_disp} <span style="color:#38bdf8;font-weight:600;">· {ctx_disp[:85]}</span>
-                    </div>
+        else:
+            dot_cls = "dw-live-dot idle"
+            state_txt = "Máy chủ sẵn sàng, đang chờ tín hiệu thiết bị"
+            app_disp = "Sẵn sàng bắt đầu chu kỳ làm việc sâu"
+            ctx_disp = "Mở LifeAnalytics trên thanh Menu Bar macOS hoặc bật tiện ích trình duyệt để tự động ghi nhận."
+            pill_bg, pill_fg = "#EEF4FA", "#334155"
+            badge_txt = "Chờ tín hiệu"
+            streak_hms = "00:00:00"
+
+        render_html(
+            f"""
+            <div class="dw-sheet">
+              <div class="dw-hero-body">
+                <div class="dw-stream-head">
+                  <div class="dw-live-status">
+                    <span class="{dot_cls}"></span>
+                    <span>{state_txt}</span>
                   </div>
-                  <div style="display:flex;align-items:center;gap:12px;">
-                    <span style="background:{badge_bg};color:#fff;padding:6px 12px;border-radius:999px;font-weight:700;font-size:13px;">
-                      {cur['level_label']} · {cur['category']}
-                    </span>
-                    <span style="font-family:monospace;font-size:22px;font-weight:800;color:#fbbf24;">
-                      ⏱ {streak_hms}
-                    </span>
+                  <span class="dw-badge" style="background:{pill_bg};color:{pill_fg};">{badge_txt}</span>
+                </div>
+                <div class="dw-chrono-grid">
+                  <div>
+                    <div class="dw-streak">{streak_hms}</div>
+                    <div class="dw-streak-sub">Chuỗi phiên hiện tại</div>
+                  </div>
+                  <div class="dw-chrono-sep" aria-hidden="true"></div>
+                  <div>
+                    <h2 class="dw-horizon-app">{app_disp}</h2>
+                    <p class="dw-horizon-ctx">{ctx_disp}</p>
                   </div>
                 </div>
-                """,
-                unsafe_allow_html=True,
-            )
-        else:
-            st.info(
-                "📡 Backend đang chạy (`🟢 Online`), đang chờ nhịp tim đầu tiên từ "
-                "`LifeAnalytics.app` (Menu Bar), `desktop_agent`, hoặc **Chrome Extension**..."
-            )
+                <div class="dw-blocks-strip">
+                  <div class="dw-goal-head">
+                    <span>16 nhịp {block_min} phút trong mục tiêu ngày</span>
+                    <strong>{focus_dur} / {daily_goal_hours:.1f}h ({prog_pct:.0f}% - {pace_msg})</strong>
+                  </div>
+                  <div class="dw-block-grid">{blocks_html}</div>
+                </div>
+              </div>
+              <div class="dw-ledger" role="region" aria-label="Chỉ số hiệu suất hôm nay">
+                <div class="dw-ledger-cell">
+                  <div class="dw-ledger-label">Chỉ số nhịp hiệu suất</div>
+                  <div class="dw-ledger-value">{pulse_val}</div>
+                  <div class="{pulse_note_cls}">{pulse_band}</div>
+                </div>
+                <div class="dw-ledger-cell">
+                  <div class="dw-ledger-label">Giờ tập trung sâu</div>
+                  <div class="dw-ledger-value">{focus_dur}</div>
+                  <div class="{pace_note_cls}">{pace_msg}</div>
+                </div>
+                <div class="dw-ledger-cell">
+                  <div class="dw-ledger-label">Rời mạch mỗi giờ</div>
+                  <div class="dw-ledger-value">{dist_shifts}</div>
+                  <div class="dw-ledger-note neutral">{sess_done}</div>
+                </div>
+                <div class="dw-ledger-cell">
+                  <div class="dw-ledger-label">Chuyển sang trò chuyện</div>
+                  <div class="dw-ledger-value">{comm_shifts}</div>
+                  <div class="dw-ledger-note neutral">{ctx_switches}</div>
+                </div>
+                <div class="dw-ledger-cell">
+                  <div class="dw-ledger-label">Thời gian xao nhãng</div>
+                  <div class="dw-ledger-value">{dist_dur}</div>
+                  <div class="dw-ledger-note neutral">{f_score}</div>
+                </div>
+              </div>
+            </div>
+            """
+        )
 
-        # PROMINENT PROACTIVE REAL-TIME AI SMART SUGGEST CARD (Auto-updates on Tab 1!)
-        if nudge:
-            ai_prov = str(nudge.get("provider") or "rule_fallback")
-            ai_head = sanitize_text(str(nudge.get("headline") or "🤖 AI Coach đang phân tích hoạt động..."))
-            ai_body = sanitize_text(str(nudge.get("suggestion") or ""))
-            rec_act = str(nudge.get("recommended_action") or "keep_going")
-
-            ai_c1, ai_c2 = st.columns([2.5, 1.0])
-            with ai_c1:
-                st.markdown(
+        # Quiet Context Note & Single Primary Action Row
+        act_left, act_right = st.columns([2.25, 1.0])
+        with act_left:
+            if nudge:
+                ai_prov = html.escape(vi_provider(nudge.get("provider")))
+                ai_head = html.escape(
+                    sanitize_text(str(nudge.get("headline") or "Ghi chú nhịp làm việc hiện tại"))
+                )
+                ai_body = html.escape(sanitize_text(str(nudge.get("suggestion") or "")))
+                render_html(
                     f"""
-                    <div style="background:linear-gradient(135deg,#0c4a6e 0%,#1e1b4b 100%);
-                                border:1px solid #38bdf8;border-radius:14px;padding:14px 18px;margin-bottom:12px;">
-                      <div style="font-size:11px;color:#7dd3fc;font-weight:700;text-transform:uppercase;letter-spacing:0.4px;">
-                        🤖 AI Smart Suggest · Tự động theo thời gian thực · <code>{ai_prov}</code>
-                      </div>
-                      <div style="font-size:16px;font-weight:800;color:#f8fafc;margin-top:4px;">
-                        {ai_head}
-                      </div>
-                      <div style="font-size:13.5px;color:#e2e8f0;margin-top:5px;line-height:1.5;">
-                        {ai_body}
-                      </div>
+                    <div class="dw-note">
+                      <div class="dw-note-meta">{ai_prov}</div>
+                      <h3 class="dw-note-title">{ai_head}</h3>
+                      <p class="dw-note-body">{ai_body}</p>
                     </div>
-                    """,
-                    unsafe_allow_html=True,
+                    """
                 )
-            with ai_c2:
-                if rec_act == "start_focustime" and not ft["is_active"]:
-                    if st.button(
-                        "⚡ Làm theo AI: Bật FocusTime 25m",
-                        type="primary",
-                        use_container_width=True,
-                    ):
-                        trigger_focustime(backend_url, start=True, minutes=25, block_level=ft_block_level)
-                        st.rerun()
-                if st.button("🔄 Gợi ý mới từ AI", use_container_width=True):
-                    refresh_live_ai_nudge(backend_url, daily_goal_hours, effective_api_key)
-                    st.rerun()
-
-        # 1-Click macOS Accessibility & Browser URL Automation Permission Bar
-        ax_val = perms.get("ax_trusted")
-        auto_val = str(perms.get("automation_status") or "unknown")
-        ax_badge = "🟢 Đã bật" if ax_val is True else ("🟠 Cần bật" if ax_val is False else "⚪ Đang dò")
-        auto_ok = auto_val in {"granted", "granted_or_idle"}
-        auto_badge = (
-            "🟢 Đã bật"
-            if auto_ok
-            else ("🔴 Bị tắt trong Cài đặt" if auto_val == "denied" else "🟠 Cần bấm Allow")
-        )
-        needs_perm_attention = (ax_val is False) or (not auto_ok and auto_val != "unknown")
-
-        with st.expander(
-            f"🔐 Trạng Thái Quyền macOS (Accessibility: {ax_badge} · Browser URL Automation: {auto_badge})",
-            expanded=needs_perm_attention,
-        ):
-            p_col1, p_col2 = st.columns([1.8, 1.2])
-            with p_col1:
-                st.markdown(
-                    f"- **Đọc tiêu đề cửa sổ (`Accessibility`):** **{ax_badge}**\n"
-                    f"- **Đọc URL Tab Chrome / Safari / Arc (`Automation`):** **{auto_badge}** (`{auto_val}`)\n"
-                    "- *Mẹo:* Khi chưa bật Automation, `LifeAnalytics.app` vẫn tự động suy luận tên trang từ tiêu đề cửa sổ `AXTitle`!"
-                )
-            with p_col2:
-                if st.button(
-                    "🔓 Bấm Cấp Quyền Tự Động (Mở Hộp Thoại Allow & Cài Đặt macOS)",
-                    type="primary" if needs_perm_attention else "secondary",
-                    use_container_width=True,
-                ):
-                    if trigger_macos_permissions(backend_url):
-                        st.toast(
-                            "Đã gửi lệnh tới LifeAnalytics.app! Hãy bấm 'Allow / Cho phép' hoặc bật công tắc trong System Settings vừa mở.",
-                            icon="🔓",
-                        )
-                    else:
-                        st.error("Không gửi được yêu cầu tới Backend.")
-
-        k1, k2, k3, k4, k5 = st.columns(5)
-        k1.metric(
-            "Productivity Pulse",
-            f"{today['productivity_pulse']:.0f} / 100",
-            delta=today["pulse_band"],
-        )
-        k2.metric(
-            "Focus Work (+2 & +1)",
-            fmt_duration(today["focus_work_sec"]),
-            delta=today.get("goal_pace_message", "On pace"),
-        )
-        k3.metric(
-            "Distraction Shifts / hr",
-            f"{today.get('distraction_shifts_per_hour', 0.0):.1f}/hr",
-            delta=f"{today.get('focus_sessions_completed', 0)} Focus Sessions",
-        )
-        k4.metric(
-            "Comm Shifts / hr",
-            f"{today.get('comm_shifts_per_hour', 0.0):.1f}/hr",
-            delta=f"{today['context_switches']} tổng chuyển đổi",
-        )
-        k5.metric(
-            "Thời Gian Xao Nhãng",
-            fmt_duration(today["distracting_sec"]),
-            delta=f"Focus Score: {today['focus_score']:.1f}",
-        )
-
-        goal_sec = max(1.0, daily_goal_hours * 3600.0)
-        prog_ratio = min(1.0, float(today["focus_work_sec"]) / goal_sec)
-        prog_col, ft_col = st.columns([2.2, 1.0])
-        with prog_col:
-            st.progress(
-                prog_ratio,
-                text=(
-                    f"🎯 Tiến độ Focus Work: **{fmt_duration(today['focus_work_sec'])}** / "
-                    f"**{daily_goal_hours:.1f}h** ({prog_ratio * 100:.1f}% · **{today.get('goal_pace_message', 'On pace')}** — cập nhật mỗi 2 giây!)"
-                ),
-            )
-        with ft_col:
+        with act_right:
             blocked_cnt = int(ft.get("blocked_attempts", 0))
             if ft["is_active"]:
-                if st.button(
-                    f"⏹ Dừng Hyper Focus L{ft.get('block_level', 1)} ({fmt_duration(ft['remaining_sec'])} · Đã chặn {blocked_cnt})",
-                    type="primary",
-                    use_container_width=True,
-                ):
+                stop_lbl = (
+                    f"Dừng Hyper Focus ({fmt_duration(ft['remaining_sec'])}"
+                    + (f", giữ {blocked_cnt} lần)" if blocked_cnt > 0 else ")")
+                )
+                if st.button(stop_lbl, type="primary", use_container_width=True):
                     trigger_focustime(backend_url, start=False)
                     st.rerun()
             else:
-                lbl = "Facebook, TikTok, MXH" if ft_block_level == 1 else "MXH & Chat/Zalo"
                 if st.button(
-                    f"🛡️ Bật Hyper Focus 30m (Chặn cứng {lbl})",
+                    "Bật Hyper Focus 30 phút",
                     type="primary",
                     use_container_width=True,
                 ):
                     trigger_focustime(backend_url, start=True, minutes=30, block_level=ft_block_level)
                     st.rerun()
 
-        g_col, b_col = st.columns([1.0, 1.45])
-        with g_col:
-            fig_pulse = go.Figure(
-                go.Indicator(
-                    mode="gauge+number",
-                    value=today["productivity_pulse"],
-                    title={"text": f"Productivity Pulse · {today['pulse_band']}"},
-                    gauge={
-                        "axis": {"range": [0, 100]},
-                        "bar": {"color": "#2563EB"},
-                        "steps": [
-                            {"range": [0, 45], "color": "#FEE2E2"},
-                            {"range": [45, 60], "color": "#FEF3C7"},
-                            {"range": [60, 75], "color": "#DBEAFE"},
-                            {"range": [75, 100], "color": "#D1FAE5"},
-                        ],
-                    },
+            rec_act = str(nudge.get("recommended_action") or "keep_going")
+            if rec_act == "start_focustime" and not ft["is_active"]:
+                btn_c1, btn_c2 = st.columns(2)
+                with btn_c1:
+                    if st.button("Phiên 25 phút", use_container_width=True):
+                        trigger_focustime(backend_url, start=True, minutes=25, block_level=ft_block_level)
+                        st.rerun()
+                with btn_c2:
+                    if st.button("Làm mới gợi ý", use_container_width=True):
+                        refresh_live_ai_nudge(backend_url, daily_goal_hours, effective_api_key)
+                        st.rerun()
+            else:
+                if st.button("Làm mới gợi ý", use_container_width=True):
+                    refresh_live_ai_nudge(backend_url, daily_goal_hours, effective_api_key)
+                    st.rerun()
+
+        # Architectural 24-Hour Daylight Rhythm & 5-Level Cognitive Spectrum (Zero-flicker HTML)
+        render_html(build_24h_rhythm_and_spectrum_html(today))
+
+        # macOS Permissions Bar (quietly collapsed when granted)
+        ax_val = perms.get("ax_trusted")
+        auto_val = str(perms.get("automation_status") or "unknown")
+        ax_badge = "Đã cấp quyền" if ax_val is True else ("Cần bật" if ax_val is False else "Đang kiểm tra")
+        auto_ok = auto_val in {"granted", "granted_or_idle"}
+        auto_badge = (
+            "Đã cấp quyền"
+            if auto_ok
+            else ("Đang tắt trong Cài đặt" if auto_val == "denied" else "Cần xác nhận Allow")
+        )
+        needs_perm_attention = (ax_val is False) or (not auto_ok and auto_val != "unknown")
+
+        with st.expander(
+            f"Quyền hệ thống macOS (Cửa sổ: {ax_badge}, Tab trình duyệt: {auto_badge})",
+            expanded=needs_perm_attention,
+        ):
+            p_col1, p_col2 = st.columns([1.85, 1.15])
+            with p_col1:
+                st.markdown(
+                    f"- **Đọc tiêu đề cửa sổ (`Accessibility`):** {ax_badge}\n"
+                    f"- **Đọc địa chỉ tab trình duyệt (`Automation`):** {auto_badge}\n"
+                    "- Khi chưa cấp quyền Automation, ứng dụng tự động suy luận ngữ cảnh qua tiêu đề cửa sổ `AXTitle`."
                 )
-            )
-            fig_pulse.update_layout(height=275, margin=dict(t=40, b=10, l=20, r=20))
-            st.plotly_chart(fig_pulse, use_container_width=True)
+            with p_col2:
+                if st.button(
+                    "Mở hộp thoại cấp quyền macOS",
+                    type="secondary",
+                    use_container_width=True,
+                ):
+                    if trigger_macos_permissions(backend_url):
+                        st.toast(
+                            "Đã gửi yêu cầu tới LifeAnalytics.app. Chọn Allow hoặc bật công tắc trong System Settings.",
+                        )
+                    else:
+                        st.error("Không gửi được yêu cầu tới máy chủ Backend.")
 
-        with b_col:
-            fl = today["five_level_breakdown"]
-            lvl_rows = [
-                {"Mức RescueTime": "+2 Rất Hiệu Quả (Very Productive)", "Phút": round(fl["level_plus_2_sec"] / 60.0, 2)},
-                {"Mức RescueTime": "+1 Hiệu Quả (Productive)", "Phút": round(fl["level_plus_1_sec"] / 60.0, 2)},
-                {"Mức RescueTime": "0 Trung Tính (Neutral)", "Phút": round(fl["level_0_sec"] / 60.0, 2)},
-                {"Mức RescueTime": "-1 Xao Nhãng (Distracting)", "Phút": round(fl["level_minus_1_sec"] / 60.0, 2)},
-                {"Mức RescueTime": "-2 Rất Xao Nhãng (Very Distracting)", "Phút": round(fl["level_minus_2_sec"] / 60.0, 2)},
-            ]
-            fig_lvls = px.bar(
-                pd.DataFrame(lvl_rows),
-                x="Phút",
-                y="Mức RescueTime",
-                orientation="h",
-                color="Mức RescueTime",
-                color_discrete_map=LEVEL_COLORS,
-                title="Phân Bổ 5 Mức Hiệu Suất RescueTime (+2 đến -2)",
-            )
-            fig_lvls.update_layout(height=275, margin=dict(t=40, b=10, l=10, r=10), showlegend=False)
-            st.plotly_chart(fig_lvls, use_container_width=True)
-
-        st.subheader("🏆 Top Ứng Dụng & Trang Web Thực Tế Hôm Nay")
+        st.markdown('<h3 class="dw-section-heading">Nhật ký ứng dụng và trang web hôm nay</h3>', unsafe_allow_html=True)
         top_list = today["top_activities"]
         if top_list:
             top_df = pd.DataFrame(
                 [
                     {
-                        "Ứng dụng / Website": item["name"],
-                        "Nguồn App": item["app_name"],
-                        "Danh mục": item["category"],
-                        "Điểm RescueTime": item["level_label"],
+                        "Ứng dụng / Trang web": item["name"],
+                        "Nguồn ứng dụng": item["app_name"],
+                        "Danh mục": vi_category(item["category"]),
+                        "Mức tập trung": LEVEL_LABELS_VI.get(int(item["productivity_level"]), item["level_label"]),
                         "Thời lượng": fmt_duration(item["duration_sec"]),
                         "Tỷ trọng (%)": item["share_pct"],
                     }
@@ -463,45 +1489,52 @@ def render_rescuetime_live_tab(
             )
             st.dataframe(top_df, use_container_width=True, hide_index=True)
         else:
-            st.caption("Chưa có ứng dụng nào được ghi nhận trong ngày hôm nay.")
+            st.caption("Chưa có hoạt động nào được ghi nhận trong hôm nay.")
 
     _live_panel()
 
-    with st.expander("🚫 Danh Sách Chặn Hyper Focus (Tự động khóa Game macOS, Chess, MXH & Tuỳ chỉnh)"):
+    with st.expander("Danh sách khóa Hyper Focus (Game macOS, mạng xã hội và mục tùy chỉnh)"):
         st.markdown(
-            "- **Khóa tự động 100% Game macOS (`LSApplicationCategoryType`):** Mọi ứng dụng thuộc nhóm `games` / `board-games` / `entertainment` (như **Chess**, **Steam**, **Roblox**, **Minecraft**, **Apple Arcade**, **TV**) đều tự động bị thu ẩn (`hide()`) và bật Khiên khóa toàn màn hình trong `< 0.6s`!\n"
-            "- **Khóa tự động Web Game & MXH:** `facebook.com`, `tiktok.com`, `instagram.com`, `threads.net`, `youtube.com/shorts`, `chess.com`, `lichess.org`, `poki.com`, `roblox.com`, `netflix.com`..."
+            "- **Tự động nhận diện Game & Giải trí trên macOS (`LSApplicationCategoryType`):** Các ứng dụng thuộc nhóm `games`, `board-games`, `entertainment` (Chess, Steam, Roblox, Minecraft, Apple Arcade, TV) tự động được thu ẩn và bật màn hình bảo vệ dưới 0.6 giây.\n"
+            "- **Trang web khóa mặc định:** `facebook.com`, `tiktok.com`, `instagram.com`, `threads.net`, `youtube.com/shorts`, `chess.com`, `lichess.org`, `netflix.com`."
         )
         bc1, bc2 = st.columns([2.4, 1.0])
         custom_blk = bc1.text_input(
-            "➕ Khóa thêm App hoặc Website bất kỳ khi bật Hyper Focus (vd: `Chess`, `Music`, `vnexpress.net`)",
+            "Thêm ứng dụng hoặc tên miền cần khóa khi bật Hyper Focus (ví dụ: Chess, Music, vnexpress.net)",
             value="",
         )
-        if bc2.button("🛡️ Thêm Vào Danh Sách Khóa", use_container_width=True) and custom_blk.strip():
+        if bc2.button("Thêm vào danh sách khóa", use_container_width=True) and custom_blk.strip():
             try:
-                rb = requests.post(
+                rb = _http.post(
                     f"{backend_url}/api/v1/focustime/blocklist",
                     json={"user_id": "local_user", "target_app_or_domain": custom_blk.strip()},
-                    timeout=2.5,
+                    timeout=4.0,
                 )
                 if rb.ok:
-                    st.success(f"Đã thêm `{custom_blk.strip()}` vào danh sách khóa cứng Hyper Focus!")
+                    st.success(f"Đã thêm `{custom_blk.strip()}` vào danh sách khóa Hyper Focus.")
+                else:
+                    st.error(f"Không lưu được danh sách khóa (HTTP {rb.status_code}).")
             except requests.RequestException:
-                st.error("Backend hiện đang ngoại tuyến.")
+                st.error("Máy chủ Backend hiện đang ngoại tuyến.")
 
-    with st.expander("⚙️ Tuỳ Chỉnh Điểm Hiệu Suất Ứng Dụng / Website (-2 đến +2 Như RescueTime)"):
+    with st.expander("Tùy chỉnh mức điểm cho ứng dụng hoặc trang web (-2 đến +2)"):
         rc1, rc2, rc3, rc4 = st.columns([1.6, 1.2, 1.2, 0.9])
-        pat_in = rc1.text_input("Tên App hoặc Domain (ví dụ: `reddit.com`, `Slack`, `Preview`)", value="")
+        pat_in = rc1.text_input("Tên ứng dụng hoặc tên miền (ví dụ: reddit.com, Slack, Preview)", value="")
         lvl_in = rc2.selectbox(
-            "Mức RescueTime",
+            "Mức đánh giá",
             options=[2, 1, 0, -1, -2],
-            format_func=lambda v: LEVEL_LABELS[v],
+            format_func=lambda v: LEVEL_LABELS_VI[v],
             index=1,
         )
-        cat_in = rc3.selectbox("Danh mục", options=list(VALID_CATEGORIES), index=2)
-        if rc4.button("💾 Lưu Quy Tắc", use_container_width=True) and pat_in.strip():
+        cat_in = rc3.selectbox(
+            "Danh mục",
+            options=list(VALID_CATEGORIES),
+            format_func=vi_category,
+            index=2,
+        )
+        if rc4.button("Lưu quy tắc", use_container_width=True) and pat_in.strip():
             try:
-                r = requests.post(
+                r = _http.post(
                     f"{backend_url}/api/v1/rules/override",
                     json={
                         "user_id": "local_user",
@@ -509,12 +1542,14 @@ def render_rescuetime_live_tab(
                         "productivity_level": int(lvl_in),
                         "category": cat_in,
                     },
-                    timeout=2.5,
+                    timeout=4.0,
                 )
                 if r.ok:
-                    st.success(f"Đã cập nhật `{pat_in.strip()}` → **{LEVEL_LABELS[int(lvl_in)]}**!")
+                    st.success(f"Đã cập nhật `{pat_in.strip()}` thành **{LEVEL_LABELS_VI[int(lvl_in)]}**.")
+                else:
+                    st.error(f"Không cập nhật được quy tắc (HTTP {r.status_code}).")
             except requests.RequestException:
-                st.error("Backend hiện đang ngoại tuyến.")
+                st.error("Máy chủ Backend hiện đang ngoại tuyến.")
 
 
 def render_openai_coach_tab(
@@ -523,26 +1558,30 @@ def render_openai_coach_tab(
     backend_url: str,
     daily_goal_hours: float,
 ) -> None:
-    st.subheader("🤖 Cố Vấn Hiệu Suất OpenAI (`gpt-4o-mini`) & Đồng Bộ Đa Nguồn")
+    st.markdown(
+        '<h2 class="dw-section-heading">Bản đồ nhiệt 7 ngày &amp; Phân tích từ OpenAI</h2>'
+        '<p class="dw-section-lead">Kết hợp hoạt động trực tiếp với sự kiện GitHub công khai hoặc tệp lịch học (.ics, .csv) sau khi đã ẩn danh thông tin nhạy cảm.</p>',
+        unsafe_allow_html=True,
+    )
 
     live_status = fetch_live_status(backend_url, daily_goal_hours)
     live_top = live_status["today"]["top_activities"] if live_status else []
 
     col_gh, col_up = st.columns(2)
     with col_gh:
-        gh_user = st.text_input("🐙 Đồng bộ thêm sự kiện Coding thật từ GitHub Username", placeholder="hungdata")
-        if st.button("🔄 Nạp GitHub Public Events", use_container_width=True) and gh_user.strip():
+        gh_user = st.text_input("Đồng bộ sự kiện lập trình từ GitHub Username", placeholder="hungdata")
+        if st.button("Nạp sự kiện GitHub", use_container_width=True) and gh_user.strip():
             gh_evs = fetch_github_coding_events(gh_user.strip())
             if gh_evs:
                 st.session_state["web_events"] = clean_web_events(
                     st.session_state["web_events"] + gh_evs, tz_name=DEFAULT_TIMEZONE
                 )
-                st.success(f"Đã nạp {len(gh_evs)} sự kiện GitHub thực tế!")
+                st.success(f"Đã nạp {len(gh_evs)} sự kiện lập trình từ GitHub.")
             else:
-                st.info("Không tìm thấy sự kiện Push/PR công khai mới.")
+                st.info("Không tìm thấy sự kiện Push hoặc Pull Request công khai mới.")
 
     with col_up:
-        uploaded = st.file_uploader("📅 Hoặc tải lên lịch học `.ics` / `.csv`", type=["ics", "csv"])
+        uploaded = st.file_uploader("Tải lên tệp lịch học (.ics / .csv)", type=["ics", "csv"])
         if uploaded is not None:
             raw_txt = uploaded.getvalue().decode("utf-8", errors="ignore")
             parsed = (
@@ -554,7 +1593,11 @@ def render_openai_coach_tab(
                 st.session_state["web_events"] = clean_web_events(
                     st.session_state["web_events"] + parsed, tz_name=DEFAULT_TIMEZONE
                 )
-                st.success(f"Đã nạp {len(parsed)} sự kiện lịch học!")
+                st.success(f"Đã nạp {len(parsed)} phiên học từ tệp `{uploaded.name}`.")
+            else:
+                st.warning(
+                    "Chưa đọc được phiên hợp lệ từ tệp tải lên. Với tệp `.csv`, cần có cột `title`, `start_ts` và `duration_min`."
+                )
 
     combined_sessions: list[dict[str, Any]] = list(st.session_state["web_events"])
     for item in live_top:
@@ -571,34 +1614,109 @@ def render_openai_coach_tab(
         )
 
     if not combined_sessions:
-        st.info("Hãy mở `LifeAnalytics.app` / `desktop_agent` hoặc đồng bộ GitHub / Web Focus Room để phân tích.")
+        render_html(
+            """
+            <div class="dw-calm-notice">
+              <h3>Chưa có dữ liệu phiên để lập bản đồ nhiệt</h3>
+              <p>
+                Mở <strong>LifeAnalytics.app</strong> để ghi nhận hoạt động thực tế, đồng bộ GitHub ở trên,
+                hoặc lưu một phiên tại tab <strong>Phòng tập trung</strong>.
+              </p>
+            </div>
+            """
+        )
         return
 
+    heatmap_sessions: list[dict[str, Any]] = list(st.session_state["web_events"])
+    hourly_buckets = live_status["today"].get("hourly_buckets", []) if live_status else []
+    local_tz = ZoneInfo(DEFAULT_TIMEZONE)
+    today_local = datetime.now(local_tz).date()
+    added_hourly = False
+    for hb in hourly_buckets:
+        f_min = float(hb.get("focus_min") or 0.0)
+        if f_min > 0:
+            hr = max(0, min(23, int(hb.get("hour", 0))))
+            slot_dt = datetime(today_local.year, today_local.month, today_local.day, hr, 0, tzinfo=local_tz)
+            heatmap_sessions.append(
+                {
+                    "title": "Live Focus",
+                    "category": "Coding",
+                    "duration_sec": f_min * 60.0,
+                    "start_ts": slot_dt.isoformat(),
+                    "tab_switches": 0,
+                }
+            )
+            added_hourly = True
+    if not added_hourly:
+        heatmap_sessions = combined_sessions
+
     pulse_res = calculate_productivity_pulse(combined_sessions)
-    summary = summarize_web_behavior(combined_sessions, tz_name=DEFAULT_TIMEZONE)
+    summary = summarize_web_behavior(heatmap_sessions, tz_name=DEFAULT_TIMEZONE)
     score_res = calculate_focus_score(
         study_hours=pulse_res["focus_work_sec"] / 3600.0,
         study_goal_hours=daily_goal_hours,
         avg_session_min=45.0,
         social_media_hours=pulse_res["distracting_sec"] / 3600.0,
-        tab_switches=summary["tab_switches"],
+        tab_switches=int(live_status["today"].get("context_switches", 0)) if live_status else summary["tab_switches"],
     )
 
-    heatmap = build_7x24_study_heatmap(combined_sessions, tz_name=DEFAULT_TIMEZONE)
+    heatmap = build_7x24_study_heatmap(heatmap_sessions, tz_name=DEFAULT_TIMEZONE)
+    daylight_scale = [
+        [0.0, "#F4F8FC"],
+        [0.25, "#DBEAFE"],
+        [0.6, "#60A5FA"],
+        [1.0, "#1D63ED"],
+    ]
     fig_heat = go.Figure(
         go.Heatmap(
             z=heatmap,
             x=[f"{h:02d}h" for h in range(24)],
-            y=["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"],
-            colorscale="YlGnBu",
-            colorbar=dict(title="Phút"),
+            y=["Thứ 2", "Thứ 3", "Thứ 4", "Thứ 5", "Thứ 6", "Thứ 7", "CN"],
+            colorscale=daylight_scale,
+            xgap=2,
+            ygap=2,
+            colorbar=dict(
+                title=dict(text="Phút", side="top"),
+                thickness=10,
+                len=0.86,
+                x=0.915,
+                xanchor="left",
+                xpad=2,
+            ),
         )
     )
-    fig_heat.update_layout(title="Bản Đồ Nhiệt Học Tập & Lập Trình (7 Ngày × 24 Giờ)", height=290, margin=dict(t=40, b=15))
+    style_daylight_figure(
+        fig_heat,
+        height=300,
+        title_text="Mật độ tập trung sâu theo khung giờ (7 ngày × 24 giờ)",
+        margin_right=24,
+    )
+    fig_heat.update_layout(
+        xaxis=dict(domain=[0.0, 0.89]),
+        yaxis=dict(autorange="reversed"),
+    )
     st.plotly_chart(fig_heat, use_container_width=True)
 
-    if st.button("✨ Phân Tích Cá Nhân Hóa Bằng OpenAI", type="primary", use_container_width=True):
-        with st.spinner("Đang lọc PII và gửi tóm tắt RescueTime tới OpenAI..."):
+    if st.session_state["web_events"]:
+        with st.expander(f"Phiên học đã đồng bộ ({len(st.session_state['web_events'])} phiên)"):
+            ev_df = pd.DataFrame(
+                [
+                    {
+                        "Đầu việc / Sự kiện": sanitize_text(str(e.get("title") or "")),
+                        "Nguồn": vi_source(e.get("source")),
+                        "Danh mục": vi_category(e.get("category")),
+                        "Thời lượng": fmt_duration(float(e.get("duration_sec") or 0.0)),
+                    }
+                    for e in st.session_state["web_events"]
+                ]
+            )
+            st.dataframe(ev_df, use_container_width=True, hide_index=True)
+
+    ai_cta_col, _ = st.columns([1.05, 1.95])
+    with ai_cta_col:
+        run_ai_btn = st.button("Tạo nhận xét cá nhân hóa từ OpenAI", type="primary", use_container_width=True)
+    if run_ai_btn:
+        with st.spinner("Đang ẩn danh dữ liệu nhạy cảm và tổng hợp gợi ý..."):
             st.session_state["last_ai_insight"] = generate_non_causal_insights(
                 metrics_summary={
                     "study_hours": round(pulse_res["focus_work_sec"] / 3600.0, 2),
@@ -615,48 +1733,65 @@ def render_openai_coach_tab(
 
     if st.session_state["last_ai_insight"]:
         ins = st.session_state["last_ai_insight"]
-        st.success(f"Nguồn cố vấn: `{ins['provider']}` (`{ins['model']}`)")
-        st.markdown(ins["insight_markdown"])
+        prov_lbl = vi_provider(ins.get("provider"))
+        st.caption(f"{prov_lbl} ({ins['model']})")
+        with st.container(border=True):
+            st.markdown(ins["insight_markdown"])
 
 
-def render_focus_room_and_simulator_tab(backend_url: str) -> None:
-    st.subheader("⏱️ Phòng Học Trực Tuyến Trên Trình Duyệt (W3C Page Visibility API)")
-    c1, c2 = st.columns([2.2, 1.0])
-    task_name = c1.text_input("Đầu việc cần tập trung", value="Giải thuật & Thiết kế Hệ thống")
-    target_m = c2.number_input("Thời lượng Pomodoro (phút)", min_value=5, max_value=180, value=25, step=5)
+def render_focus_room_and_simulator_tab(backend_url: str, api_key: str = "") -> None:
+    st.markdown(
+        '<h2 class="dw-section-heading">Phòng tập trung trực tuyến</h2>'
+        '<p class="dw-section-lead">Đếm ngược phiên làm việc kết hợp W3C Page Visibility API để ghi nhận thời gian tập trung thực tế ngay trên trình duyệt.</p>',
+        unsafe_allow_html=True,
+    )
+    c1, c2, c3 = st.columns([1.95, 1.05, 0.9])
+    task_name = c1.text_input("Đầu việc cần hoàn thành", value="Giải thuật & Thiết kế Hệ thống")
+    focus_cat = c2.selectbox(
+        "Danh mục phiên",
+        options=["Coding", "Education", "Productivity", "Personal", "Other"],
+        format_func=vi_category,
+        index=0,
+    )
+    target_m = c3.number_input("Thời lượng chu kỳ (phút)", min_value=5, max_value=180, value=25, step=5)
     components.html(
         build_focus_room_html(
             task_title=task_name,
-            category="Coding",
+            category=focus_cat,
             target_minutes=int(target_m),
             backend_url=backend_url,
+            api_key=api_key,
         ),
-        height=300,
+        height=218,
     )
-    if st.button("➕ Lưu nhanh phiên 25 phút vào danh sách phân tích"):
+    if st.button("Lưu nhanh phiên hiện tại vào danh sách phân tích"):
         ev = normalize_web_focus_session(
             {
                 "task_title": sanitize_text(task_name),
-                "category": "Coding",
+                "category": focus_cat,
                 "active_duration_sec": float(target_m) * 60.0,
             }
         )
         st.session_state["web_events"] = clean_web_events(st.session_state["web_events"] + [ev])
-        st.success("Đã ghi nhận phiên học!")
+        st.success("Đã lưu phiên tập trung vào bộ phân tích.")
 
     st.divider()
-    st.subheader("🧮 Mô Phỏng Toán Học Focus Score (35% / 30% / 20% / 15%)")
+    st.markdown(
+        '<h2 class="dw-section-heading">Mô phỏng công thức Focus Score (35% / 30% / 20% / 15%)</h2>'
+        '<p class="dw-section-lead">Kiểm tra tác động của độ dài phiên liền mạch và số lần chuyển ngữ cảnh lên điểm tập trung tổng hợp.</p>',
+        unsafe_allow_html=True,
+    )
     s1, s2 = st.columns(2)
     with s1:
-        sim_study = st.slider("Giờ Focus Work thực tế (giờ)", 0.0, 12.0, 4.5, 0.25)
+        sim_study = st.slider("Giờ làm việc sâu thực tế (giờ)", 0.0, 12.0, 4.5, 0.25)
         sim_goal = st.slider("Mục tiêu ngày (giờ)", 0.5, 12.0, 5.0, 0.5)
-        sim_sess = st.slider("Phiên tập trung liên tục TB (phút)", 5, 120, 45, 5)
-        sim_switches = st.slider("Số lần chuyển ngữ cảnh / mở MXH", 0, 40, 4, 1)
+        sim_sess = st.slider("Độ dài phiên liền mạch trung bình (phút)", 5, 120, 45, 5)
+        sim_switches = st.slider("Số lần rời mạch sang mạng xã hội", 0, 40, 4, 1)
     with s2:
-        w1 = st.slider("w1 — Đạt mục tiêu giờ học (%)", 0, 100, 35, 5)
-        w2 = st.slider("w2 — Độ liền mạch Deep Work (%)", 0, 100, 30, 5)
-        w3 = st.slider("w3 — Kỷ luật chống xao nhãng (%)", 0, 100, 20, 5)
-        w4 = st.slider("w4 — Hoàn thành đầu việc (%)", 0, 100, 15, 5)
+        w1 = st.slider("Trọng số đạt mục tiêu thời lượng (%)", 0, 100, 35, 5)
+        w2 = st.slider("Trọng số độ liền mạch Deep Work (%)", 0, 100, 30, 5)
+        w3 = st.slider("Trọng số hạn chế xao nhãng (%)", 0, 100, 20, 5)
+        w4 = st.slider("Trọng số hoàn thành đầu việc (%)", 0, 100, 15, 5)
 
     sim = calculate_focus_score(
         study_hours=sim_study,
@@ -666,86 +1801,134 @@ def render_focus_room_and_simulator_tab(backend_url: str) -> None:
         tab_switches=sim_switches,
         weights=(w1 / 100.0, w2 / 100.0, w3 / 100.0, w4 / 100.0),
     )
-    st.metric("Điểm Focus Score Mô Phỏng", f"{sim.total_score:.1f} / 100", delta=sim.band_label)
+    band_txt = html.escape(str(sim.band_label))
+    if sim.total_score >= 85.0:
+        sim_bg, sim_fg = "#EDF4FF", "#1549B8"
+    elif sim.total_score >= 70.0:
+        sim_bg, sim_fg = "#E8F7F1", "#0B6B4C"
+    elif sim.total_score >= 50.0:
+        sim_bg, sim_fg = "#FEF3C7", "#92400E"
+    else:
+        sim_bg, sim_fg = "#FFF0F3", "#A61B38"
+
+    render_html(
+        f"""
+        <div class="dw-sim-result">
+          <div>
+            <div style="font-size:12.5px;color:#5B6E82;font-weight:500;">Điểm Focus Score mô phỏng</div>
+            <div style="font-size:28px;font-weight:600;color:#0E1E2E;font-variant-numeric:tabular-nums;letter-spacing:-0.02em;">
+              {sim.total_score:.1f} / 100
+            </div>
+          </div>
+          <span class="dw-badge" style="background:{sim_bg};color:{sim_fg};font-size:13px;padding:6px 12px;">
+            {band_txt}
+          </span>
+        </div>
+        """
+    )
 
 
-def render_setup_and_deploy_tab() -> None:
-    c1, c2 = st.columns(2)
-    with c1:
-        st.markdown("### 🍎 1. Chạy Native macOS Menu Bar App (`LifeAnalytics.app`)")
-        st.markdown(
-            "Ứng dụng Swift/SwiftUI gốc chạy trên thanh Menu Bar (`LSUIElement = true`), tích hợp "
-            "**22 trình duyệt WebKit & Chromium không cần cài Extension** và khiên **FocusTime 2 cấp độ**:"
-        )
-        st.code(
-            "bash macos_app/build_app.sh\n"
-            "open macos_app/dist/LifeAnalytics.app",
-            language="bash",
-        )
-        st.markdown("### 🧩 2. Hoặc cài Chrome / Brave / Edge Extension (`browser_extension/`)")
-        st.markdown(
-            "Mở `chrome://extensions` → Bật **Developer mode** → **Load unpacked** → Chọn `browser_extension/`."
-        )
-
-    with c2:
-        st.markdown("### ☁️ 3. Deploy Website Công Khai Miễn Phí (Giấu Kín OpenAI Key)")
-        st.markdown(
-            "- **Streamlit Cloud (`share.streamlit.io`)**: Chọn `dashboard/streamlit_app.py`, dán `OPENAI_API_KEY` vào **Secrets**.\n"
-            "- **Render Blueprint (`render.yaml`)**: Kết nối repo GitHub, điền `OPENAI_API_KEY` vào biến bảo mật phía server."
-        )
-        st.markdown("### 🛡️ 4. Kiểm Thử Bộ Lọc Ẩn Danh PII & Khoá Bí Mật")
-        sample = st.text_input(
-            "Chuỗi kiểm thử:",
-            value="https://github.com/login/oauth?access_token=gho_secret999 user@university.edu.vn",
-        )
-        st.code(sanitize_text(sample), language="text")
+def render_setup_and_deploy_tab(backend_url: str = "") -> None:
+    safe_backend = html.escape((backend_url or DEFAULT_BACKEND_URL).rstrip("/"))
+    render_html(
+        f"""
+        <div class="dw-sheet">
+          <div class="dw-deploy-grid">
+            <div class="dw-deploy-cell">
+              <h3 class="dw-deploy-title">Ứng dụng gốc trên Menu Bar macOS</h3>
+              <p class="dw-deploy-copy">
+                Biên dịch <strong>LifeAnalytics.app</strong> bằng Swift/SwiftUI gốc (<code>LSUIElement = true</code>),
+                nhận diện 22 trình duyệt WebKit &amp; Chromium và trỏ về Backend cloud bằng <code>defaults write</code>.
+              </p>
+              <div class="dw-deploy-cmd">defaults write io.hungdata.LifeAnalytics backendURL "{safe_backend}"<br/>defaults write io.hungdata.LifeAnalytics apiKey "MA_LIFE_API_KEY"</div>
+            </div>
+            <div class="dw-deploy-cell">
+              <h3 class="dw-deploy-title">Tiện ích Chrome, Brave &amp; Edge</h3>
+              <p class="dw-deploy-copy">
+                Ghi nhận tab đang hoạt động chuẩn Manifest V3, giữ nguyên phiên nghe bài giảng có âm thanh và có mục Cài đặt ngay trong popup.
+              </p>
+              <div class="dw-deploy-cmd">chrome://extensions  |  Load unpacked: browser_extension/</div>
+            </div>
+            <div class="dw-deploy-cell">
+              <h3 class="dw-deploy-title">Triển khai đám mây (Render + Neon + Streamlit)</h3>
+              <p class="dw-deploy-copy">
+                Backend trên <strong>Render Blueprint</strong> (<code>render.yaml</code>) nối <strong>Neon Postgres</strong> qua <code>DATABASE_URL</code>;
+                Dashboard trên <strong>Streamlit Cloud</strong> cấu hình <code>BACKEND_URL</code>, <code>LIFE_API_KEY</code> và <code>OPENAI_API_KEY</code> trong Secrets.
+              </p>
+              <div class="dw-deploy-cmd">BACKEND_URL = "{safe_backend}"</div>
+            </div>
+          </div>
+        </div>
+        """
+    )
+    st.markdown('<h3 class="dw-section-heading">Kiểm tra bộ lọc ẩn danh PII &amp; Token</h3>', unsafe_allow_html=True)
+    st.markdown(
+        '<p class="dw-section-lead">Mọi địa chỉ email và khóa truy cập nhạy cảm trên URL đều được ẩn danh cục bộ trước khi lưu trữ hoặc gửi tới mô hình ngôn ngữ.</p>',
+        unsafe_allow_html=True,
+    )
+    sample = st.text_input(
+        "Nhập chuỗi cần kiểm tra ẩn danh:",
+        value="https://github.com/login/oauth?access_token=gho_secret999 user@university.edu.vn",
+    )
+    st.code(sanitize_text(sample), language="text", wrap_lines=True)
 
 
 def main() -> None:
     st.set_page_config(
-        page_title="LifeAnalytics — Native macOS & RescueTime AI",
-        page_icon="⚡",
+        page_title="LifeAnalytics",
+        page_icon="◎",
         layout="wide",
     )
+    inject_deepwork_studio_css()
     init_state()
-    render_focustime_shield_banner_if_redirected()
 
-    st.title("⚡ LifeAnalytics — Native macOS Menu Bar Agent, RescueTime AI & FocusTime")
-    st.caption(
-        "Native Swift Menu Bar App (22 Trình duyệt AppleScript) + Chrome Extension MV3 · "
-        "Cập nhật trực tiếp 2 giây (Không trễ 5 phút!) · 2-Level FocusTime · OpenAI gpt-4o-mini"
-    )
+    default_backend = resolve_config_value("BACKEND_URL", DEFAULT_BACKEND_URL).rstrip("/")
+    server_life_key = resolve_config_value("LIFE_API_KEY", LIFE_API_KEY)
+    _sync_http_api_key(server_life_key)
+
+    if render_focustime_shield_banner_if_redirected(backend_url=default_backend):
+        return
 
     server_key = resolve_server_openai_key()
     with st.sidebar:
-        st.header("⚙️ Điều Khiển RescueTime AI")
-        backend_url = st.text_input("FastAPI Live Server URL", value=DEFAULT_BACKEND_URL).rstrip("/")
-        daily_goal_hours = st.slider("Mục tiêu Focus Work mỗi ngày (giờ)", 1.0, 12.0, 4.0, 0.5)
+        st.markdown(
+            '<div style="font-size:16px;font-weight:600;color:#0E1E2E;letter-spacing:-0.01em;margin-bottom:4px;">Thiết lập phiên</div>'
+            '<div style="font-size:12.5px;color:#5B6E82;margin-bottom:16px;line-height:1.45;">Điều chỉnh mục tiêu ngày và phạm vi bảo vệ của Khiên Hyper Focus.</div>',
+            unsafe_allow_html=True,
+        )
+        daily_goal_hours = st.slider("Mục tiêu tập trung sâu mỗi ngày (giờ)", 1.0, 12.0, 4.0, 0.5)
         ft_block_level = st.radio(
-            "Cấp độ Khiên FocusTime",
+            "Phạm vi Khiên Hyper Focus",
             options=[1, 2],
             format_func=lambda v: (
-                "Level 1: Standard — Chặn MXH (-2)"
+                "Chặn mạng xã hội & giải trí"
                 if v == 1
-                else "Level 2: Strict — Chặn cả MXH & Chat (-1 & -2)"
+                else "Chặn cả tin nhắn & trò chuyện"
             ),
             index=0,
         )
 
-        st.divider()
-        if server_key:
-            st.success("🟢 OpenAI Key: Đã cấu hình sẵn trên Server")
-        user_key = st.text_input("🔑 OpenAI API Key (gpt-4o-mini)", value="", type="password").strip()
-        openai_model = st.selectbox("Mô hình OpenAI", options=[DEFAULT_OPENAI_MODEL, "gpt-4o"], index=0)
+        with st.expander("Kết nối & khóa OpenAI", expanded=False):
+            backend_url = st.text_input("Địa chỉ máy chủ FastAPI", value=default_backend).rstrip("/")
+            if server_life_key:
+                st.caption("Đã nhận mã LIFE_API_KEY từ Secrets.")
+            user_life_key = st.text_input("Mã truy cập Backend (LIFE_API_KEY)", value="", type="password").strip()
+            if server_key:
+                st.caption("Đã nhận khóa OpenAI trên máy chủ.")
+            user_key = st.text_input("Khóa OpenAI API (tùy chọn)", value="", type="password").strip()
+            openai_model = st.selectbox("Mô hình AI", options=[DEFAULT_OPENAI_MODEL, "gpt-4o"], index=0)
 
+    effective_life_key = user_life_key or server_life_key
+    _sync_http_api_key(effective_life_key)
     effective_key = user_key or server_key
+    render_studio_masthead(daily_goal_hours=daily_goal_hours, ft_block_level=int(ft_block_level))
 
     t1, t2, t3, t4 = st.tabs(
         [
-            "🔴 RescueTime Live Dashboard & Productivity Pulse",
-            "🤖 OpenAI Smart Coach & Deep Analytics",
-            "⏱️ Web Focus Room & Simulator",
-            "🍎 Native macOS App, Extension & Deploy Cloud",
+            "Nhịp tập trung trực tiếp",
+            "Bản đồ nhiệt & OpenAI",
+            "Phòng tập trung & Mô phỏng",
+            "Ứng dụng macOS & Triển khai",
         ]
     )
 
@@ -764,9 +1947,9 @@ def main() -> None:
             daily_goal_hours=daily_goal_hours,
         )
     with t3:
-        render_focus_room_and_simulator_tab(backend_url=backend_url)
+        render_focus_room_and_simulator_tab(backend_url=backend_url, api_key=effective_life_key)
     with t4:
-        render_setup_and_deploy_tab()
+        render_setup_and_deploy_tab(backend_url=backend_url)
 
 
 if __name__ == "__main__":

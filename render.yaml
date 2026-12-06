@@ -1,20 +1,36 @@
 # =============================================================================
-# Render.com 1-Click Cloud Website Blueprint for LifeAnalytics (Pure Web)
-# Deploy at: https://dashboard.render.com -> New -> Blueprint
+# Render.com Blueprint — LifeAnalytics FastAPI backend (free plan)
+# Dashboard Streamlit chạy riêng trên Streamlit Community Cloud.
+# Deploy: https://dashboard.render.com -> New -> Blueprint -> chọn repo này
 # =============================================================================
 services:
   - type: web
-    name: lifeanalytics-web
+    name: lifeanalytics-api
     runtime: python
     plan: free
+    region: singapore
     buildCommand: pip install --upgrade pip && pip install -r requirements.txt
-    startCommand: streamlit run dashboard/streamlit_app.py --server.address=0.0.0.0 --server.port=$PORT --server.headless=true
+    startCommand: uvicorn backend.app.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
     envVars:
       - key: PYTHON_VERSION
         value: "3.11.9"
+      - key: PYTHONPATH
+        value: "."
       - key: TIMEZONE
         value: Asia/Ho_Chi_Minh
       - key: OPENAI_MODEL
         value: gpt-4o-mini
+      # Mã bí mật bảo vệ /api/* — Render tự sinh ngẫu nhiên, copy sang Streamlit/app/extension
+      - key: LIFE_API_KEY
+        generateValue: true
+      # Ghi thời gian ghi dữ liệu xuống Postgres (giây)
+      - key: PERSIST_INTERVAL_SEC
+        value: "10"
+      # Các giá trị dưới đây bạn tự dán trên giao diện Render
       - key: OPENAI_API_KEY
+        sync: false
+      - key: DATABASE_URL
+        sync: false
+      - key: STREAMLIT_DASHBOARD_URL
         sync: false

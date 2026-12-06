@@ -36,7 +36,121 @@ const HARD_BLOCKED_DOMAINS = [
   "shopee.vn",
   "lazada.vn"
 ];
-let cachedFocusTime = { is_active: false, remaining_sec: 0, block_level: 1, blocked_domains: HARD_BLOCKED_DOMAINS };
+const LEVEL2_COMM_DOMAINS = [
+  "messenger.com",
+  "chat.zalo.me",
+  "zalo.me",
+  "web.telegram.org",
+  "telegram.org",
+  "discord.com"
+];
+let cachedFocusTime = {
+  is_active: false,
+  remaining_sec: 0,
+  block_level: 1,
+  blocked_domains: HARD_BLOCKED_DOMAINS,
+  expiresAtMs: 0
+};
+
+function applyFocusTimeSnapshot(ft) {
+  if (!ft || typeof ft !== "object") return;
+  const rem = Math.max(0, Number(ft.remaining_sec || 0));
+  const active = Boolean(ft.is_active) && rem > 0;
+  cachedFocusTime = {
+    is_active: active,
+    remaining_sec: active ? rem : 0,
+    block_level: Number(ft.block_level || 1),
+    blocked_domains:
+      Array.isArray(ft.blocked_domains) && ft.blocked_domains.length > 0
+        ? ft.blocked_domains
+        : HARD_BLOCKED_DOMAINS,
+    expiresAtMs: active ? (Number(ft.expiresAtMs) > Date.now() ? Number(ft.expiresAtMs) : Date.now() + rem * 1000) : 0
+  };
+}
+
+function persistFocusTimeSnapshot(ft) {
+  applyFocusTimeSnapshot(ft);
+  try {
+    if (chrome.storage && chrome.storage.local && chrome.storage.local.set) {
+      const maybePromise = chrome.storage.local.set({ focustimeCache: cachedFocusTime });
+      if (maybePromise && typeof maybePromise.catch === "function") {
+        maybePromise.catch(() => {});
+      }
+    }
+  } catch (_) {}
+}
+
+function isCachedFocusTimeLive() {
+  if (!cachedFocusTime.is_active) return false;
+  if (cachedFocusTime.expiresAtMs > 0 && Date.now() >= cachedFocusTime.expiresAtMs) {
+    cachedFocusTime.is_active = false;
+    cachedFocusTime.remaining_sec = 0;
+    return false;
+  }
+  return true;
+}
+
+function remainingCachedSeconds() {
+  if (!isCachedFocusTimeLive()) return 0;
+  if (cachedFocusTime.expiresAtMs > Date.now()) {
+    return Math.max(1, Math.round((cachedFocusTime.expiresAtMs - Date.now()) / 1000));
+  }
+  return Math.max(0, Math.round(cachedFocusTime.remaining_sec || 0));
+}
+
+function matchesFocusBlock(rawUrl, domain, ftState) {
+  const isShorts = String(rawUrl || "").toLowerCase().includes("youtube.com/shorts");
+  const baseList =
+    ftState.blocked_domains && ftState.blocked_domains.length > 0
+      ? ftState.blocked_domains
+      : HARD_BLOCKED_DOMAINS;
+  const list =
+    Number(ftState.block_level || 1) >= 2
+      ? baseList.concat(LEVEL2_COMM_DOMAINS)
+      : baseList;
+  const matched = isShorts || list.some((bd) => domain === bd || domain.endsWith("." + bd));
+  return { matched, isShorts };
+}
+
+function apiHeaders(apiKey, withJson) {
+  const h = {};
+  if (withJson) h["Content-Type"] = "application/json";
+  if (apiKey) h["X-API-Key"] = apiKey;
+  return h;
+}
+
+async function syncFocusTimeFromBackend(backendUrl, userId, apiKey) {
+  try {
+    const resp = await fetch(`${backendUrl}/api/v1/live/status?user_id=${encodeURIComponent(userId)}`, {
+      headers: apiHeaders(apiKey, false)
+    });
+    if (!resp || !resp.ok) return false;
+    const data = await resp.json();
+    if (data && data.focustime) {
+      persistFocusTimeSnapshot(data.focustime);
+      return true;
+    }
+  } catch (_) {}
+  return false;
+}
+
+try {
+  if (chrome.storage && chrome.storage.local && chrome.storage.local.get) {
+    const initGet = chrome.storage.local.get(["focustimeCache"]);
+    if (initGet && typeof initGet.then === "function") {
+      initGet.then((res) => {
+        if (res && res.focustimeCache) applyFocusTimeSnapshot(res.focustimeCache);
+      }).catch(() => {});
+    }
+  }
+  if (chrome.storage && chrome.storage.onChanged) {
+    chrome.storage.onChanged.addListener((changes, area) => {
+      if (area === "local" && changes.focustimeCache && changes.focustimeCache.newValue) {
+        applyFocusTimeSnapshot(changes.focustimeCache.newValue);
+      }
+    });
+  }
+} catch (_) {}
 
 const PRIVACY_SKIP_KEYWORDS = [
   "1password",
@@ -69,35 +183,46 @@ async function sendActiveTabHeartbeat() {
     if (!tabs || tabs.length === 0) return;
     const tab = tabs[0];
     if (!tab || tab.incognito || !tab.url) return;
-    if (tab.url.startsWith("chrome://") || tab.url.startsWith("chrome-extension://")) return;
+    const cfg = await chrome.storage.local.get(["backendUrl", "userId", "apiKey", "focustimeCache"]);
+    const backendUrl = (cfg.backendUrl || DEFAULT_BACKEND).replace(/\/$/, "");
+    const userId = cfg.userId || "local_user";
+    const apiKey = cfg.apiKey || "";
+    if (!cachedFocusTime.is_active && cfg.focustimeCache) {
+      applyFocusTimeSnapshot(cfg.focustimeCache);
+    }
+
+    if (tab.url.startsWith("chrome://") || tab.url.startsWith("chrome-extension://")) {
+      await syncFocusTimeFromBackend(backendUrl, userId, apiKey);
+      return;
+    }
 
     const domain = extractDomain(tab.url);
     if (!domain || shouldSkipPrivacy(tab.url, tab.title)) return;
 
-    // Instant <50ms local Hyper-Focus check using cached FocusTime state
-    const isShorts = tab.url.toLowerCase().includes("youtube.com/shorts");
-    const list = (cachedFocusTime.blocked_domains && cachedFocusTime.blocked_domains.length > 0)
-      ? cachedFocusTime.blocked_domains
-      : HARD_BLOCKED_DOMAINS;
-    const matchesHardBlock = isShorts || list.some((bd) => domain === bd || domain.endsWith("." + bd));
-    if (cachedFocusTime.is_active && matchesHardBlock && tab.id) {
-      const shieldUrl = chrome.runtime.getURL(
-        `blocked.html?domain=${encodeURIComponent(domain)}&rem=${encodeURIComponent(cachedFocusTime.remaining_sec || 0)}`
-      );
-      await chrome.tabs.update(tab.id, { url: shieldUrl });
-      return;
+    // Fast Hyper-Focus check with fresh backend verification (prevents stale lockout after Stop)
+    if (isCachedFocusTimeLive() && matchesFocusBlock(tab.url, domain, cachedFocusTime).matched) {
+      await syncFocusTimeFromBackend(backendUrl, userId, apiKey);
+      const recheck = matchesFocusBlock(tab.url, domain, cachedFocusTime);
+      if (isCachedFocusTimeLive() && recheck.matched && tab.id) {
+        fetch(`${backendUrl}/api/v1/focustime/record-block`, {
+          method: "POST",
+          headers: apiHeaders(apiKey, true),
+          body: JSON.stringify({ user_id: userId, blocked_target: recheck.isShorts ? "youtube.com/shorts" : domain })
+        }).catch(() => {});
+        const shieldUrl = chrome.runtime.getURL(
+          `blocked.html?domain=${encodeURIComponent(domain)}&rem=${encodeURIComponent(remainingCachedSeconds())}`
+        );
+        await chrome.tabs.update(tab.id, { url: shieldUrl });
+        return;
+      }
     }
 
     const idleState = await chrome.idle.queryState(120);
     const idleSeconds = idleState === "active" ? 0.0 : 125.0;
 
-    const cfg = await chrome.storage.local.get(["backendUrl", "userId"]);
-    const backendUrl = (cfg.backendUrl || DEFAULT_BACKEND).replace(/\/$/, "");
-    const userId = cfg.userId || "local_user";
-
     const resp = await fetch(`${backendUrl}/api/v1/live/heartbeat`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: apiHeaders(apiKey, true),
       body: JSON.stringify({
         user_id: userId,
         source: "browser_extension",
@@ -114,7 +239,7 @@ async function sendActiveTabHeartbeat() {
     if (!resp.ok) return;
     const data = await resp.json();
     if (data && data.focustime) {
-      cachedFocusTime = data.focustime;
+      persistFocusTimeSnapshot(data.focustime);
     }
     if (data && data.focustime && data.focustime.is_active && data.focustime.should_block && tab.id) {
       const shieldUrl = chrome.runtime.getURL(

@@ -581,13 +581,13 @@ class OpenAIStudyCoach:
         ]
 
         fallback_advice = (
-            f"📊 **Báo cáo RescueTime thực nghiệm ({len(safe_sessions)} hoạt động):** "
+            f"**Tổng hợp nhịp làm việc thực nghiệm ({len(safe_sessions)} hoạt động):** "
             f"**Productivity Pulse = {pulse:.1f}/100**, **Focus Score = {score:.1f}/100 ({band})**, "
-            f"**Focus Work = {study_h:.2f}/{goal_h:.1f} giờ**, **{switches} lần chuyển ngữ cảnh**, "
+            f"**Tập trung sâu = {study_h:.2f}/{goal_h:.1f} giờ**, **{switches} lần chuyển ngữ cảnh**, "
             f"khung giờ hiệu suất đỉnh tại **{peak_window}**.\n\n"
-            "- **Hành động 1:** Bật chế độ **⚡ FocusTime** trong khung giờ vàng để tự động chặn các trang `-2 Very Distracting`.\n"
-            "- **Hành động 2:** Gom các lần kiểm tra tin nhắn (`-1`) vào cuối mỗi chu kỳ Deep Work 50 phút.\n"
-            "*(Lưu ý khoa học: Phân tích phản ánh tương quan hành vi quan sát được — Correlation ≠ Causation.)*"
+            "- **Khuyến nghị 1:** Bật **Khiên Hyper Focus** trong khung giờ hiệu suất đỉnh để khóa tạm thời các trang gây đứt mạch (`-2`).\n"
+            "- **Khuyến nghị 2:** Gom các lần kiểm tra tin nhắn (`-1`) vào cuối mỗi chu kỳ làm việc sâu 50 phút.\n\n"
+            "*(Lưu ý phương pháp: Phân tích phản ánh tương quan hành vi quan sát được — Correlation != Causation.)*"
         )
 
         if not self.is_configured:
@@ -688,31 +688,31 @@ class OpenAIStudyCoach:
 
         if streak_sec >= 3000:
             default_action = "take_break"
-            fb_headline = f"🌿 Bạn đã tập trung liên tục {streak_min} phút trên {target_label}!"
+            fb_headline = f"Bạn đã tập trung liên tục {streak_min} phút trên {target_label}"
             fb_suggestion = (
-                "Não bộ xử lý tối ưu theo chu kỳ Ultradian 50 phút. "
-                "Hãy đứng dậy rời màn hình 5 phút, uống nước rồi quay lại phiên tiếp theo để giữ Pulse đỉnh cao."
+                "Não bộ xử lý sâu hiệu quả nhất theo chu kỳ Ultradian 50 phút. "
+                "Hãy rời màn hình nghỉ mắt 5 phút và uống nước trước khi bước vào chu kỳ tiếp theo."
             )
         elif lvl < 0 and not ft_active:
             default_action = "start_focustime"
-            fb_headline = f"⚠️ Phát hiện ngữ cảnh xao nhãng ({lvl}) tại {target_label}"
+            fb_headline = f"Đang mở nội dung giải trí trên {target_label}"
             fb_suggestion = (
-                f"Hôm nay bạn đã có {dist_min:.0f} phút xao nhãng ({d_shifts:.1f} lần trượt/giờ). "
-                "Hãy bấm '⚡ Bật FocusTime 25m' ngay bên cạnh để khoá tạm mạng xã hội và lấy lại nhịp học tập!"
+                f"Hôm nay bạn đã có {dist_min:.0f} phút phân tán ({d_shifts:.1f} lần rời mạch/giờ). "
+                "Bật Khiên Hyper Focus bên cạnh để tạm khóa mạng xã hội và quay lại đầu việc chính."
             )
         elif lvl > 0:
             default_action = "keep_going"
-            fb_headline = f"🔥 Đang vào guồng hiệu suất cao (+{lvl}) trên {target_label}!"
+            fb_headline = f"Đang giữ mạch tập trung sâu trên {target_label}"
             fb_suggestion = (
-                f"Bạn đã tích luỹ {focus_min:.1f} phút Focus Work (Pulse {pulse:.0f}/100). "
-                "Hãy giữ nguyên cửa sổ hiện tại thêm 20–25 phút nữa và tránh chuyển tab kiểm tra tin nhắn."
+                f"Bạn đã tích lũy {focus_min:.1f} phút làm việc sâu (nhịp hiệu suất {pulse:.0f}/100). "
+                "Hãy duy trì cửa sổ hiện tại thêm 20 đến 25 phút và hoãn kiểm tra tin nhắn."
             )
         else:
             default_action = "start_focustime" if (pulse < 55.0 and not ft_active) else "keep_going"
-            fb_headline = f"💡 Đang mở {target_label} · Productivity Pulse hiện đạt {pulse:.0f}/100"
+            fb_headline = f"Đang mở {target_label}, nhịp hiệu suất đạt {pulse:.0f}/100"
             fb_suggestion = (
-                f"Tiến độ Focus Work hôm nay đang ở mức {focus_min:.1f} phút. "
-                "Chọn ngay 1 đầu việc quan trọng nhất trong 25 phút tới trên IDE hoặc tài liệu học để kéo Pulse vượt mốc 75!"
+                f"Thời lượng tập trung sâu hôm nay đang ở mức {focus_min:.1f} phút. "
+                "Chọn một đầu việc quan trọng nhất trong 25 phút tới trên trình soạn thảo mã hoặc tài liệu học."
             )
 
         fallback_obj = {

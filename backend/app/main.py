@@ -14,6 +14,8 @@ Provides:
 from __future__ import annotations
 
 import hashlib
+import hmac
+import logging
 import os
 import subprocess
 import sys
@@ -21,11 +23,16 @@ import threading
 import time
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
+from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
 
-from fastapi import FastAPI, Header, HTTPException, Query
-from fastapi.middleware.cors import CORSMiddleware
+from contextlib import asynccontextmanager
 
+from fastapi import FastAPI, Header, HTTPException, Query, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import HTMLResponse, JSONResponse
+
+from backend.app.persistence import build_store_from_env
 from backend.app.privacy import is_excluded_web_source, sanitize_text, sanitize_url
 from backend.app.schemas import (
     AIInsightsRequest,
@@ -52,6 +59,7 @@ from ml_engine.openai_service import (
     classify_rescuetime_activity,
 )
 from ml_engine.scoring.focus_score import calculate_focus_score, calculate_productivity_pulse
+from web_workspace.focus_room import build_deepwork_portal_html
 
 DEFAULT_TZ = ZoneInfo(os.getenv("TIMEZONE", "Asia/Ho_Chi_Minh"))
 
@@ -67,12 +75,45 @@ COMM_MARKERS = (
     "messages",
 )
 
+logger = logging.getLogger("lifeanalytics.backend")
+
+# Optional Postgres snapshot store (enabled only when DATABASE_URL is set, e.g. Neon on Render).
+persistence_store = build_store_from_env()
+
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):  # noqa: ANN202
+    if persistence_store is not None:
+        try:
+            persistence_store.load_into(repo)
+            persistence_store.start(repo)
+        except Exception:  # noqa: BLE001 - keep serving in-memory if DB is unreachable
+            logger.exception("PostgreSQL unavailable at startup; running in-memory only")
+    yield
+    if persistence_store is not None:
+        persistence_store.stop(repo)
+
+
 app = FastAPI(
     title="LifeAnalytics RescueTime AI Backend",
     version="4.0.0",
     description="Real-Time RescueTime Heartbeat Merger, 2-Level FocusTime Shield, Daily Review & OpenAI Coach",
+    lifespan=_lifespan,
 )
 
+
+@app.middleware("http")
+async def _require_api_key(request: Request, call_next):  # noqa: ANN001, ANN202
+    """When `LIFE_API_KEY` is set (cloud deploy), every `/api/*` call must send `X-API-Key`."""
+    expected = os.getenv("LIFE_API_KEY", "").strip()
+    if expected and request.url.path.startswith("/api/") and request.method != "OPTIONS":
+        supplied = request.headers.get("x-api-key") or request.query_params.get("api_key") or ""
+        if not hmac.compare_digest(supplied.strip().encode(), expected.encode()):
+            return JSONResponse(status_code=401, content={"detail": "Missing or invalid X-API-Key"})
+    return await call_next(request)
+
+
+# Added last => outermost, so even 401 responses carry CORS headers for browser clients.
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -274,12 +315,20 @@ def _schedule_live_ai_suggestion(
     return {k: v for k, v in repo.live_ai_suggestions[user_id].items() if k != "mono_ts"}
 
 
+@app.get("/", response_class=HTMLResponse, include_in_schema=False)
+def render_deepwork_web_portal() -> HTMLResponse:
+    streamlit_url = os.getenv("STREAMLIT_DASHBOARD_URL", "http://127.0.0.1:8501")
+    return HTMLResponse(content=build_deepwork_portal_html(streamlit_url=streamlit_url))
+
+
 @app.get("/health")
 def health_check() -> dict[str, Any]:
     return {
         "status": "ok",
         "edition": "rescuetime-ai-v6-proactive",
         "openai_server_key_configured": OpenAIStudyCoach().is_configured,
+        "persistence": "postgres" if persistence_store is not None else "memory",
+        "api_key_required": bool(os.getenv("LIFE_API_KEY", "").strip()),
     }
 
 
@@ -329,10 +378,13 @@ def ingest_live_heartbeat(hb: LiveHeartbeatRequest) -> dict[str, Any]:
 
     block_lvl = int(ft_state.get("block_level", 1))
     should_block = False
+    dash_host = (urlparse(os.getenv("STREAMLIT_DASHBOARD_URL", "")).hostname or "").lower().lstrip("www.")
     is_own_shield = (
         "focustime_blocked=1" in (hb.url or "")
         or clean_domain in {"127.0.0.1", "localhost"}
+        or (bool(dash_host) and clean_domain == dash_host)
         or "lifeanalytics" in clean_app.lower()
+        or "lifeanalytics" in clean_title.lower()
     )
     if ft_state["is_active"] and not is_own_shield:
         url_lower = (hb.url or "").lower()
@@ -1043,4 +1095,9 @@ def erase_user_data(req: EraseUserDataRequest) -> dict[str, Any]:
         del repo.events_by_key[k]
     repo.goals = [g for g in repo.goals if g["user_id"] != req.user_id]
     repo.feedback = [f for f in repo.feedback if f["user_id"] != req.user_id]
+    if persistence_store is not None:
+        try:
+            persistence_store.flush(repo)
+        except Exception:  # noqa: BLE001 - erasure already succeeded in memory
+            logger.exception("Immediate persistence flush after erase_user_data failed")
     return {"status": "erased", "user_id": req.user_id, "deleted_events": len(keys_to_remove)}

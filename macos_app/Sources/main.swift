@@ -5,6 +5,41 @@ import CoreServices
 import Foundation
 import SwiftUI
 
+/// Server endpoints & shared secret. Resolution order: `defaults write io.hungdata.LifeAnalytics <key> <value>`
+/// -> environment variable -> local default. Lets the same build talk to localhost or a cloud backend (Render).
+enum LifeConfig {
+    private static func setting(_ defaultsKey: String, env envKey: String, fallback: String) -> String {
+        if let v = UserDefaults.standard.string(forKey: defaultsKey)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !v.isEmpty {
+            return v
+        }
+        if let v = ProcessInfo.processInfo.environment[envKey]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !v.isEmpty {
+            return v
+        }
+        return fallback
+    }
+
+    private static func stripSlash(_ s: String) -> String {
+        s.hasSuffix("/") ? String(s.dropLast()) : s
+    }
+
+    static var backendURL: String { stripSlash(setting("backendURL", env: "BACKEND_URL", fallback: "http://127.0.0.1:8000")) }
+    static var dashboardURL: String {
+        stripSlash(setting("dashboardURL", env: "STREAMLIT_DASHBOARD_URL", fallback: "http://127.0.0.1:8501"))
+    }
+    static var dashboardHost: String { (URL(string: dashboardURL)?.host ?? "").lowercased() }
+    static var apiKey: String { setting("apiKey", env: "LIFE_API_KEY", fallback: "") }
+
+    /// Attach `X-API-Key` when a cloud key is configured.
+    static func authorize(_ req: inout URLRequest) {
+        let key = apiKey
+        if !key.isEmpty {
+            req.setValue(key, forHTTPHeaderField: "X-API-Key")
+        }
+    }
+}
+
 // =============================================================================
 // LifeAnalytics.app — Clean-Room Native macOS Menu Bar Agent (v7.0 Hyper-Focus)
 //
@@ -143,10 +178,12 @@ struct HyperFocusRules {
         let catLower = snap.app_category.lowercased()
         let isBrowser = BrowserRegistry.allSupportedBundleIDs.contains(snap.bundle_id)
 
-        // Never loop on already-redirected Shield URL or local LifeAnalytics dashboard
+        // Never loop on already-redirected Shield URL or local/cloud LifeAnalytics dashboard
+        let dashHost = LifeConfig.dashboardHost
         if urlLower.contains("focustime_blocked=1")
             || domLower == "127.0.0.1"
             || domLower == "localhost"
+            || (!dashHost.isEmpty && (domLower == dashHost || domLower.hasSuffix("." + dashHost)))
             || titleLower.contains("lifeanalytics")
             || titleLower.contains("hyper focus đang bật") {
             return nil
@@ -454,13 +491,18 @@ final class MacOSCollectorEngine {
         isPromptingPermissions = true
         deniedAutomationBundles.removeAll()
 
-        DispatchQueue.main.async {
+        let promptAndCheckAX: () -> Bool = {
             let promptKey = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
             let trusted = AXIsProcessTrustedWithOptions([promptKey: true] as CFDictionary)
             if !trusted {
                 self.openSystemSettingsPane("Privacy_Accessibility")
             }
+            return trusted
         }
+
+        let axInitiallyTrusted: Bool = Thread.isMainThread
+            ? promptAndCheckAX()
+            : DispatchQueue.main.sync(execute: promptAndCheckAX)
 
         DispatchQueue.global(qos: .userInitiated).async {
             defer {
@@ -483,12 +525,12 @@ final class MacOSCollectorEngine {
                 targets.append(bid)
             }
 
-            var anyDeniedOrNeedsSettings = targets.isEmpty
+            var anyExplicitlyDenied = false
             for bid in targets {
                 let status = self.checkAutomationPermission(bundleID: bid, askUser: true)
                 _ = self.checkAutomationPermission(bundleID: bid, askUser: true, eventID: AEEventID(kAESetData))
                 if status == -1743 {
-                    anyDeniedOrNeedsSettings = true
+                    anyExplicitlyDenied = true
                 } else {
                     let scriptSrc = """
                     tell application id "\(bid)"
@@ -498,13 +540,14 @@ final class MacOSCollectorEngine {
                     var errDict: NSDictionary?
                     let appleScript = NSAppleScript(source: scriptSrc)
                     _ = appleScript?.executeAndReturnError(&errDict)
-                    if errDict != nil {
-                        anyDeniedOrNeedsSettings = true
+                    if let errNum = errDict?[NSAppleScript.errorNumber] as? Int, errNum == -1743 {
+                        anyExplicitlyDenied = true
                     }
                 }
             }
 
-            if anyDeniedOrNeedsSettings {
+            // Never hijack System Settings away from Privacy_Accessibility when Accessibility is still needed
+            if axInitiallyTrusted && anyExplicitlyDenied {
                 DispatchQueue.main.async {
                     self.openSystemSettingsPane("Privacy_Automation")
                 }
@@ -569,7 +612,7 @@ final class MacOSCollectorEngine {
     func redirectDistractingBrowserTab(bundleID: String, blockedDomain: String) -> Bool {
         guard BrowserRegistry.allSupportedBundleIDs.contains(bundleID) else { return false }
         let encoded = blockedDomain.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? blockedDomain
-        let shieldURL = "http://127.0.0.1:8501/?focustime_blocked=1&domain=\(encoded)"
+        let shieldURL = "\(LifeConfig.dashboardURL)/?focustime_blocked=1&domain=\(encoded)"
         let script: String
         if BrowserRegistry.webkitBundleIDs.contains(bundleID) {
             script = """
@@ -686,6 +729,29 @@ final class MacOSCollectorEngine {
 }
 
 // =============================================================================
+// Daylight Chronometer Design System (Unified Native macOS Sheet Tokens)
+// =============================================================================
+
+struct DeepWorkTheme {
+    static let air = Color(red: 0.969, green: 0.984, blue: 1.000)         // #F7FBFF
+    static let surface = Color.white                                       // #FFFFFF
+    static let well = Color(red: 0.965, green: 0.976, blue: 0.988)        // #F6F9FC
+    static let glacier = Color(red: 0.933, green: 0.957, blue: 0.980)     // #EEF4FA
+    static let line = Color(red: 0.882, green: 0.918, blue: 0.953)        // #E1EAF3
+    static let hairline = Color(red: 0.925, green: 0.949, blue: 0.973)    // #ECF2F8
+    static let ink = Color(red: 0.055, green: 0.118, blue: 0.180)         // #0E1E2E
+    static let muted = Color(red: 0.357, green: 0.431, blue: 0.510)       // #5B6E82
+    static let cobalt = Color(red: 0.114, green: 0.388, blue: 0.929)      // #1D63ED
+    static let cobaltSoft = Color(red: 0.929, green: 0.957, blue: 1.000)  // #EDF4FF
+    static let mint = Color(red: 0.075, green: 0.541, blue: 0.388)        // #138A63
+    static let mintSoft = Color(red: 0.910, green: 0.969, blue: 0.945)    // #E8F7F1
+    static let amber = Color(red: 0.788, green: 0.478, blue: 0.086)       // #C97A16
+    static let amberSoft = Color(red: 0.996, green: 0.953, blue: 0.780)   // #FEF3C7
+    static let coral = Color(red: 0.851, green: 0.176, blue: 0.294)       // #D92D4B
+    static let coralSoft = Color(red: 1.000, green: 0.941, blue: 0.953)   // #FFF0F3
+}
+
+// =============================================================================
 // Layer 2 Blocker: Always-On-Top Full-Screen Native macOS Hyper-Focus Shield
 // =============================================================================
 
@@ -697,87 +763,129 @@ struct HyperFocusShieldOverlayView: View {
 
     var body: some View {
         ZStack {
-            LinearGradient(
-                colors: [
-                    Color(red: 0.16, green: 0.03, blue: 0.06),
-                    Color(red: 0.05, green: 0.08, blue: 0.16),
-                ],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
-            .ignoresSafeArea()
+            DeepWorkTheme.air
+                .ignoresSafeArea()
 
-            VStack(spacing: 22) {
-                Text("🛡️")
-                    .font(.system(size: 76))
+            VStack(alignment: .leading, spacing: 20) {
+                HStack(spacing: 8) {
+                    Text("Hyper Focus đang bật")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(DeepWorkTheme.cobalt)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(DeepWorkTheme.cobaltSoft)
+                        .cornerRadius(6)
+
+                    Text(
+                        vm.focusTimeRemainingSec > 0
+                            ? "Còn lại \(vm.formatHMS(Double(vm.focusTimeRemainingSec)))"
+                            : "Phiên bảo vệ đang hoạt động"
+                    )
+                        .font(.system(size: 12, weight: .semibold).monospacedDigit())
+                        .foregroundColor(DeepWorkTheme.mint)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(DeepWorkTheme.mintSoft)
+                        .cornerRadius(6)
+
+                    Text("Đã giữ \(max(1, vm.blockedAttempts)) lần")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(DeepWorkTheme.muted)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(DeepWorkTheme.glacier)
+                        .cornerRadius(6)
+                }
 
                 Text(
                     blockedTarget.contains(".")
-                        ? "HYPER FOCUS ĐANG BẬT — ĐÃ CHẶN TRANG XAO NHÃNG: \(blockedTarget)!"
-                        : "HYPER FOCUS ĐANG BẬT — ĐÃ KHÓA ỨNG DỤNG / GAME: \(blockedTarget)!"
+                        ? "Đã giữ mạch làm việc sâu trước \(blockedTarget)"
+                        : "Đã tạm khóa ứng dụng giải trí \(blockedTarget)"
                 )
-                    .font(.system(size: 27, weight: .black))
-                    .foregroundColor(Color(red: 0.99, green: 0.65, blue: 0.65))
-                    .multilineTextAlignment(.center)
+                .font(.system(size: 26, weight: .semibold))
+                .foregroundColor(DeepWorkTheme.ink)
+                .lineLimit(3)
+                .fixedSize(horizontal: false, vertical: true)
 
-                HStack(spacing: 16) {
-                    Text("🚫 Mục tiêu vừa chặn: \(blockedTarget)")
-                        .font(.system(size: 16, weight: .bold))
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 8)
-                        .background(Color.red.opacity(0.28))
-                        .cornerRadius(999)
+                Text("Mỗi lần ngắt quãng sang mạng xã hội hoặc trò chơi khiến não bộ cần trung bình 23 phút để khôi phục lại độ sâu tập trung. Đóng nội dung gây xao nhãng để hoàn thành mục tiêu hôm nay.")
+                    .font(.system(size: 14.5, weight: .regular))
+                    .foregroundColor(DeepWorkTheme.muted)
+                    .lineSpacing(4)
+                    .fixedSize(horizontal: false, vertical: true)
 
-                    Text("⏱ Còn lại: \(vm.formatHMS(Double(vm.focusTimeRemainingSec)))")
-                        .font(.system(size: 16, weight: .heavy, design: .monospaced))
-                        .foregroundColor(.yellow)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 8)
-                        .background(Color.white.opacity(0.10))
-                        .cornerRadius(999)
+                HStack(spacing: 14) {
+                    Button(action: onReturnToWork) {
+                        Text("Quay lại cửa sổ làm việc")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 22)
+                            .padding(.vertical, 11)
+                            .background(DeepWorkTheme.cobalt)
+                            .cornerRadius(9)
+                    }
+                    .buttonStyle(.plain)
 
-                    Text("🛡️ Đã chặn \(max(1, vm.blockedAttempts)) lần xao nhãng")
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundColor(.cyan)
+                    Button(action: onEmergencyStop) {
+                        Text("Tắt Hyper Focus")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundColor(DeepWorkTheme.muted)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 11)
+                            .background(DeepWorkTheme.glacier)
+                            .cornerRadius(9)
+                    }
+                    .buttonStyle(.plain)
                 }
-
-                Text("Mỗi lần chuyển sang mạng xã hội làm tiêu tốn ~23 phút để não bộ lấy lại trạng thái Deep Flow.\nHãy đóng tab xao nhãng và quay lại hoàn thành mục tiêu ngay lúc này!")
-                    .font(.system(size: 16))
-                    .foregroundColor(.white.opacity(0.88))
-                    .multilineTextAlignment(.center)
-                    .frame(maxWidth: 680)
-
-                Button(action: onReturnToWork) {
-                    Text("🚀 Đóng Tab Xao Nhãng & Quay Lại Học / Code Ngay")
-                        .font(.system(size: 18, weight: .heavy))
-                        .foregroundColor(.black)
-                        .padding(.horizontal, 34)
-                        .padding(.vertical, 16)
-                        .background(Color(red: 0.06, green: 0.82, blue: 0.54))
-                        .cornerRadius(14)
-                }
-                .buttonStyle(.plain)
-                .padding(.top, 8)
-
-                Button(action: onEmergencyStop) {
-                    Text("Tắt Hyper Focus khẩn cấp")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundColor(.white.opacity(0.55))
-                        .underline()
-                }
-                .buttonStyle(.plain)
-                .padding(.top, 14)
+                .padding(.top, 4)
             }
-            .padding(42)
+            .padding(40)
+            .frame(maxWidth: 580, alignment: .leading)
+            .background(DeepWorkTheme.surface)
+            .overlay(
+                RoundedRectangle(cornerRadius: 16)
+                    .stroke(DeepWorkTheme.line, lineWidth: 1)
+            )
+            .cornerRadius(16)
+            .shadow(color: Color.black.opacity(0.05), radius: 24, x: 0, y: 10)
+            .padding(32)
         }
-        .preferredColorScheme(.dark)
+        .preferredColorScheme(.light)
     }
 }
 
 final class HyperFocusShieldController {
     static let shared = HyperFocusShieldController()
-    private var shieldWindow: NSWindow?
+    private var shieldWindows: [NSWindow] = []
     private(set) var isVisible: Bool = false
+
+    private init() {
+        NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self = self, self.isVisible else { return }
+            let frames = NSScreen.screens.map { $0.frame }
+            for (idx, win) in self.shieldWindows.enumerated() where idx < frames.count {
+                win.setFrame(frames[idx], display: true)
+            }
+        }
+    }
+
+    private func makeShieldWindow(frame: NSRect) -> NSWindow {
+        let win = NSWindow(
+            contentRect: frame,
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        win.level = .screenSaver
+        win.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+        win.isOpaque = false
+        win.backgroundColor = NSColor(calibratedRed: 0.96, green: 0.98, blue: 1.0, alpha: 0.96)
+        win.isReleasedWhenClosed = false
+        return win
+    }
 
     func presentShield(
         blockedTarget: String,
@@ -786,45 +894,49 @@ final class HyperFocusShieldController {
         vm: AgentViewModel
     ) {
         DispatchQueue.main.async {
-            let screenFrame = NSScreen.main?.frame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-            if self.shieldWindow == nil {
-                let win = NSWindow(
-                    contentRect: screenFrame,
-                    styleMask: [.borderless],
-                    backing: .buffered,
-                    defer: false
-                )
-                win.level = .screenSaver
-                win.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
-                win.isOpaque = false
-                win.backgroundColor = NSColor.black.withAlphaComponent(0.94)
-                win.isReleasedWhenClosed = false
-                self.shieldWindow = win
-            } else {
-                self.shieldWindow?.setFrame(screenFrame, display: true)
+            let frames: [NSRect] = NSScreen.screens.isEmpty
+                ? [NSRect(x: 0, y: 0, width: 1440, height: 900)]
+                : NSScreen.screens.map { $0.frame }
+
+            while self.shieldWindows.count < frames.count {
+                self.shieldWindows.append(self.makeShieldWindow(frame: frames[self.shieldWindows.count]))
+            }
+            if self.shieldWindows.count > frames.count {
+                for extra in self.shieldWindows[frames.count...] {
+                    extra.orderOut(nil)
+                }
             }
 
-            let root = HyperFocusShieldOverlayView(
-                vm: vm,
-                blockedTarget: blockedTarget,
-                onReturnToWork: {
-                    self.dismissAndReturnToProductiveWork(
-                        offendingBundleID: offendingBundleID,
-                        offendingPID: offendingPID,
-                        blockedTarget: blockedTarget,
-                        vm: vm
-                    )
-                },
-                onEmergencyStop: {
-                    self.dismissShield()
-                    vm.stopFocusTimeNow()
+            for (idx, frame) in frames.enumerated() {
+                let win = self.shieldWindows[idx]
+                win.setFrame(frame, display: true)
+                let root = HyperFocusShieldOverlayView(
+                    vm: vm,
+                    blockedTarget: blockedTarget,
+                    onReturnToWork: {
+                        self.dismissAndReturnToProductiveWork(
+                            offendingBundleID: offendingBundleID,
+                            offendingPID: offendingPID,
+                            blockedTarget: blockedTarget,
+                            vm: vm
+                        )
+                    },
+                    onEmergencyStop: {
+                        self.dismissShield()
+                        vm.stopFocusTimeNow()
+                    }
+                )
+                win.contentView = NSHostingView(rootView: root)
+                if idx == 0 {
+                    win.makeKeyAndOrderFront(nil)
+                } else {
+                    win.orderFrontRegardless()
                 }
-            )
-            self.shieldWindow?.contentView = NSHostingView(rootView: root)
-            self.shieldWindow?.makeKeyAndOrderFront(nil)
+            }
+
             NSApplication.shared.activate(ignoringOtherApps: true)
             if !self.isVisible {
-                if let sound = NSSound(named: NSSound.Name("Funk")) {
+                if let sound = NSSound(named: NSSound.Name("Glass")) {
                     sound.play()
                 } else {
                     NSSound.beep()
@@ -836,7 +948,9 @@ final class HyperFocusShieldController {
 
     func dismissShield() {
         DispatchQueue.main.async {
-            self.shieldWindow?.orderOut(nil)
+            for win in self.shieldWindows {
+                win.orderOut(nil)
+            }
             self.isVisible = false
         }
     }
@@ -865,7 +979,7 @@ final class HyperFocusShieldController {
             DispatchQueue.main.async {
                 if let safeApp = vm.lastProductiveApp, !safeApp.isTerminated {
                     safeApp.activate()
-                } else if let url = URL(string: "http://127.0.0.1:8501") {
+                } else if let url = URL(string: LifeConfig.dashboardURL) {
                     NSWorkspace.shared.open(url)
                 }
             }
@@ -881,9 +995,10 @@ final class AgentViewModel: ObservableObject {
     @Published var backendOnline: Bool = false
     @Published var axTrusted: Bool = AXIsProcessTrusted()
     @Published var automationStatus: String = "needs_consent"
-    @Published var liveApp: String = "Starting..."
+    @Published var liveIsIdle: Bool = false
+    @Published var liveApp: String = "Đang nhận diện cửa sổ..."
     @Published var liveDomain: String = ""
-    @Published var liveCategory: String = "Productivity"
+    @Published var liveCategory: String = "Neutral"
     @Published var liveLevel: Int = 0
     @Published var liveStreakSec: Double = 0
     @Published var pulseScore: Double = 0
@@ -905,12 +1020,100 @@ final class AgentViewModel: ObservableObject {
     @Published var selectedBlockLevel: Int = 1
     @Published var pausedUntil: Date? = nil
 
-    @Published var aiHeadline: String = "Đang đồng bộ gợi ý AI thời gian thực..."
-    @Published var aiSuggestion: String = "Mở IDE hoặc tài liệu học tập để nhận gợi ý hành động tự động."
+    @Published var aiHeadline: String = "Sẵn sàng ghi nhận nhịp tập trung thực tế"
+    @Published var aiSuggestion: String = "Mở trình soạn thảo mã hoặc tài liệu học tập để nhận gợi ý hành động tự động."
     @Published var aiProvider: String = "rule_fallback"
 
-    let backendURL = ProcessInfo.processInfo.environment["BACKEND_URL"] ?? "http://127.0.0.1:8000"
-    var onStatusBarUpdate: ((String) -> Void)?
+    private static let categoryVI: [String: String] = [
+        "Coding": "Lập trình",
+        "Education": "Học tập",
+        "Productivity": "Hiệu suất",
+        "Neutral": "Trung tính",
+        "Social Media": "Mạng xã hội",
+        "Entertainment": "Giải trí",
+        "Personal": "Cá nhân",
+        "Other": "Khác",
+    ]
+
+    private static let paceVI: [String: String] = [
+        "Goal met!": "Đạt mục tiêu ngày",
+        "On pace": "Đúng tiến độ",
+        "Tight pace": "Cần tăng nhịp",
+    ]
+
+    func localizedCategory(_ raw: String) -> String {
+        Self.categoryVI[raw] ?? (raw.isEmpty ? "Trung tính" : raw)
+    }
+
+    func localizedPace(_ raw: String) -> String {
+        if !backendOnline && focusWorkSec <= 0 {
+            return "Chờ máy chủ"
+        }
+        return Self.paceVI[raw] ?? raw
+    }
+
+    var paceColor: Color {
+        if !backendOnline && focusWorkSec <= 0 {
+            return DeepWorkTheme.muted
+        }
+        if goalPaceMessage.lowercased().contains("tight") {
+            return DeepWorkTheme.amber
+        }
+        return DeepWorkTheme.mint
+    }
+
+    var localizedAIProvider: String {
+        aiProvider.lowercased().hasPrefix("openai")
+            ? "Gợi ý trực tiếp từ OpenAI"
+            : "Ghi chú nhịp làm việc"
+    }
+
+    func applyLocalObservationFallback(_ snap: NativeObservation) {
+        liveIsIdle = snap.idle_seconds >= 120.0
+        liveApp = snap.app_name.isEmpty ? "Màn hình chính macOS" : snap.app_name
+        liveDomain = snap.domain
+        let appL = snap.app_name.lowercased()
+        let domL = snap.domain.lowercased()
+        let catL = snap.app_category.lowercased()
+        let combined = "\(appL) \(domL) \(snap.window_title.lowercased())"
+
+        if (!BrowserRegistry.allSupportedBundleIDs.contains(snap.bundle_id))
+            && (catL.contains("game") || catL.contains("entertainment")) {
+            liveLevel = -2
+            liveCategory = "Entertainment"
+        } else if ["facebook.com", "fb.com", "tiktok.com", "instagram.com", "threads.net", "reddit.com", "x.com", "twitter.com"]
+            .contains(where: { !domL.isEmpty && (domL == $0 || domL.hasSuffix("." + $0)) }) {
+            liveLevel = -2
+            liveCategory = "Social Media"
+        } else if ["netflix.com", "twitch.tv", "chess.com", "lichess.org", "youtube.com/shorts"]
+            .contains(where: { combined.contains($0) }) {
+            liveLevel = -2
+            liveCategory = "Entertainment"
+        } else if ["zalo", "messenger", "telegram", "discord"]
+            .contains(where: { combined.contains($0) }) {
+            liveLevel = -1
+            liveCategory = "Social Media"
+        } else if ["code", "cursor", "xcode", "pycharm", "intellij", "terminal", "iterm", "warp", "github.com", "gitlab.com", "leetcode.com"]
+            .contains(where: { combined.contains($0) }) {
+            liveLevel = 2
+            liveCategory = "Coding"
+        } else if ["coursera.org", "edx.org", "udemy.com", "kaggle.com", "arxiv.org"]
+            .contains(where: { combined.contains($0) }) {
+            liveLevel = 2
+            liveCategory = "Education"
+        } else if ["notion", "obsidian", "preview", "notes", "slack", "docs.google.com", "lifeanalytics", "127.0.0.1", "localhost"]
+            .contains(where: { combined.contains($0) }) {
+            liveLevel = 1
+            liveCategory = "Productivity"
+        } else {
+            liveLevel = 0
+            liveCategory = "Neutral"
+        }
+    }
+
+    var backendURL: String { LifeConfig.backendURL }
+    var onStatusBarUpdate: ((String, String) -> Void)?
+    var onLayoutNeedsSync: (() -> Void)?
     var lastProductiveApp: NSRunningApplication?
     private let guardQueue = DispatchQueue(label: "io.hungdata.LifeAnalytics.hyperfocus.guard")
     private var isGuardRunning: Bool = false
@@ -963,13 +1166,13 @@ final class AgentViewModel: ObservableObject {
 
     func refreshMenuBarTitle() {
         if isPaused {
-            onStatusBarUpdate?("⏸ Paused")
+            onStatusBarUpdate?("pause.circle", " Tạm dừng")
         } else if focusTimeActive && focusTimeRemainingSec > 0 {
-            onStatusBarUpdate?("🛡️ \(formatHMS(Double(focusTimeRemainingSec)))")
-        } else if backendOnline {
-            onStatusBarUpdate?("⚡ \(Int(pulseScore.rounded()))")
+            onStatusBarUpdate?("timer", " \(formatHMS(Double(focusTimeRemainingSec)))")
+        } else if backendOnline && focusWorkSec >= 60 {
+            onStatusBarUpdate?("circle.circle", " \(formatMinutesSummary(focusWorkSec))")
         } else {
-            onStatusBarUpdate?("⚡ LifeAnalytics")
+            onStatusBarUpdate?("circle.circle", " LifeAnalytics")
         }
     }
 
@@ -1043,8 +1246,9 @@ final class AgentViewModel: ObservableObject {
     private func recordBlockedAttemptOnServer(target: String) {
         guard let url = URL(string: "\(backendURL)/api/v1/focustime/record-block") else { return }
         var req = URLRequest(url: url)
+        LifeConfig.authorize(&req)
         req.httpMethod = "POST"
-        req.timeoutInterval = 1.5
+        req.timeoutInterval = 3.0
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try? JSONSerialization.data(
             withJSONObject: ["user_id": "local_user", "blocked_target": target]
@@ -1060,19 +1264,31 @@ final class AgentViewModel: ObservableObject {
         DispatchQueue.global(qos: .utility).async {
             let snap = MacOSCollectorEngine.shared.captureSnapshot(enrichBrowser: true)
             DispatchQueue.main.async {
+                let permChanged = (self.axTrusted != snap.ax_trusted) || (self.automationStatus != snap.automation_status)
                 self.axTrusted = snap.ax_trusted
                 self.automationStatus = snap.automation_status
+                if !self.backendOnline {
+                    self.applyLocalObservationFallback(snap)
+                }
+                if permChanged {
+                    self.onLayoutNeedsSync?()
+                }
             }
-            self.sendHeartbeat(snap: snap)
-            self.fetchLiveStatus()
+            self.sendHeartbeat(snap: snap) { [weak self] in
+                self?.fetchLiveStatus(fallbackSnap: snap)
+            }
         }
     }
 
-    private func sendHeartbeat(snap: NativeObservation) {
-        guard let url = URL(string: "\(backendURL)/api/v1/live/heartbeat") else { return }
+    private func sendHeartbeat(snap: NativeObservation, completion: (() -> Void)? = nil) {
+        guard let url = URL(string: "\(backendURL)/api/v1/live/heartbeat") else {
+            completion?()
+            return
+        }
         var req = URLRequest(url: url)
+        LifeConfig.authorize(&req)
         req.httpMethod = "POST"
-        req.timeoutInterval = 1.6
+        req.timeoutInterval = 4.0
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         let body: [String: Any] = [
             "user_id": "local_user",
@@ -1091,6 +1307,7 @@ final class AgentViewModel: ObservableObject {
         req.httpBody = try? JSONSerialization.data(withJSONObject: body)
 
         URLSession.shared.dataTask(with: req) { data, resp, _ in
+            defer { completion?() }
             guard let http = resp as? HTTPURLResponse, http.statusCode == 200,
                   let data = data,
                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
@@ -1131,10 +1348,11 @@ final class AgentViewModel: ObservableObject {
         }.resume()
     }
 
-    private func fetchLiveStatus() {
+    private func fetchLiveStatus(fallbackSnap: NativeObservation? = nil) {
         guard let url = URL(string: "\(backendURL)/api/v1/live/status?user_id=local_user&goal_hours=\(goalHours)") else { return }
         var req = URLRequest(url: url)
-        req.timeoutInterval = 1.6
+        LifeConfig.authorize(&req)
+        req.timeoutInterval = 4.0
 
         URLSession.shared.dataTask(with: req) { data, resp, _ in
             guard let http = resp as? HTTPURLResponse, http.statusCode == 200,
@@ -1142,6 +1360,9 @@ final class AgentViewModel: ObservableObject {
                   let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
                 DispatchQueue.main.async {
                     self.backendOnline = false
+                    if let snap = fallbackSnap {
+                        self.applyLocalObservationFallback(snap)
+                    }
                     self.refreshMenuBarTitle()
                 }
                 return
@@ -1155,11 +1376,18 @@ final class AgentViewModel: ObservableObject {
             DispatchQueue.main.async {
                 let wasActive = self.focusTimeActive
                 self.backendOnline = true
-                self.liveApp = (cur["app_name"] as? String) ?? "macOS"
-                self.liveDomain = (cur["domain"] as? String) ?? ""
-                self.liveCategory = (cur["category"] as? String) ?? "Neutral"
-                self.liveLevel = (cur["productivity_level"] as? Int) ?? 0
-                self.liveStreakSec = (cur["streak_sec"] as? Double) ?? 0
+                let isTracking = (cur["is_tracking"] as? Bool) ?? false
+                let srvApp = ((cur["app_name"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if isTracking && !srvApp.isEmpty {
+                    self.liveIsIdle = (cur["is_idle"] as? Bool) ?? false
+                    self.liveApp = srvApp
+                    self.liveDomain = (cur["domain"] as? String) ?? ""
+                    self.liveCategory = (cur["category"] as? String) ?? "Neutral"
+                    self.liveLevel = (cur["productivity_level"] as? Int) ?? 0
+                    self.liveStreakSec = (cur["streak_sec"] as? Double) ?? 0
+                } else if let snap = fallbackSnap {
+                    self.applyLocalObservationFallback(snap)
+                }
 
                 self.pulseScore = (today["productivity_pulse"] as? Double) ?? 0
                 self.focusWorkSec = (today["focus_work_sec"] as? Double) ?? 0
@@ -1171,6 +1399,12 @@ final class AgentViewModel: ObservableObject {
                 self.focusTimeActive = (ft["is_active"] as? Bool) ?? false
                 self.focusTimeRemainingSec = (ft["remaining_sec"] as? Int) ?? 0
                 self.activeBlockLevel = (ft["block_level"] as? Int) ?? 1
+                if self.focusTimeActive {
+                    self.selectedBlockLevel = self.activeBlockLevel
+                    if let srvMin = ft["target_minutes"] as? Int, [15, 30, 50].contains(srvMin) {
+                        self.selectedMinutes = srvMin
+                    }
+                }
                 if let srvAttempts = ft["blocked_attempts"] as? Int {
                     self.blockedAttempts = max(self.blockedAttempts, srvAttempts)
                 }
@@ -1205,6 +1439,7 @@ final class AgentViewModel: ObservableObject {
     func refreshAISuggestionNow() {
         guard let url = URL(string: "\(backendURL)/api/v1/ai/refresh-live-suggestion") else { return }
         var req = URLRequest(url: url)
+        LifeConfig.authorize(&req)
         req.httpMethod = "POST"
         req.timeoutInterval = 8.0
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -1219,8 +1454,63 @@ final class AgentViewModel: ObservableObject {
                 if let head = nudge["headline"] as? String { self.aiHeadline = head }
                 if let sug = nudge["suggestion"] as? String { self.aiSuggestion = sug }
                 if let prov = nudge["provider"] as? String { self.aiProvider = prov }
+                self.onLayoutNeedsSync?()
             }
         }.resume()
+    }
+
+    func syncPreviewFromBackendIfOnline(timeoutSec: TimeInterval = 1.0) {
+        guard let url = URL(string: "\(backendURL)/api/v1/live/status?user_id=local_user&goal_hours=\(goalHours)") else { return }
+        var req = URLRequest(url: url)
+        LifeConfig.authorize(&req)
+        req.timeoutInterval = timeoutSec
+        let sem = DispatchSemaphore(value: 0)
+        var fetchedRoot: [String: Any]?
+        URLSession.shared.dataTask(with: req) { data, resp, _ in
+            defer { sem.signal() }
+            guard let http = resp as? HTTPURLResponse, http.statusCode == 200,
+                  let data = data,
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+            fetchedRoot = json
+        }.resume()
+        _ = sem.wait(timeout: .now() + timeoutSec + 0.2)
+        guard let root = fetchedRoot else { return }
+
+        let cur = root["current_activity"] as? [String: Any] ?? [:]
+        let today = root["today"] as? [String: Any] ?? [:]
+        let ft = root["focustime"] as? [String: Any] ?? [:]
+        let nudge = root["live_ai_suggestion"] as? [String: Any] ?? [:]
+        let perms = root["permissions"] as? [String: Any] ?? [:]
+
+        self.backendOnline = true
+        if let srvAX = perms["ax_trusted"] as? Bool {
+            self.axTrusted = srvAX
+        }
+        if let srvAuto = perms["automation_status"] as? String, srvAuto != "unknown" {
+            self.automationStatus = srvAuto
+        }
+        let isTracking = (cur["is_tracking"] as? Bool) ?? false
+        let srvApp = ((cur["app_name"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if isTracking && !srvApp.isEmpty {
+            self.liveIsIdle = (cur["is_idle"] as? Bool) ?? false
+            self.liveApp = srvApp
+            self.liveDomain = (cur["domain"] as? String) ?? ""
+            self.liveCategory = (cur["category"] as? String) ?? "Neutral"
+            self.liveLevel = (cur["productivity_level"] as? Int) ?? 0
+            self.liveStreakSec = (cur["streak_sec"] as? Double) ?? 0
+        }
+        self.pulseScore = (today["productivity_pulse"] as? Double) ?? 0
+        self.focusWorkSec = (today["focus_work_sec"] as? Double) ?? 0
+        self.goalPaceMessage = (today["goal_pace_message"] as? String) ?? "On pace"
+        self.distractionShiftsPerHr = (today["distraction_shifts_per_hour"] as? Double) ?? 0
+        self.commShiftsPerHr = (today["comm_shifts_per_hour"] as? Double) ?? 0
+        self.focusSessionsCompleted = (today["focus_sessions_completed"] as? Int) ?? 0
+        self.focusTimeActive = (ft["is_active"] as? Bool) ?? false
+        self.focusTimeRemainingSec = (ft["remaining_sec"] as? Int) ?? 0
+        self.activeBlockLevel = (ft["block_level"] as? Int) ?? 1
+        if let head = nudge["headline"] as? String, !head.isEmpty { self.aiHeadline = head }
+        if let sug = nudge["suggestion"] as? String, !sug.isEmpty { self.aiSuggestion = sug }
+        if let prov = nudge["provider"] as? String, !prov.isEmpty { self.aiProvider = prov }
     }
 
     func stopFocusTimeNow() {
@@ -1230,6 +1520,7 @@ final class AgentViewModel: ObservableObject {
         refreshMenuBarTitle()
         guard let url = URL(string: "\(backendURL)/api/v1/focustime/stop") else { return }
         var req = URLRequest(url: url)
+        LifeConfig.authorize(&req)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try? JSONSerialization.data(withJSONObject: ["user_id": "local_user"])
@@ -1252,6 +1543,7 @@ final class AgentViewModel: ObservableObject {
 
         guard let url = URL(string: "\(backendURL)/api/v1/focustime/start") else { return }
         var req = URLRequest(url: url)
+        LifeConfig.authorize(&req)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         let payload: [String: Any] = [
@@ -1267,223 +1559,526 @@ final class AgentViewModel: ObservableObject {
 }
 
 // =============================================================================
-// Dark-Mode SwiftUI Popover View (360 x 620)
+// Daylight Chronometer SwiftUI Components & Unified Popover Sheet (388pt)
 // =============================================================================
+
+struct ChronometerBrandMark: View {
+    var body: some View {
+        ZStack {
+            Circle()
+                .stroke(DeepWorkTheme.ink, lineWidth: 1.75)
+                .frame(width: 15, height: 15)
+            Circle()
+                .fill(DeepWorkTheme.cobalt)
+                .frame(width: 5.5, height: 5.5)
+        }
+        .frame(width: 16, height: 16)
+    }
+}
+
+struct SixteenBlocksGoalBar: View {
+    let focusWorkSec: Double
+    let goalHours: Double
+
+    var body: some View {
+        let totalGoalSec = max(900.0, goalHours * 3600.0)
+        let blockSec = totalGoalSec / 16.0
+        HStack(spacing: 3) {
+            ForEach(0..<16, id: \.self) { idx in
+                let rem = max(0.0, focusWorkSec - Double(idx) * blockSec)
+                let ratio = CGFloat(min(1.0, rem / blockSec))
+                GeometryReader { geo in
+                    ZStack(alignment: .leading) {
+                        RoundedRectangle(cornerRadius: 2)
+                            .fill(DeepWorkTheme.glacier)
+                        if ratio > 0 {
+                            RoundedRectangle(cornerRadius: 2)
+                                .fill(DeepWorkTheme.cobalt)
+                                .frame(width: max(2, geo.size.width * ratio))
+                        }
+                    }
+                }
+                .frame(height: 7)
+            }
+        }
+        .frame(height: 7)
+    }
+}
+
+struct DaylightSegmentedControl<Value: Hashable>: View {
+    let options: [(label: String, value: Value)]
+    @Binding var selection: Value
+    var isDisabled: Bool = false
+
+    var body: some View {
+        HStack(spacing: 3) {
+            ForEach(Array(options.enumerated()), id: \.offset) { _, item in
+                let isSelected = (selection == item.value)
+                Button(action: {
+                    if !isDisabled {
+                        selection = item.value
+                    }
+                }) {
+                    Text(item.label)
+                        .font(.system(size: 11.5, weight: isSelected ? .semibold : .medium))
+                        .foregroundColor(isSelected ? DeepWorkTheme.ink : DeepWorkTheme.muted)
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6)
+                        .padding(.horizontal, 4)
+                        .background(
+                            Group {
+                                if isSelected {
+                                    RoundedRectangle(cornerRadius: 6)
+                                        .fill(DeepWorkTheme.surface)
+                                        .shadow(color: Color.black.opacity(0.06), radius: 1.5, x: 0, y: 1)
+                                } else {
+                                    Color.clear
+                                }
+                            }
+                        )
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(3)
+        .background(
+            RoundedRectangle(cornerRadius: 8)
+                .fill(Color(red: 0.906, green: 0.933, blue: 0.965))
+        )
+        .opacity(isDisabled ? 0.80 : 1.0)
+    }
+}
 
 struct PopoverDashboardView: View {
     @ObservedObject var vm: AgentViewModel
 
-    private func badgeColor(_ lvl: Int) -> Color {
+    private func badgePalette(_ lvl: Int) -> (bg: Color, fg: Color) {
         switch lvl {
-        case 2: return Color(red: 0.15, green: 0.39, blue: 0.92)
-        case 1: return Color(red: 0.03, green: 0.57, blue: 0.70)
-        case -1: return Color(red: 0.85, green: 0.47, blue: 0.02)
-        case -2: return Color(red: 0.86, green: 0.15, blue: 0.15)
-        default: return Color.gray
+        case 2: return (DeepWorkTheme.cobaltSoft, Color(red: 0.082, green: 0.286, blue: 0.722))
+        case 1: return (DeepWorkTheme.mintSoft, Color(red: 0.043, green: 0.420, blue: 0.298))
+        case -1: return (DeepWorkTheme.amberSoft, Color(red: 0.573, green: 0.251, blue: 0.055))
+        case -2: return (DeepWorkTheme.coralSoft, Color(red: 0.651, green: 0.106, blue: 0.220))
+        default: return (DeepWorkTheme.glacier, DeepWorkTheme.ink)
         }
     }
 
+    private var statusDotColor: Color {
+        if vm.isPaused { return DeepWorkTheme.amber }
+        if vm.focusTimeActive { return DeepWorkTheme.cobalt }
+        return vm.backendOnline ? DeepWorkTheme.mint : DeepWorkTheme.amber
+    }
+
+    private var statusLabelText: String {
+        if vm.isPaused { return "Đang tạm dừng" }
+        if vm.focusTimeActive { return "Hyper Focus" }
+        return vm.backendOnline ? "Trực tiếp 2s" : "Ngoại tuyến"
+    }
+
+    private var pulseRingColor: Color {
+        if vm.pulseScore <= 0 && vm.focusWorkSec <= 0 { return DeepWorkTheme.line }
+        if vm.pulseScore >= 75 { return DeepWorkTheme.mint }
+        if vm.pulseScore >= 60 { return DeepWorkTheme.cobalt }
+        if vm.pulseScore >= 45 { return DeepWorkTheme.amber }
+        return DeepWorkTheme.coral
+    }
+
+    private var primaryFocusTitle: String {
+        vm.liveDomain.isEmpty ? vm.liveApp : vm.liveDomain
+    }
+
+    private var secondaryFocusContext: String {
+        if vm.isPaused {
+            return "Đã tạm dừng ghi nhận trong 15 phút"
+        }
+        if vm.liveIsIdle {
+            return "Tạm nghỉ do không thao tác"
+        }
+        if !vm.liveDomain.isEmpty {
+            return vm.liveApp
+        }
+        return vm.backendOnline ? "Đang ghi nhận cửa sổ hoạt động" : "Đang đo cục bộ trên macOS"
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text(vm.isPaused ? "⏸ Tracking Paused" : (vm.focusTimeActive ? "🛡️ Hyper Focus ON" : "🟢 Live Tracking (2s)"))
-                    .font(.system(size: 12, weight: .bold))
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 4)
-                    .background(vm.focusTimeActive ? Color.red.opacity(0.28) : Color.blue.opacity(0.25))
-                    .cornerRadius(999)
+        VStack(alignment: .leading, spacing: 0) {
+            // 1. Masthead
+            HStack(alignment: .center, spacing: 8) {
+                ChronometerBrandMark()
+                Text("LifeAnalytics")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundColor(DeepWorkTheme.ink)
                 Spacer()
-                Text(vm.backendOnline ? "API Online" : "API Offline")
-                    .font(.system(size: 11))
-                    .foregroundColor(vm.backendOnline ? .green : .orange)
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(statusDotColor)
+                        .frame(width: 6.5, height: 6.5)
+                    Text(statusLabelText)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(DeepWorkTheme.ink)
+                }
+                .padding(.horizontal, 9)
+                .padding(.vertical, 4)
+                .background(DeepWorkTheme.well)
+                .overlay(RoundedRectangle(cornerRadius: 999).stroke(DeepWorkTheme.line, lineWidth: 1))
+                .cornerRadius(999)
             }
+            .padding(.horizontal, 16)
+            .padding(.top, 13)
+            .padding(.bottom, 11)
+            .background(DeepWorkTheme.surface)
 
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 8) {
-                    Text(vm.axTrusted ? "Accessibility: 🟢 Đã bật" : "Accessibility: 🟠 Cần bật")
-                        .font(.system(size: 10, weight: .semibold))
-                    Spacer()
-                    Text(vm.automationGranted ? "URL Tab: 🟢 Đã bật" : "URL Tab: 🟠 Cần cấp quyền")
-                        .font(.system(size: 10, weight: .semibold))
-                }
-                if !vm.axTrusted || !vm.automationGranted {
-                    Button(action: { vm.requestPermissionsNow() }) {
-                        Text("🔓 Cấp Quyền Đọc Tab Web & Cửa Sổ (Tự Mở Cài Đặt)")
-                            .font(.system(size: 11, weight: .bold))
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 4)
+            Rectangle()
+                .fill(DeepWorkTheme.line)
+                .frame(height: 1)
+
+            // 2. Centerpiece: Live Chronometer & Circular Productivity Pulse Dial
+            VStack(alignment: .leading, spacing: 13) {
+                HStack(alignment: .center, spacing: 14) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        let pal = vm.liveIsIdle
+                            ? (bg: DeepWorkTheme.glacier, fg: DeepWorkTheme.ink)
+                            : badgePalette(vm.liveLevel)
+                        let badgeTitle = vm.liveIsIdle
+                            ? "Đang nghỉ"
+                            : vm.localizedCategory(vm.liveCategory)
+                        Text(badgeTitle)
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundColor(pal.fg)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(pal.bg)
+                            .cornerRadius(5)
+
+                        Text(vm.formatHMS(vm.liveStreakSec))
+                            .font(.system(size: 27, weight: .semibold).monospacedDigit())
+                            .foregroundColor(DeepWorkTheme.ink)
+                            .padding(.top, 1)
+
+                        Text(primaryFocusTitle)
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .foregroundColor(DeepWorkTheme.ink)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+
+                        Text(secondaryFocusContext)
+                            .font(.system(size: 11.5, weight: .regular))
+                            .foregroundColor(DeepWorkTheme.muted)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.orange)
-                }
-                HStack(spacing: 10) {
-                    Button("⚙️ Mở Accessibility") {
-                        MacOSCollectorEngine.shared.openSystemSettingsPane("Privacy_Accessibility")
+                    Spacer(minLength: 6)
+
+                    ZStack {
+                        Circle()
+                            .stroke(DeepWorkTheme.glacier, lineWidth: 5.5)
+                            .frame(width: 64, height: 64)
+                        Circle()
+                            .trim(from: 0, to: CGFloat(min(1.0, max(0.0, vm.pulseScore / 100.0))))
+                            .stroke(
+                                pulseRingColor,
+                                style: StrokeStyle(lineWidth: 5.5, lineCap: .round)
+                            )
+                            .rotationEffect(.degrees(-90))
+                            .frame(width: 64, height: 64)
+                        VStack(spacing: 0) {
+                            Text("\(Int(vm.pulseScore.rounded()))")
+                                .font(.system(size: 17, weight: .semibold).monospacedDigit())
+                                .foregroundColor(DeepWorkTheme.ink)
+                            Text("/100")
+                                .font(.system(size: 9.5, weight: .medium).monospacedDigit())
+                                .foregroundColor(DeepWorkTheme.muted)
+                        }
                     }
-                    Spacer()
-                    Button("🌐 Mở Automation") {
-                        MacOSCollectorEngine.shared.openSystemSettingsPane("Privacy_Automation")
-                    }
                 }
-                .font(.system(size: 10))
+
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(alignment: .firstTextBaseline) {
+                        Text("Tập trung sâu \(vm.formatMinutesSummary(vm.focusWorkSec)) / \(String(format: "%.1fh", vm.goalHours))")
+                            .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                            .foregroundColor(DeepWorkTheme.ink)
+                        Spacer()
+                        Text(vm.localizedPace(vm.goalPaceMessage))
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundColor(vm.paceColor)
+                    }
+                    SixteenBlocksGoalBar(focusWorkSec: vm.focusWorkSec, goalHours: vm.goalHours)
+                }
             }
-            .padding(8)
-            .background(Color.white.opacity(0.06))
-            .cornerRadius(10)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 14)
+            .background(DeepWorkTheme.surface)
 
-            VStack(alignment: .leading, spacing: 5) {
-                HStack {
-                    Text(vm.liveDomain.isEmpty ? vm.liveApp : "\(vm.liveApp) · \(vm.liveDomain)")
-                        .font(.system(size: 13, weight: .bold))
-                        .lineLimit(1)
-                    Spacer()
-                    Text(vm.formatHMS(vm.liveStreakSec))
-                        .font(.system(size: 13, weight: .heavy, design: .monospaced))
-                        .foregroundColor(.yellow)
+            Rectangle()
+                .fill(DeepWorkTheme.line)
+                .frame(height: 1)
+
+            // 3. Hairline Daily Telemetry Ledger
+            HStack(spacing: 0) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("\(vm.focusSessionsCompleted)")
+                        .font(.system(size: 15, weight: .semibold).monospacedDigit())
+                        .foregroundColor(DeepWorkTheme.ink)
+                    Text("Phiên hoàn tất")
+                        .font(.system(size: 11, weight: .regular))
+                        .foregroundColor(DeepWorkTheme.muted)
                 }
-                HStack(spacing: 8) {
-                    Text("\(vm.liveLevel > 0 ? "+\(vm.liveLevel)" : "\(vm.liveLevel)") · \(vm.liveCategory)")
-                        .font(.system(size: 11, weight: .bold))
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 2)
-                        .background(badgeColor(vm.liveLevel))
-                        .cornerRadius(6)
-                    Spacer()
-                    if vm.blockedAttempts > 0 {
-                        Text("🛡️ Đã chặn \(vm.blockedAttempts)")
-                            .font(.system(size: 10.5, weight: .bold))
-                            .foregroundColor(.red)
-                    }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                Rectangle()
+                    .fill(DeepWorkTheme.hairline)
+                    .frame(width: 1, height: 28)
+                    .padding(.horizontal, 10)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(String(format: "%.1f/h", vm.distractionShiftsPerHr))
+                        .font(.system(size: 15, weight: .semibold).monospacedDigit())
+                        .foregroundColor(DeepWorkTheme.ink)
+                    Text("Rời mạch/giờ")
+                        .font(.system(size: 11, weight: .regular))
+                        .foregroundColor(DeepWorkTheme.muted)
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                Rectangle()
+                    .fill(DeepWorkTheme.hairline)
+                    .frame(width: 1, height: 28)
+                    .padding(.horizontal, 10)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(String(format: "%.1f/h", vm.commShiftsPerHr))
+                        .font(.system(size: 15, weight: .semibold).monospacedDigit())
+                        .foregroundColor(DeepWorkTheme.ink)
+                    Text("Trò chuyện/giờ")
+                        .font(.system(size: 11, weight: .regular))
+                        .foregroundColor(DeepWorkTheme.muted)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .padding(9)
-            .background(Color.white.opacity(0.06))
-            .cornerRadius(10)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            .background(DeepWorkTheme.surface)
 
+            Rectangle()
+                .fill(DeepWorkTheme.line)
+                .frame(height: 1)
+
+            // 4. Editorial Studio Note (no decorative sparkles or nested card borders)
             VStack(alignment: .leading, spacing: 4) {
-                HStack {
-                    Text("🤖 AI Suggest · \(vm.aiProvider)")
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundColor(.cyan)
+                HStack(alignment: .center) {
+                    Text(vm.localizedAIProvider)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(DeepWorkTheme.muted)
                     Spacer()
-                    Button("🔄") {
-                        vm.refreshAISuggestionNow()
+                    Button(action: { vm.refreshAISuggestionNow() }) {
+                        Text("Làm mới")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundColor(DeepWorkTheme.cobalt)
                     }
-                    .buttonStyle(.borderless)
-                    .font(.system(size: 11))
+                    .buttonStyle(.plain)
                 }
                 Text(vm.aiHeadline)
-                    .font(.system(size: 11.5, weight: .bold))
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundColor(DeepWorkTheme.ink)
                     .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
                 Text(vm.aiSuggestion)
-                    .font(.system(size: 10.5))
-                    .foregroundColor(.secondary)
+                    .font(.system(size: 11.5, weight: .regular))
+                    .foregroundColor(DeepWorkTheme.muted)
+                    .lineSpacing(1.5)
                     .lineLimit(3)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            .padding(8)
-            .background(Color.cyan.opacity(0.10))
-            .cornerRadius(10)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 11)
+            .background(DeepWorkTheme.surface)
 
-            VStack(alignment: .leading, spacing: 7) {
-                HStack {
-                    Text("🎯 Focus Work: \(vm.formatMinutesSummary(vm.focusWorkSec)) / \(String(format: "%.1fh", vm.goalHours))")
-                        .font(.system(size: 12, weight: .bold))
-                    Spacer()
-                    Text(vm.goalPaceMessage)
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundColor(.cyan)
-                }
-                ProgressView(value: min(1.0, vm.focusWorkSec / max(1.0, vm.goalHours * 3600.0)))
-                    .tint(.cyan)
+            Rectangle()
+                .fill(DeepWorkTheme.line)
+                .frame(height: 1)
 
-                HStack {
-                    VStack(alignment: .leading) {
-                        Text("\(Int(vm.pulseScore.rounded()))")
-                            .font(.system(size: 20, weight: .heavy))
-                            .foregroundColor(.green)
-                        Text("Pulse (0-100)")
-                            .font(.system(size: 10))
-                            .foregroundColor(.secondary)
-                    }
+            // 5. Smart Adaptive macOS Permissions Strip
+            if vm.axTrusted && vm.automationGranted {
+                HStack(spacing: 7) {
+                    Circle()
+                        .fill(DeepWorkTheme.mint)
+                        .frame(width: 6, height: 6)
+                    Text("Quyền cửa sổ và tab trình duyệt đã sẵn sàng")
+                        .font(.system(size: 11, weight: .regular))
+                        .foregroundColor(DeepWorkTheme.muted)
                     Spacer()
-                    VStack(alignment: .leading) {
-                        Text(String(format: "%.1f/hr", vm.distractionShiftsPerHr))
-                            .font(.system(size: 14, weight: .bold))
-                        Text("Distraction shifts")
-                            .font(.system(size: 10))
-                            .foregroundColor(.secondary)
+                    Button("Cài đặt") {
+                        MacOSCollectorEngine.shared.openSystemSettingsPane("Privacy_Automation")
                     }
-                    Spacer()
-                    VStack(alignment: .leading) {
-                        Text(String(format: "%.1f/hr", vm.commShiftsPerHr))
-                            .font(.system(size: 14, weight: .bold))
-                        Text("Comm shifts")
-                            .font(.system(size: 10))
-                            .foregroundColor(.secondary)
+                    .buttonStyle(.plain)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(DeepWorkTheme.cobalt)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+                .background(DeepWorkTheme.surface)
+            } else {
+                VStack(alignment: .leading, spacing: 7) {
+                    HStack(spacing: 12) {
+                        HStack(spacing: 5) {
+                            Circle()
+                                .fill(vm.axTrusted ? DeepWorkTheme.mint : DeepWorkTheme.amber)
+                                .frame(width: 6, height: 6)
+                            Text(vm.axTrusted ? "Cửa sổ: Đã bật" : "Cửa sổ: Cần cấp quyền")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundColor(DeepWorkTheme.ink)
+                        }
+                        Spacer()
+                        HStack(spacing: 5) {
+                            Circle()
+                                .fill(vm.automationGranted ? DeepWorkTheme.mint : DeepWorkTheme.amber)
+                                .frame(width: 6, height: 6)
+                            Text(vm.automationGranted ? "Tab web: Đã bật" : "Tab web: Cần cấp quyền")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundColor(DeepWorkTheme.ink)
+                        }
+                    }
+
+                    HStack(spacing: 8) {
+                        Button(action: { vm.requestPermissionsNow() }) {
+                            Text("Cấp quyền tự động")
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundColor(DeepWorkTheme.ink)
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 5)
+                                .background(DeepWorkTheme.surface)
+                                .overlay(RoundedRectangle(cornerRadius: 6).stroke(DeepWorkTheme.line, lineWidth: 1))
+                                .cornerRadius(6)
+                        }
+                        .buttonStyle(.plain)
+
+                        Spacer()
+
+                        Button("Accessibility") {
+                            MacOSCollectorEngine.shared.openSystemSettingsPane("Privacy_Accessibility")
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(DeepWorkTheme.muted)
+
+                        Text("/")
+                            .font(.system(size: 11))
+                            .foregroundColor(DeepWorkTheme.line)
+
+                        Button("Automation") {
+                            MacOSCollectorEngine.shared.openSystemSettingsPane("Privacy_Automation")
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(DeepWorkTheme.muted)
                     }
                 }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .background(Color(red: 0.996, green: 0.988, blue: 0.961))
             }
-            .padding(9)
-            .background(Color.white.opacity(0.06))
-            .cornerRadius(10)
 
-            VStack(alignment: .leading, spacing: 7) {
-                Text("🛡️ Hyper Focus Shield (Chặn cứng Facebook, TikTok, MXH)")
-                    .font(.system(size: 12, weight: .bold))
+            Rectangle()
+                .fill(DeepWorkTheme.line)
+                .frame(height: 1)
 
-                Picker("Duration", selection: $vm.selectedMinutes) {
-                    Text("15m").tag(15)
-                    Text("30m").tag(30)
-                    Text("50m").tag(50)
+            // 6. Recessed Hyper Focus Control Dock
+            VStack(alignment: .leading, spacing: 9) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text("Khiên Hyper Focus")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundColor(DeepWorkTheme.ink)
+                    Spacer()
+                    Text(
+                        vm.blockedAttempts > 0
+                            ? "Đã giữ nhịp \(vm.blockedAttempts) lần"
+                            : "Tạm khóa MXH và trò chơi"
+                    )
+                    .font(.system(size: 11, weight: vm.blockedAttempts > 0 ? .semibold : .regular).monospacedDigit())
+                    .foregroundColor(vm.blockedAttempts > 0 ? DeepWorkTheme.cobalt : DeepWorkTheme.muted)
                 }
-                .pickerStyle(.segmented)
 
-                Picker("Level", selection: $vm.selectedBlockLevel) {
-                    Text("Standard (-2 MXH)").tag(1)
-                    Text("Strict (-2 & -1 Chat)").tag(2)
-                }
-                .pickerStyle(.segmented)
+                DaylightSegmentedControl(
+                    options: [
+                        ("15 phút", 15),
+                        ("30 phút", 30),
+                        ("50 phút", 50),
+                    ],
+                    selection: $vm.selectedMinutes,
+                    isDisabled: vm.focusTimeActive
+                )
+
+                DaylightSegmentedControl(
+                    options: [
+                        ("Chặn mạng xã hội", 1),
+                        ("Chặn cả tin nhắn", 2),
+                    ],
+                    selection: $vm.selectedBlockLevel,
+                    isDisabled: vm.focusTimeActive
+                )
 
                 Button(action: { vm.toggleFocusTime() }) {
                     Text(
                         vm.focusTimeActive
-                            ? "⏹ Dừng Hyper Focus (\(vm.formatHMS(Double(vm.focusTimeRemainingSec))))"
-                            : "🛡️ Bật \(vm.selectedMinutes)m Hyper Focus"
+                            ? "Dừng Hyper Focus (\(vm.formatHMS(Double(vm.focusTimeRemainingSec))))"
+                            : "Bật Hyper Focus \(vm.selectedMinutes) phút"
                     )
-                    .font(.system(size: 12, weight: .bold))
+                    .font(.system(size: 12.5, weight: .semibold).monospacedDigit())
+                    .foregroundColor(.white)
                     .frame(maxWidth: .infinity)
-                    .padding(.vertical, 5)
+                    .padding(.vertical, 9)
+                    .background(vm.focusTimeActive ? DeepWorkTheme.coral : DeepWorkTheme.cobalt)
+                    .cornerRadius(8)
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(vm.focusTimeActive ? .red : .blue)
+                .buttonStyle(.plain)
             }
-            .padding(9)
-            .background(Color.white.opacity(0.06))
-            .cornerRadius(10)
+            .padding(.horizontal, 16)
+            .padding(.top, 12)
+            .padding(.bottom, 12)
+            .background(DeepWorkTheme.well)
 
-            Spacer()
+            Rectangle()
+                .fill(DeepWorkTheme.line)
+                .frame(height: 1)
 
+            // 7. Quiet Utility Footer
             HStack {
-                Button(vm.isPaused ? "▶ Resume" : "⏸ Pause 15m") {
-                    vm.togglePause15Min()
+                Button(action: { vm.togglePause15Min() }) {
+                    Text(vm.isPaused ? "Tiếp tục ghi" : "Tạm dừng 15p")
                 }
+                .buttonStyle(.plain)
+                .foregroundColor(DeepWorkTheme.muted)
+
                 Spacer()
-                Button("📊 Open Web Dashboard") {
-                    if let url = URL(string: "http://127.0.0.1:8501") {
+
+                Button(action: {
+                    if let url = URL(string: LifeConfig.dashboardURL) {
                         NSWorkspace.shared.open(url)
                     }
+                }) {
+                    Text("Mở bảng điều khiển")
                 }
+                .buttonStyle(.plain)
+                .foregroundColor(DeepWorkTheme.cobalt)
+
                 Spacer()
-                Button("Quit") {
+
+                Button(action: {
                     NSApplication.shared.terminate(nil)
+                }) {
+                    Text("Thoát")
                 }
+                .buttonStyle(.plain)
+                .foregroundColor(DeepWorkTheme.muted)
             }
-            .font(.system(size: 11, weight: .semibold))
+            .font(.system(size: 11.5, weight: .medium))
+            .padding(.horizontal, 16)
+            .padding(.vertical, 9)
+            .background(DeepWorkTheme.well)
         }
-        .padding(12)
-        .frame(width: 360, height: 620)
-        .preferredColorScheme(.dark)
+        .frame(width: 388)
+        .background(DeepWorkTheme.surface)
+        .preferredColorScheme(.light)
     }
 }
 
@@ -1495,21 +2090,66 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
     private let popover = NSPopover()
     private let viewModel = AgentViewModel()
+    private var hostingController: NSHostingController<PopoverDashboardView>!
     private var heartbeatTimer: Timer?
     private var guardTimer: Timer?
 
+    private func applyStatusBarAppearance(symbolName: String, text: String) {
+        guard let button = statusItem.button else { return }
+        if let img = NSImage(systemSymbolName: symbolName, accessibilityDescription: "LifeAnalytics") {
+            img.isTemplate = true
+            button.image = img
+            button.imagePosition = .imageLeading
+        }
+        button.font = NSFont.monospacedDigitSystemFont(ofSize: 12.5, weight: .medium)
+        button.title = text
+    }
+
+    private func measureAndApplyPopoverSize() {
+        guard let hc = hostingController else { return }
+        hc.view.layoutSubtreeIfNeeded()
+        let fitted = hc.view.fittingSize
+        if fitted.width > 0 && fitted.height > 0 {
+            let target = NSSize(width: 388, height: ceil(fitted.height))
+            if popover.contentSize != target {
+                popover.contentSize = target
+            }
+        }
+    }
+
+    private func syncPopoverContentSize() {
+        measureAndApplyPopoverSize()
+        DispatchQueue.main.async { [weak self] in
+            self?.measureAndApplyPopoverSize()
+        }
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        statusItem.button?.title = "⚡ LifeAnalytics"
+        applyStatusBarAppearance(symbolName: "circle.circle", text: " LifeAnalytics")
         statusItem.button?.action = #selector(togglePopover(_:))
         statusItem.button?.target = self
 
-        popover.contentSize = NSSize(width: 360, height: 620)
+        let hc = NSHostingController(rootView: PopoverDashboardView(vm: viewModel))
+        if #available(macOS 13.0, *) {
+            hc.sizingOptions = [.preferredContentSize]
+        }
+        hostingController = hc
+        popover.appearance = NSAppearance(named: .aqua)
         popover.behavior = .transient
-        popover.contentViewController = NSHostingController(rootView: PopoverDashboardView(vm: viewModel))
+        popover.contentViewController = hc
+        syncPopoverContentSize()
 
-        viewModel.onStatusBarUpdate = { [weak self] title in
-            self?.statusItem.button?.title = title
+        viewModel.onStatusBarUpdate = { [weak self] symbolName, text in
+            guard let self = self else { return }
+            self.applyStatusBarAppearance(symbolName: symbolName, text: text)
+            if self.popover.isShown {
+                self.syncPopoverContentSize()
+            }
+        }
+        viewModel.onLayoutNeedsSync = { [weak self] in
+            guard let self = self, self.popover.isShown else { return }
+            self.syncPopoverContentSize()
         }
 
         viewModel.tickHeartbeat()
@@ -1526,6 +2166,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if popover.isShown {
             popover.performClose(sender)
         } else {
+            syncPopoverContentSize()
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
             NSApplication.shared.activate(ignoringOtherApps: true)
         }
@@ -1533,8 +2174,120 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 }
 
 // =============================================================================
-// Entrypoint (`--headless-once` CLI Probe OR Menu Bar GUI App)
+// Entrypoint (`--headless-once`, `--render-ui-preview <dir>`, OR Menu Bar GUI App)
 // =============================================================================
+
+func renderSwiftUIViewToPNG<V: View>(_ rootView: V, size: NSSize, outputURL: URL) throws {
+    let hosting = NSHostingView(rootView: rootView.environment(\.colorScheme, .light))
+    hosting.appearance = NSAppearance(named: .aqua)
+    if size.height <= 0 {
+        hosting.frame = NSRect(origin: .zero, size: NSSize(width: size.width, height: 10))
+        hosting.layoutSubtreeIfNeeded()
+        let fitted = hosting.fittingSize
+        hosting.frame = NSRect(
+            origin: .zero,
+            size: NSSize(width: size.width, height: max(320, ceil(fitted.height)))
+        )
+    } else {
+        hosting.frame = NSRect(origin: .zero, size: size)
+    }
+    hosting.layoutSubtreeIfNeeded()
+    guard let rep = hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds) else {
+        throw NSError(domain: "LifeAnalyticsPreview", code: 1)
+    }
+    hosting.cacheDisplay(in: hosting.bounds, to: rep)
+    guard let pngData = rep.representation(using: .png, properties: [:]) else {
+        throw NSError(domain: "LifeAnalyticsPreview", code: 2)
+    }
+    try pngData.write(to: outputURL)
+}
+
+if let idx = CommandLine.arguments.firstIndex(of: "--render-ui-preview"),
+   idx + 1 < CommandLine.arguments.count {
+    let app = NSApplication.shared
+    app.setActivationPolicy(.prohibited)
+    app.appearance = NSAppearance(named: .aqua)
+    let outDir = URL(fileURLWithPath: CommandLine.arguments[idx + 1], isDirectory: true)
+    try? FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
+
+    let snap = MacOSCollectorEngine.shared.captureSnapshot(enrichBrowser: false)
+    let previewVM = AgentViewModel()
+    previewVM.axTrusted = snap.ax_trusted
+    previewVM.automationStatus = snap.automation_status
+    previewVM.applyLocalObservationFallback(snap)
+    previewVM.syncPreviewFromBackendIfOnline()
+
+    try? renderSwiftUIViewToPNG(
+        PopoverDashboardView(vm: previewVM),
+        size: NSSize(width: 388, height: 0),
+        outputURL: outDir.appendingPathComponent("08_macos_popover.png")
+    )
+
+    let ungrantedVM = AgentViewModel()
+    ungrantedVM.backendOnline = true
+    ungrantedVM.axTrusted = false
+    ungrantedVM.automationStatus = "needs_consent"
+    ungrantedVM.liveApp = "Visual Studio Code"
+    ungrantedVM.liveDomain = "github.com"
+    ungrantedVM.liveCategory = "Coding"
+    ungrantedVM.liveLevel = 2
+    ungrantedVM.liveStreakSec = 1485
+    ungrantedVM.pulseScore = 88
+    ungrantedVM.focusWorkSec = 6300
+    ungrantedVM.goalPaceMessage = "On pace"
+    ungrantedVM.focusSessionsCompleted = 3
+    ungrantedVM.distractionShiftsPerHr = 0.8
+    ungrantedVM.commShiftsPerHr = 1.2
+    ungrantedVM.focusTimeActive = true
+    ungrantedVM.focusTimeRemainingSec = 1640
+    ungrantedVM.activeBlockLevel = 2
+    ungrantedVM.selectedBlockLevel = 2
+    ungrantedVM.selectedMinutes = 50
+    ungrantedVM.blockedAttempts = 4
+    ungrantedVM.aiProvider = "openai:gpt-4o-mini"
+    ungrantedVM.aiHeadline = "Đang giữ mạch lập trình sâu trên github.com"
+    ungrantedVM.aiSuggestion = "Bạn đã hoàn thành 1h 45m làm việc sâu hôm nay với chỉ số nhịp 88/100. Duy trì chu kỳ hiện tại thêm 20 phút trước khi nghỉ mắt."
+
+    try? renderSwiftUIViewToPNG(
+        PopoverDashboardView(vm: ungrantedVM),
+        size: NSSize(width: 388, height: 0),
+        outputURL: outDir.appendingPathComponent("10_macos_popover_permissions_needed.png")
+    )
+
+    try? renderSwiftUIViewToPNG(
+        HyperFocusShieldOverlayView(
+            vm: ungrantedVM,
+            blockedTarget: "facebook.com",
+            onReturnToWork: {},
+            onEmergencyStop: {}
+        ),
+        size: NSSize(width: 1280, height: 800),
+        outputURL: outDir.appendingPathComponent("09_macos_shield.png")
+    )
+
+    let extremeVM = AgentViewModel()
+    extremeVM.backendOnline = true
+    extremeVM.axTrusted = true
+    extremeVM.automationStatus = "granted"
+    extremeVM.liveIsIdle = true
+    extremeVM.liveApp = "Google Chrome Canary Developer Edition - Very Long Window Name Exceeding Two Hundred Characters To Probe Layout Stability And Tail Truncation Without Clipping"
+    extremeVM.liveDomain = "sub.deeply-nested.enterprise-documentation-portal-with-very-long-hostname.example.org"
+    extremeVM.liveCategory = "Entertainment"
+    extremeVM.liveLevel = -2
+    extremeVM.liveStreakSec = 0
+    extremeVM.pulseScore = 42
+    extremeVM.focusWorkSec = 14400
+    extremeVM.goalPaceMessage = "Goal met!"
+    extremeVM.aiHeadline = "Tiêu đề ghi chú cực dài vượt quá hai dòng nhằm kiểm tra giới hạn hiển thị và tự động giãn chiều cao của NSPopover trên macOS"
+    extremeVM.aiSuggestion = "Nội dung hướng dẫn chi tiết dài hơn ba dòng văn bản liên tục để xác nhận khung bố cục 388pt luôn cắt đuôi mượt mà, giữ nguyên đường kẻ phân tách 1pt và không bao giờ tràn ra ngoài mép cửa sổ."
+
+    try? renderSwiftUIViewToPNG(
+        PopoverDashboardView(vm: extremeVM),
+        size: NSSize(width: 388, height: 0),
+        outputURL: outDir.appendingPathComponent("11_macos_popover_extreme_edge.png")
+    )
+    exit(0)
+}
 
 if CommandLine.arguments.contains("--headless-once") {
     let obs = MacOSCollectorEngine.shared.captureSnapshot(enrichBrowser: false)
