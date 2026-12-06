@@ -99,7 +99,7 @@ flowchart LR
 
 | Giai đoạn | Thành viên | Trọng tâm Nghiên cứu & Cải tiến | Module sở hữu |
 | :---: | :--- | :--- | :--- |
-| **GĐ 1** | **Hưng** *(Team Lead)* | Thu thập tín hiệu thời gian thực, Adaptive Passive Reading & Sweep-Line Attribution | [`macos_app/`](./macos_app/), [`desktop_agent/`](./desktop_agent/), [`data_pipeline/`](./data_pipeline/) |
+| **GĐ 1** | **Hưng**  | Thu thập tín hiệu thời gian thực, Adaptive Passive Reading & Sweep-Line Attribution | [`macos_app/`](./macos_app/), [`desktop_agent/`](./desktop_agent/), [`data_pipeline/`](./data_pipeline/) |
 | **GĐ 2** | **Khánh** | Task-Level Session Hysteresis, Time-Series Aggregation & PII/Secret Redaction | [`backend/`](./backend/) |
 | **GĐ 3** | **Ming** | Bộ phân loại lai 3 tầng, Cá nhân hoá Focus Score & AI Coach theo chuỗi thời gian | [`ml_engine/`](./ml_engine/) |
 | **GĐ 4** | **Quốc Việt** | Đo lường chú ý đa tín hiệu trên Web & Can thiệp chống xao nhãng thích ứng (JITAI) | [`web_workspace/`](./web_workspace/) |
