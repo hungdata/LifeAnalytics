@@ -180,8 +180,9 @@ def test_swift_shield_eliminates_fullscreen_screensaver_lockup_invariants() -> N
     assert "hosting.autoresizingMask = [.width, .height]" in swift_src
     assert "win.isMovableByWindowBackground = false" in swift_src
     assert "yieldActivation(to:" in swift_src
-    assert "final class LocalShieldHTTPServer" in swift_src
-    assert "SO_NOSIGPIPE" in swift_src
+    assert 'defaultDashboardURL = "https://deep-work-time.streamlit.app"' in swift_src
+    assert 'let shieldURL = "\\(LifeConfig.dashboardURL)/?focustime_blocked=1&domain=\\(encoded)"' in swift_src
+    assert "LocalShieldHTTPServer" not in swift_src
     assert 'Text("Quay về")' in swift_src
     assert 'defaultSafeReturnURL = "https://www.google.com"' in swift_src
     assert "func appleScriptEscaped(" in swift_src

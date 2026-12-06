@@ -4,7 +4,6 @@ import CommonCrypto
 import CoreAudio
 import CoreGraphics
 import CoreServices
-import Darwin
 import Foundation
 import SwiftUI
 
@@ -761,11 +760,12 @@ final class MacOSCollectorEngine {
         return cleanOut == "redirected" || cleanOut == "already_safe"
     }
 
-    /// Layer 1 Blocker: Redirects distracting browser tab to instant local `deep-work-time` shield page.
+    /// Layer 1 Blocker: Redirects distracting browser tab to the real `deep-work-time` cloud shield page.
     @discardableResult
     func redirectDistractingBrowserTab(bundleID: String, blockedDomain: String) -> Bool {
         guard BrowserRegistry.allSupportedBundleIDs.contains(bundleID) else { return false }
-        let shieldURL = LocalShieldHTTPServer.shared.shieldURL(forBlockedDomain: blockedDomain)
+        let encoded = blockedDomain.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? blockedDomain
+        let shieldURL = "\(LifeConfig.dashboardURL)/?focustime_blocked=1&domain=\(encoded)"
         return redirectBrowserTabToURL(
             bundleID: bundleID,
             targetURL: shieldURL,
@@ -852,318 +852,6 @@ final class MacOSCollectorEngine {
             supported_browsers_count: BrowserRegistry.allSupportedBundleIDs.count,
             timestamp: iso
         )
-    }
-}
-
-// =============================================================================
-// Instant Local Shield HTTP Server (127.0.0.1) — Zero Latency, No White Screen
-// =============================================================================
-
-final class LocalShieldHTTPServer {
-    static let shared = LocalShieldHTTPServer()
-
-    private let stateQueue = DispatchQueue(label: "io.hungdata.LifeAnalytics.localshield.state")
-    private let ioQueue = DispatchQueue(label: "io.hungdata.LifeAnalytics.localshield.io", attributes: .concurrent)
-    private var listenFD: Int32 = -1
-    private(set) var port: UInt16 = 0
-    private var isRunning: Bool = false
-
-    private init() {}
-
-    func start() {
-        stateQueue.sync {
-            guard !isRunning else { return }
-            let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
-            guard fd >= 0 else { return }
-
-            var yes: Int32 = 1
-            setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
-
-            var addr = sockaddr_in()
-            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-            addr.sin_family = sa_family_t(AF_INET)
-            addr.sin_port = in_port_t(0)
-            addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
-
-            let bindOK = withUnsafePointer(to: &addr) { ptr in
-                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
-                    Darwin.bind(fd, saPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
-                }
-            }
-            guard bindOK == 0, Darwin.listen(fd, 16) == 0 else {
-                Darwin.close(fd)
-                return
-            }
-
-            var bound = sockaddr_in()
-            var boundLen = socklen_t(MemoryLayout<sockaddr_in>.size)
-            let nameOK = withUnsafeMutablePointer(to: &bound) { ptr in
-                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
-                    Darwin.getsockname(fd, saPtr, &boundLen)
-                }
-            }
-            guard nameOK == 0 else {
-                Darwin.close(fd)
-                return
-            }
-
-            self.listenFD = fd
-            self.port = UInt16(bigEndian: bound.sin_port)
-            self.isRunning = true
-
-            ioQueue.async { [weak self] in
-                self?.acceptLoop(listenFD: fd)
-            }
-        }
-    }
-
-    func stop() {
-        stateQueue.sync {
-            self.isRunning = false
-            if self.listenFD >= 0 {
-                Darwin.close(self.listenFD)
-                self.listenFD = -1
-            }
-            self.port = 0
-        }
-    }
-
-    func shieldURL(forBlockedDomain blockedDomain: String) -> String {
-        let encoded = blockedDomain.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? blockedDomain
-        let activePort: UInt16 = stateQueue.sync { isRunning ? port : 0 }
-        if activePort > 0 {
-            return "http://127.0.0.1:\(activePort)/?focustime_blocked=1&domain=\(encoded)"
-        }
-        return "\(LifeConfig.dashboardURL)/?focustime_blocked=1&domain=\(encoded)"
-    }
-
-    private func acceptLoop(listenFD: Int32) {
-        while true {
-            let running = stateQueue.sync { self.isRunning && self.listenFD == listenFD }
-            if !running { break }
-
-            var clientAddr = sockaddr_in()
-            var addrLen = socklen_t(MemoryLayout<sockaddr_in>.size)
-            let clientFD = withUnsafeMutablePointer(to: &clientAddr) { ptr in
-                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
-                    Darwin.accept(listenFD, saPtr, &addrLen)
-                }
-            }
-            if clientFD < 0 {
-                if errno == EINTR { continue }
-                break
-            }
-            ioQueue.async { [weak self] in
-                self?.handleClient(clientFD)
-            }
-        }
-    }
-
-    private func handleClient(_ clientFD: Int32) {
-        defer { Darwin.close(clientFD) }
-        var noSigPipe: Int32 = 1
-        setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
-        var tv = timeval(tv_sec: 2, tv_usec: 0)
-        setsockopt(clientFD, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
-
-        var buf = [UInt8](repeating: 0, count: 4096)
-        let n = Darwin.recv(clientFD, &buf, buf.count, 0)
-        guard n > 0 else { return }
-        let reqText = String(bytes: buf[0..<n], encoding: .utf8) ?? ""
-        let firstLine = reqText.components(separatedBy: "\r\n").first ?? ""
-        let parts = firstLine.split(separator: " ")
-        let targetPath = parts.count >= 2 ? String(parts[1]) : "/"
-
-        if targetPath.hasPrefix("/favicon.ico") {
-            let resp = "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n"
-            sendAll(fd: clientFD, data: Data(resp.utf8))
-            return
-        }
-
-        let comps = URLComponents(string: "http://127.0.0.1\(targetPath)")
-        let qItems = comps?.queryItems ?? []
-        let rawDomain = (qItems.first(where: { $0.name == "domain" })?.value ?? "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let rawReturn = (qItems.first(where: { $0.name == "return_to" || $0.name == "safe_url" })?.value ?? "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-
-        let bodyHTML = Self.buildShieldHTML(
-            blockedDomain: rawDomain,
-            returnURL: Self.sanitizeReturnURL(rawReturn),
-            dashboardURL: LifeConfig.dashboardURL
-        )
-        let bodyData = Data(bodyHTML.utf8)
-        let header = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: \(bodyData.count)\r\nCache-Control: no-store, max-age=0\r\nConnection: close\r\n\r\n"
-        var payload = Data(header.utf8)
-        payload.append(bodyData)
-        sendAll(fd: clientFD, data: payload)
-    }
-
-    private func sendAll(fd: Int32, data: Data) {
-        data.withUnsafeBytes { rawBuf in
-            guard let base = rawBuf.baseAddress else { return }
-            var sent = 0
-            while sent < data.count {
-                let wrote = Darwin.send(fd, base.advanced(by: sent), data.count - sent, 0)
-                if wrote <= 0 { break }
-                sent += wrote
-            }
-        }
-    }
-
-    private static func htmlEscape(_ raw: String) -> String {
-        raw.replacingOccurrences(of: "&", with: "&amp;")
-           .replacingOccurrences(of: "<", with: "&lt;")
-           .replacingOccurrences(of: ">", with: "&gt;")
-           .replacingOccurrences(of: "\"", with: "&quot;")
-           .replacingOccurrences(of: "'", with: "&#39;")
-    }
-
-    static func sanitizeReturnURL(_ raw: String) -> String {
-        let fallback = LifeConfig.safeReturnURL
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty,
-              !trimmed.contains("\r"),
-              !trimmed.contains("\n"),
-              let parsed = URL(string: trimmed),
-              let scheme = parsed.scheme?.lowercased(),
-              scheme == "http" || scheme == "https",
-              let host = parsed.host?.lowercased(),
-              !host.isEmpty else {
-            return fallback
-        }
-        let lower = trimmed.lowercased()
-        if lower.contains("focustime_blocked=1") {
-            return fallback
-        }
-        let bareHost = host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
-        for bd in HyperFocusRules.level1Domains {
-            if bareHost == bd || bareHost.hasSuffix("." + bd) {
-                return fallback
-            }
-        }
-        if (bareHost == "youtube.com" || bareHost.hasSuffix(".youtube.com") || bareHost == "youtu.be")
-            && (parsed.path.lowercased().contains("/shorts")) {
-            return fallback
-        }
-        return trimmed
-    }
-
-    static func buildShieldHTML(blockedDomain: String, returnURL: String, dashboardURL: String) -> String {
-        let domText = htmlEscape(blockedDomain.isEmpty ? "trang gây xao nhãng" : blockedDomain)
-        let safeReturn = htmlEscape(returnURL)
-        let safeDash = htmlEscape(dashboardURL)
-        return """
-        <!doctype html>
-        <html lang="vi">
-        <head>
-          <meta charset="utf-8" />
-          <meta name="viewport" content="width=device-width, initial-scale=1" />
-          <title>deep-work-time · Đã giữ nhịp làm việc sâu</title>
-          <style>
-            :root { color-scheme: light; }
-            * { box-sizing: border-box; }
-            body {
-              margin: 0;
-              min-height: 100vh;
-              display: flex;
-              align-items: center;
-              justify-content: center;
-              padding: 24px;
-              background: #F7FBFF;
-              color: #0E1E2E;
-              font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif;
-            }
-            .card {
-              width: 100%;
-              max-width: 620px;
-              background: #FFFFFF;
-              border: 1px solid #E1EAF3;
-              border-radius: 16px;
-              padding: 36px;
-              box-shadow: 0 12px 32px rgba(14, 30, 46, 0.08);
-            }
-            .pills { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 18px; }
-            .pill {
-              display: inline-flex;
-              align-items: center;
-              padding: 5px 10px;
-              border-radius: 6px;
-              font-size: 12px;
-              font-weight: 600;
-              background: #EDF4FF;
-              color: #1D63ED;
-            }
-            .pill.mint { background: #E8F7F1; color: #138A63; }
-            h1 {
-              margin: 0 0 14px;
-              font-size: 25px;
-              line-height: 1.28;
-              font-weight: 650;
-              color: #0E1E2E;
-            }
-            p {
-              margin: 0 0 12px;
-              font-size: 14.5px;
-              line-height: 1.6;
-              color: #5B6E82;
-            }
-            .hint { font-size: 13px; margin-bottom: 22px; }
-            .actions { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; }
-            .cta {
-              display: inline-flex;
-              align-items: center;
-              justify-content: center;
-              padding: 11px 22px;
-              border-radius: 9px;
-              background: #1D63ED;
-              color: #FFFFFF;
-              font-size: 14px;
-              font-weight: 600;
-              text-decoration: none;
-              border: none;
-              cursor: pointer;
-            }
-            .cta:hover { background: #1754CF; }
-            .secondary {
-              display: inline-flex;
-              align-items: center;
-              justify-content: center;
-              padding: 11px 18px;
-              border-radius: 9px;
-              background: #EEF4FA;
-              color: #0E1E2E;
-              font-size: 13.5px;
-              font-weight: 500;
-              text-decoration: none;
-            }
-            .secondary:hover { background: #E1EAF3; }
-          </style>
-        </head>
-        <body>
-          <main class="card" role="main">
-            <div class="pills">
-              <span class="pill">deep-work-time · Hyper Focus đang bật</span>
-              <span class="pill mint">Không khóa máy · Chuyển app bình thường</span>
-            </div>
-            <h1>Đã giữ nhịp làm việc sâu trước \(domText)</h1>
-            <p>Mỗi lần chuyển sang mạng xã hội hoặc trò chơi khiến não bộ cần trung bình 23 phút để khôi phục lại độ sâu tập trung.</p>
-            <p class="hint">Bấm <strong>Quay về</strong> (hoặc nhấn phím <strong>Esc</strong>) để trở lại Google, hoặc dùng <code>Cmd+Tab</code> chuyển sang ứng dụng khác bất kỳ lúc nào.</p>
-            <div class="actions">
-              <a id="quay-ve-btn" class="cta" href="\(safeReturn)">Quay về</a>
-              <a class="secondary" href="\(safeDash)">Mở bảng điều khiển</a>
-            </div>
-          </main>
-          <script>
-            document.addEventListener("keydown", function (ev) {
-              if (ev.key === "Escape") {
-                window.location.assign(document.getElementById("quay-ve-btn").href);
-              }
-            });
-          </script>
-        </body>
-        </html>
-        """
     }
 }
 
@@ -3266,7 +2954,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        LocalShieldHTTPServer.shared.start()
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         applyStatusBarAppearance(symbolName: "circle.circle", text: " LifeAnalytics")
         statusItem.button?.action = #selector(togglePopover(_:))
@@ -3347,7 +3034,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         heartbeatTimer?.invalidate()
         guardTimer?.invalidate()
-        LocalShieldHTTPServer.shared.stop()
     }
 
     @objc private func togglePopover(_ sender: AnyObject?) {
@@ -3616,28 +3302,9 @@ if CommandLine.arguments.contains("--verify-shield-self-test") {
         fail("Expected ShieldPanelWindow size 560x390, got \(win.frame.size)")
     }
 
-    // Verify LocalShieldHTTPServer serves instant local deep-work-time HTML with Quay về CTA & XSS escaping
-    LocalShieldHTTPServer.shared.start()
-    defer { LocalShieldHTTPServer.shared.stop() }
-    let localShieldURLStr = LocalShieldHTTPServer.shared.shieldURL(forBlockedDomain: "facebook.com\"<script>alert(1)</script>")
-    guard localShieldURLStr.hasPrefix("http://127.0.0.1:"),
-          let localURL = URL(string: localShieldURLStr) else {
-        fail("LocalShieldHTTPServer failed to provide 127.0.0.1 URL: \(localShieldURLStr)")
-    }
-    var localHTML = ""
-    let httpSem = DispatchSemaphore(value: 0)
-    URLSession.shared.dataTask(with: localURL) { data, resp, _ in
-        defer { httpSem.signal() }
-        if let http = resp as? HTTPURLResponse, http.statusCode == 200, let data = data {
-            localHTML = String(data: data, encoding: .utf8) ?? ""
-        }
-    }.resume()
-    _ = httpSem.wait(timeout: .now() + 3.0)
-    guard localHTML.contains("deep-work-time"),
-          localHTML.contains("Quay về"),
-          localHTML.contains("https://www.google.com"),
-          !localHTML.contains("<script>alert(1)</script>") else {
-        fail("LocalShieldHTTPServer HTML check failed")
+    guard LifeConfig.defaultDashboardURL == "https://deep-work-time.streamlit.app",
+          LifeConfig.defaultSafeReturnURL == "https://www.google.com" else {
+        fail("Unexpected default cloud shield or safe return URL")
     }
 
     if let escEvent = NSEvent.keyEvent(
