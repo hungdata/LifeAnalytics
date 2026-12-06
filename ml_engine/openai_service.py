@@ -206,6 +206,13 @@ _PLUS_1_MARKERS = (
     "powerpoint",
 )
 
+_SAFE_SEARCH_DOMAINS = (
+    "google.com",
+    "google.com.vn",
+    "duckduckgo.com",
+    "bing.com",
+)
+
 _MINUS_2_MARKERS = (
     "facebook.com",
     "fb.com",
@@ -364,7 +371,18 @@ def classify_rescuetime_activity(
                 return _pack_classification(cat, lvl, 1.0, source="user_override")
 
     # 2. LifeAnalytics dashboard / local dev server -> +1 Productive
-    if any(k in combined for k in ("lifeanalytics", "localhost:8501", "127.0.0.1:8501", "localhost:8000", "127.0.0.1:8000")):
+    if any(
+        k in combined
+        for k in (
+            "lifeanalytics",
+            "deep-work-time.streamlit.app",
+            "focustime_blocked",
+            "localhost:8501",
+            "127.0.0.1:8501",
+            "localhost:8000",
+            "127.0.0.1:8000",
+        )
+    ):
         return _pack_classification("Productivity", 1, 0.96)
 
     # 2.5 Native macOS LSApplicationCategoryType Games & Entertainment (e.g. Chess.app -> board-games)
@@ -386,8 +404,18 @@ def classify_rescuetime_activity(
             return _pack_classification("Education", 2, 0.90)
         return _pack_classification("Entertainment", -2, 0.88)
 
-    if any(m in combined for m in _MINUS_2_MARKERS):
-        cat = "Social Media" if any(s in combined for s in ("facebook", "tiktok", "instagram", "threads", "reddit")) else "Entertainment"
+    is_safe_or_productive_domain = bool(dom_l) and (
+        any(dom_l == sd or dom_l.endswith(f".{sd}") for sd in _SAFE_SEARCH_DOMAINS)
+        or dom_l == "deep-work-time.streamlit.app"
+        or dom_l.endswith(".deep-work-time.streamlit.app")
+        or any(d in dom_l for d in _PLUS_2_DOMAINS)
+    )
+    app_and_dom = f"{app_l} {dom_l}".strip()
+    minus_2_in_app_or_dom = any(m in app_and_dom for m in _MINUS_2_MARKERS)
+    minus_2_in_title = (not is_safe_or_productive_domain) and any(m in tit_l for m in _MINUS_2_MARKERS)
+    if minus_2_in_app_or_dom or minus_2_in_title:
+        cat_src = app_and_dom if minus_2_in_app_or_dom else combined
+        cat = "Social Media" if any(s in cat_src for s in ("facebook", "tiktok", "instagram", "threads", "reddit")) else "Entertainment"
         return _pack_classification(cat, -2, 0.94)
 
     # 5. +2 Domains & Academic/Coding context (including ChatGPT/Claude/Docs used for study/code)

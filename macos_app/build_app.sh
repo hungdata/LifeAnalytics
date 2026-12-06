@@ -54,6 +54,7 @@ fi
   -framework Cocoa \
   -framework SwiftUI \
   -framework ApplicationServices \
+  -framework CoreAudio \
   -framework CoreGraphics \
   -framework CoreServices
 

@@ -289,7 +289,7 @@ def test_api_key_401_includes_cors_headers_and_cloud_dashboard_not_blocked(monke
         headers=hdrs,
         json={
             "user_id": "cloud_tester",
-            "source": "browser_extension",
+            "source": "macos_native_app",
             "app_name": "Google Chrome",
             "domain": "focus-time.streamlit.app",
             "window_title": "Dashboard",
@@ -706,3 +706,77 @@ def test_pkce_pair_session_google_approval_and_one_time_claim(monkeypatch) -> No
     assert me.status_code == 200
     assert me.json()["user_id"] == alice["user_id"]
     assert me.json()["email"] == "alice@gmail.com"
+
+
+def test_focustime_exempts_safe_search_and_deep_work_time_shield_without_env(monkeypatch) -> None:
+    repo.reset()
+    monkeypatch.delenv("LIFE_API_KEY", raising=False)
+    monkeypatch.delenv("STREAMLIT_DASHBOARD_URL", raising=False)
+
+    t0 = datetime.now(timezone.utc) - timedelta(seconds=20)
+    ft = client.post(
+        "/api/v1/focustime/start",
+        json={"user_id": "fp_tester", "target_minutes": 30, "block_level": 2},
+    ).json()
+    assert ft["is_active"] is True
+    assert ft["block_level"] == 2
+
+    safe_cases = [
+        ("google.com", "facebook - Google Search", "https://www.google.com/search?q=facebook", 0),
+        ("www.google.com", "tiktok - Google Search", "https://www.google.com/search?q=tiktok", 0),
+        ("google.com.vn", "instagram - Google Search", "https://www.google.com.vn/search?q=instagram", 0),
+        (
+            "deep-work-time.streamlit.app",
+            "Đã giữ nhịp làm việc sâu trước facebook.com",
+            "https://deep-work-time.streamlit.app/?focustime_blocked=1&domain=facebook.com",
+            1,
+        ),
+        (
+            "deep-work-time.streamlit.app",
+            "Deep Work Sanctuary",
+            "https://deep-work-time.streamlit.app/",
+            1,
+        ),
+        ("github.com", "facebook/react", "https://github.com/facebook/react", 2),
+    ]
+
+    for idx, (dom, title, url, min_level) in enumerate(safe_cases, start=1):
+        resp = client.post(
+            "/api/v1/live/heartbeat",
+            json={
+                "user_id": "fp_tester",
+                "source": "macos_native_app",
+                "app_name": "Google Chrome",
+                "domain": dom,
+                "window_title": title,
+                "url": url,
+                "idle_seconds": 0.0,
+                "timestamp": (t0 + timedelta(seconds=idx * 2)).isoformat(),
+            },
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["productivity_level"] >= min_level, f"Unexpected level for {dom}: {body}"
+        assert body["focustime"]["should_block"] is False, f"False-positive block on {dom}: {body}"
+        assert body["focustime"]["blocked_attempts"] == 0
+
+    fb_resp = client.post(
+        "/api/v1/live/heartbeat",
+        json={
+            "user_id": "fp_tester",
+            "source": "macos_native_app",
+            "app_name": "Google Chrome",
+            "domain": "facebook.com",
+            "window_title": "Facebook",
+            "url": "https://facebook.com/",
+            "idle_seconds": 0.0,
+            "timestamp": (t0 + timedelta(seconds=18)).isoformat(),
+        },
+    )
+    assert fb_resp.status_code == 200
+    fb_body = fb_resp.json()
+    assert fb_body["productivity_level"] == -2
+    assert fb_body["focustime"]["should_block"] is True
+    assert fb_body["focustime"]["blocked_attempts"] == 1
+
+    client.post("/api/v1/focustime/stop", json={"user_id": "fp_tester"})

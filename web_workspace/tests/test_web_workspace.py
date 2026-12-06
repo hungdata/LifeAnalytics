@@ -28,17 +28,14 @@ def test_focus_room_html_embeds_page_visibility_and_blur_hooks() -> None:
     assert "/api/v1/focustime/start" in rendered
 
 
-def test_deepwork_portal_and_extension_use_bright_palette_and_external_mv3_scripts() -> None:
+def test_deepwork_portal_uses_bright_palette() -> None:
     portal = build_deepwork_portal_html(streamlit_url="http://127.0.0.1:8501")
     assert "#F7FBFF" in portal
     assert "#1D63ED" in portal
     assert "/api/v1/live/status" in portal
     assert "http://127.0.0.1:8501" in portal
-
-    repo_root = Path(__file__).resolve().parents[2]
-    blocked_html = (repo_root / "browser_extension" / "blocked.html").read_text(encoding="utf-8")
-    assert '<script src="blocked.js"></script>' in blocked_html
-    assert (repo_root / "browser_extension" / "blocked.js").exists()
+    assert "Chặn mạng xã hội" in portal
+    assert "Chặn cả tin nhắn" in portal
 
 
 def test_validate_focus_session_payload_enforces_non_negative_metrics() -> None:
@@ -109,38 +106,9 @@ def test_focus_room_html_escapes_xss_and_clamps_extreme_durations() -> None:
     assert norm["active_duration_sec"] == 45.68
 
 
-def test_browser_extension_mv3_csp_localization_and_2_level_controls() -> None:
+def test_browser_extension_directory_removed() -> None:
     repo_root = Path(__file__).resolve().parents[2]
-    ext_dir = repo_root / "browser_extension"
-
-    popup_html = (ext_dir / "popup.html").read_text(encoding="utf-8")
-    popup_js = (ext_dir / "popup.js").read_text(encoding="utf-8")
-    blocked_html = (ext_dir / "blocked.html").read_text(encoding="utf-8")
-    blocked_js = (ext_dir / "blocked.js").read_text(encoding="utf-8")
-    bg_js = (ext_dir / "background.js").read_text(encoding="utf-8")
-
-    # Strict Manifest V3 CSP: external script tags only, zero inline JS or onclick attributes
-    assert '<script src="popup.js"></script>' in popup_html
-    assert "onclick=" not in popup_html
-    assert "onclick=" not in blocked_html
-    assert "prefers-reduced-motion: reduce" in popup_html
-    assert "prefers-reduced-motion: reduce" in blocked_html
-
-    # Vietnamese localization & 2-level Hyper Focus parity
-    assert "PULSE_BAND_VI" in popup_js
-    assert "CAT_VI" in popup_js
-    assert "block_level: selectedBlockLevel" in popup_js
-    assert " · " not in popup_js
-    assert "(-2 MXH)" not in popup_html
-    assert "(-1, -2)" not in popup_html
-    assert " — " not in blocked_html
-    assert "Chặn mạng xã hội" in popup_html
-    assert "Chặn cả tin nhắn" in popup_html
-    assert "Phiên bảo vệ đã hoàn tất" in blocked_js
-    assert "LEVEL2_COMM_DOMAINS" in bg_js
-    assert "chat.zalo.me" in bg_js
-    assert "startGooglePairing" in popup_js
-    assert "/api/v1/auth/pair-sessions/claim" in bg_js
+    assert not (repo_root / "browser_extension").exists()
 
 
 def test_streamlit_css_injection_prevents_commonmark_html_block_split(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -159,6 +127,7 @@ def test_streamlit_css_injection_prevents_commonmark_html_block_split(monkeypatc
     # Guard against Streamlit Emotion h3 specificity overriding panel titles
     assert '.stApp [data-testid="stMarkdownContainer"] .dw-panel-title' in css_payload
     assert '.stApp [data-testid="stMarkdownContainer"] a.dw-sanctuary-cta' in css_payload
+    assert '.stApp [data-testid="stMarkdownContainer"] a.dw-sanctuary-secondary' in css_payload
 
 
 def test_focus_room_supports_bearer_tokens_for_multi_user_isolation() -> None:
@@ -171,3 +140,112 @@ def test_focus_room_supports_bearer_tokens_for_multi_user_isolation() -> None:
     )
     assert "Authorization" in rendered
     assert "la_sess_" in rendered
+
+
+def test_focustime_shield_banner_renders_on_backend_timeout_with_safe_quay_ve_cta(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import requests
+    import dashboard.streamlit_app as st_app
+
+    captured_html: list[str] = []
+    captured_timeouts: list[float] = []
+
+    monkeypatch.setattr(st_app.st, "query_params", {"focustime_blocked": "1", "domain": "facebook.com"})
+    monkeypatch.setattr(st_app.st, "markdown", lambda body, **kwargs: captured_html.append(str(body)))
+
+    def _timeout_get(*args: object, **kwargs: object) -> object:
+        captured_timeouts.append(float(kwargs.get("timeout", -1)))
+        raise requests.Timeout("render cold start")
+
+    monkeypatch.setattr(st_app._http, "get", _timeout_get)
+
+    rendered = st_app.render_focustime_shield_banner_if_redirected("https://lifeanalytics-api.onrender.com")
+    assert rendered is True
+    assert captured_timeouts == [1.0]
+    assert len(captured_html) == 1
+    body = captured_html[0]
+    assert "deep-work-time" in body
+    assert "Hyper Focus đang bật" in body
+    assert "facebook.com" in body
+    assert '<a class="dw-sanctuary-cta" href="https://www.google.com" target="_top" rel="noopener noreferrer">Quay về</a>' in body
+    assert '<a class="dw-sanctuary-secondary" href="/" target="_top">Mở bảng điều khiển</a>' in body
+
+
+def test_focustime_shield_banner_sanitizes_empty_domain_and_unsafe_return_to(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import dashboard.streamlit_app as st_app
+
+    class _FakeResp:
+        ok = True
+
+        def json(self) -> dict[str, object]:
+            return {
+                "focustime": {"remaining_sec": 1200, "blocked_attempts": 3},
+                "today": {"focus_work_sec": 3600},
+            }
+
+    monkeypatch.setattr(st_app._http, "get", lambda *args, **kwargs: _FakeResp())
+
+    # 1. Empty/whitespace domain + javascript: XSS return_to
+    captured_html: list[str] = []
+    monkeypatch.setattr(st_app.st, "markdown", lambda body, **kwargs: captured_html.append(str(body)))
+    monkeypatch.setattr(
+        st_app.st,
+        "query_params",
+        {"focustime_blocked": "1", "domain": "   ", "return_to": "javascript:alert(1)"},
+    )
+    assert st_app.render_focustime_shield_banner_if_redirected("http://127.0.0.1:8000") is True
+    assert "trang gây xao nhãng" in captured_html[-1]
+    assert 'href="https://www.google.com"' in captured_html[-1]
+    assert "javascript:" not in captured_html[-1]
+
+    # 2. Blocked domain return_to (facebook.com / tiktok.com) is rejected back to Google
+    for bad_url in (
+        "https://facebook.com",
+        "https://m.facebook.com/feed",
+        "https://www.tiktok.com/@trending",
+        "data:text/html,<script>alert(1)</script>",
+    ):
+        monkeypatch.setattr(
+            st_app.st,
+            "query_params",
+            {"focustime_blocked": "1", "domain": "", "return_to": bad_url},
+        )
+        assert st_app.render_focustime_shield_banner_if_redirected("http://127.0.0.1:8000") is True
+        assert 'href="https://www.google.com"' in captured_html[-1]
+
+    # 3. Safe return_to / safe_url is preserved and escaped
+    monkeypatch.setattr(
+        st_app.st,
+        "query_params",
+        {
+            "focustime_blocked": "1",
+            "domain": "facebook.com",
+            "safe_url": 'https://www.google.com/search?q=python&oq="focus"',
+        },
+    )
+    assert st_app.render_focustime_shield_banner_if_redirected("http://127.0.0.1:8000") is True
+    assert 'href="https://www.google.com/search?q=python&amp;oq=&quot;focus&quot;"' in captured_html[-1]
+
+
+def test_fetch_live_status_preserves_4s_default_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    import dashboard.streamlit_app as st_app
+
+    seen_timeouts: list[float] = []
+
+    class _OkResp:
+        ok = True
+
+        def json(self) -> dict[str, object]:
+            return {"status": "ok"}
+
+    def _fake_get(*args: object, **kwargs: object) -> _OkResp:
+        seen_timeouts.append(float(kwargs.get("timeout", -1)))
+        return _OkResp()
+
+    monkeypatch.setattr(st_app._http, "get", _fake_get)
+    res = st_app.fetch_live_status("http://127.0.0.1:8000", 4.0)
+    assert res == {"status": "ok"}
+    assert seen_timeouts == [4.0]

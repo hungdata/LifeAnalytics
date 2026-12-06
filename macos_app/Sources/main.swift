@@ -1,6 +1,7 @@
 import ApplicationServices
 import Cocoa
 import CommonCrypto
+import CoreAudio
 import CoreGraphics
 import CoreServices
 import Foundation
@@ -11,6 +12,7 @@ import SwiftUI
 enum LifeConfig {
     static let defaultBackendURL = "https://lifeanalytics-api.onrender.com"
     static let defaultDashboardURL = "https://deep-work-time.streamlit.app"
+    static let defaultSafeReturnURL = "https://www.google.com"
 
     private static func setting(_ defaultsKey: String, env envKey: String, fallback: String) -> String {
         if let v = UserDefaults.standard.string(forKey: defaultsKey)?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -33,6 +35,13 @@ enum LifeConfig {
         stripSlash(setting("dashboardURL", env: "STREAMLIT_DASHBOARD_URL", fallback: defaultDashboardURL))
     }
     static var dashboardHost: String { (URL(string: dashboardURL)?.host ?? "").lowercased() }
+    static var safeReturnURL: String {
+        stripSlash(setting("safeReturnURL", env: "LIFE_SAFE_RETURN_URL", fallback: defaultSafeReturnURL))
+    }
+    static var safeReturnHost: String {
+        let h = (URL(string: safeReturnURL)?.host ?? "google.com").lowercased()
+        return h.hasPrefix("www.") ? String(h.dropFirst(4)) : h
+    }
     static var apiKey: String { setting("apiKey", env: "LIFE_API_KEY", fallback: "") }
     static var deviceToken: String { setting("deviceToken", env: "LIFE_DEVICE_TOKEN", fallback: "") }
     static var userEmail: String { setting("userEmail", env: "LIFE_USER_EMAIL", fallback: "") }
@@ -57,7 +66,7 @@ enum LifeConfig {
 // Highlights:
 // 1. Sub-second (<0.6s) 2-Layer Hyper-Focus Distraction Blocker:
 //    - Layer 1: Instant NSAppleScript/osascript tab redirect (Facebook, TikTok, Shorts...)
-//    - Layer 2: Unbeatable Always-On-Top Full-Screen macOS Shield (`NSWindow.Level.screenSaver`)
+//    - Layer 2: Non-locking Floating macOS Shield Card (`ShieldPanelWindow` @ `.floating` level)
 // 2. Official `AEDeterminePermissionToAutomateTarget` + Smart `AXTitle` Fallback
 // 3. 1-Click macOS Permissions + Proactive Real-Time OpenAI Suggestions in Menu Bar
 // =============================================================================
@@ -189,14 +198,21 @@ struct HyperFocusRules {
         let catLower = snap.app_category.lowercased()
         let isBrowser = BrowserRegistry.allSupportedBundleIDs.contains(snap.bundle_id)
 
-        // Never loop on already-redirected Shield URL or local/cloud LifeAnalytics dashboard
+        // Never loop on already-redirected Shield URL, safe search (Google), or local/cloud LifeAnalytics dashboard
         let dashHost = LifeConfig.dashboardHost
+        let safeHost = LifeConfig.safeReturnHost
         if urlLower.contains("focustime_blocked=1")
             || domLower == "127.0.0.1"
             || domLower == "localhost"
             || (!dashHost.isEmpty && (domLower == dashHost || domLower.hasSuffix("." + dashHost)))
+            || (!safeHost.isEmpty && (domLower == safeHost || domLower.hasSuffix("." + safeHost)))
+            || domLower == "google.com"
+            || domLower.hasSuffix(".google.com")
             || titleLower.contains("lifeanalytics")
-            || titleLower.contains("hyper focus đang bật") {
+            || titleLower.contains("deep-work-time")
+            || titleLower.contains("hyper focus đang bật")
+            || titleLower.contains("đã giữ nhịp")
+            || titleLower.contains("đã giữ mạch") {
             return nil
         }
 
@@ -235,9 +251,11 @@ struct HyperFocusRules {
             }
         }
 
-        for marker in level1TitleMarkers {
-            if titleLower.contains(marker) {
-                return domLower.isEmpty ? "\(snap.app_name) (\(marker.capitalized))" : domLower
+        if domLower.isEmpty {
+            for marker in level1TitleMarkers {
+                if titleLower.contains(marker) {
+                    return "\(snap.app_name) (\(marker.capitalized))"
+                }
             }
         }
 
@@ -271,6 +289,7 @@ struct NativeObservation: Codable {
     let window_title: String
     let url: String
     let idle_seconds: Double
+    let is_audible: Bool
     let ax_trusted: Bool
     let automation_status: String
     let supported_browsers_count: Int
@@ -281,6 +300,62 @@ final class MacOSCollectorEngine {
     static let shared = MacOSCollectorEngine()
     private var deniedAutomationBundles: Set<String> = []
     private var isPromptingPermissions: Bool = false
+
+    /// Detect whether any macOS audio output device is actively playing sound (lectures/videos).
+    func isSystemAudioPlaying() -> Bool {
+        var devicesAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDevices,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var propSize: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(
+            AudioObjectID(kAudioObjectSystemObject),
+            &devicesAddr,
+            0,
+            nil,
+            &propSize
+        ) == noErr, propSize > 0 else {
+            return false
+        }
+
+        let count = Int(propSize) / MemoryLayout<AudioDeviceID>.size
+        var devices = [AudioDeviceID](repeating: 0, count: count)
+        guard AudioObjectGetPropertyData(
+            AudioObjectID(kAudioObjectSystemObject),
+            &devicesAddr,
+            0,
+            nil,
+            &propSize,
+            &devices
+        ) == noErr else {
+            return false
+        }
+
+        for devID in devices where devID != 0 {
+            var outStreamsAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyStreams,
+                mScope: kAudioDevicePropertyScopeOutput,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            var streamSize: UInt32 = 0
+            if AudioObjectGetPropertyDataSize(devID, &outStreamsAddr, 0, nil, &streamSize) != noErr || streamSize == 0 {
+                continue
+            }
+
+            var runningAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyDeviceIsRunningSomewhere,
+                mScope: kAudioDevicePropertyScopeOutput,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            var isRunning: UInt32 = 0
+            var runSize = UInt32(MemoryLayout<UInt32>.size)
+            if AudioObjectGetPropertyData(devID, &runningAddr, 0, nil, &runSize, &isRunning) == noErr && isRunning != 0 {
+                return true
+            }
+        }
+        return false
+    }
 
     func hardwareIdleSeconds() -> Double {
         let cgIdle = CGEventSource.secondsSinceLastEventType(
@@ -458,8 +533,13 @@ final class MacOSCollectorEngine {
         title = title.trimmingCharacters(in: .whitespacesAndNewlines)
 
         let lower = title.lowercased()
+        let dashDomain = LifeConfig.dashboardHost.isEmpty ? "deep-work-time.streamlit.app" : LifeConfig.dashboardHost
         var inferred = ""
         let domainHints: [(markers: [String], domain: String)] = [
+            (["deep-work-time", "hyper focus", "đã giữ nhịp", "đã giữ mạch", "focustime_blocked"], dashDomain),
+            (["lifeanalytics"], "localhost:8501"),
+            (["google docs", "google tài liệu"], "docs.google.com"),
+            (["google search", "tìm trên google", "tìm kiếm trên google", "- google"], "google.com"),
             (["youtube shorts", "#shorts"], "youtube.com/shorts"),
             (["- youtube", "youtube"], "youtube.com"),
             (["github", "pull request", "issues ·"], "github.com"),
@@ -470,8 +550,6 @@ final class MacOSCollectorEngine {
             (["leetcode"], "leetcode.com"),
             (["kaggle"], "kaggle.com"),
             (["stack overflow", "stackoverflow"], "stackoverflow.com"),
-            (["google docs", "google tài liệu"], "docs.google.com"),
-            (["lifeanalytics"], "localhost:8501"),
             (["facebook"], "facebook.com"),
             (["tiktok"], "tiktok.com"),
             (["instagram"], "instagram.com"),
@@ -617,33 +695,48 @@ final class MacOSCollectorEngine {
         return (cleanDomain, tabTitle, rawURL, "granted")
     }
 
-    /// Layer 1 Blocker: Redirects active tab via in-process `NSAppleScript` + `osascript` fallback
-    /// WITHOUT gating on `checkAutomationPermission == noErr`!
+    func appleScriptEscaped(_ s: String) -> String {
+        s.replacingOccurrences(of: "\\", with: "\\\\")
+         .replacingOccurrences(of: "\"", with: "\\\"")
+    }
+
     @discardableResult
-    func redirectDistractingBrowserTab(bundleID: String, blockedDomain: String) -> Bool {
+    func redirectBrowserTabToURL(
+        bundleID: String,
+        targetURL: String,
+        skipIfURLContains: String?
+    ) -> Bool {
         guard BrowserRegistry.allSupportedBundleIDs.contains(bundleID) else { return false }
-        let encoded = blockedDomain.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? blockedDomain
-        let shieldURL = "\(LifeConfig.dashboardURL)/?focustime_blocked=1&domain=\(encoded)"
+        let escapedBid = appleScriptEscaped(bundleID)
+        let escapedURL = appleScriptEscaped(targetURL)
+        let tabProp = BrowserRegistry.webkitBundleIDs.contains(bundleID) ? "current tab" : "active tab"
+
         let script: String
-        if BrowserRegistry.webkitBundleIDs.contains(bundleID) {
+        if let skip = skipIfURLContains, !skip.isEmpty {
+            let escapedSkip = appleScriptEscaped(skip)
             script = """
-            tell application id "\(bundleID)"
+            tell application id "\(escapedBid)"
                 if (count of windows) > 0 then
-                    set curU to URL of current tab of front window
-                    if curU does not contain "focustime_blocked=1" then
-                        set URL of current tab of front window to "\(shieldURL)"
+                    set curU to URL of \(tabProp) of front window
+                    if curU does not contain "\(escapedSkip)" then
+                        set URL of \(tabProp) of front window to "\(escapedURL)"
+                        return "redirected"
+                    else
+                        return "already_safe"
                     end if
+                else
+                    return "no_window"
                 end if
             end tell
             """
         } else {
             script = """
-            tell application id "\(bundleID)"
+            tell application id "\(escapedBid)"
                 if (count of windows) > 0 then
-                    set curU to URL of active tab of front window
-                    if curU does not contain "focustime_blocked=1" then
-                        set URL of active tab of front window to "\(shieldURL)"
-                    end if
+                    set URL of \(tabProp) of front window to "\(escapedURL)"
+                    return "redirected"
+                else
+                    return "no_window"
                 end if
             end tell
             """
@@ -651,12 +744,30 @@ final class MacOSCollectorEngine {
 
         var errDict: NSDictionary?
         if let appleScript = NSAppleScript(source: script) {
-            _ = appleScript.executeAndReturnError(&errDict)
+            let result = appleScript.executeAndReturnError(&errDict)
             if errDict == nil {
-                return true
+                let resStr = (result.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                return resStr == "redirected" || resStr == "already_safe"
             }
         }
-        return runOsascript(script: script, timeoutSec: 2.0) != nil
+        guard let out = runOsascript(script: script, timeoutSec: 2.0) else {
+            return false
+        }
+        let cleanOut = out.trimmingCharacters(in: .whitespacesAndNewlines)
+        return cleanOut == "redirected" || cleanOut == "already_safe"
+    }
+
+    /// Layer 1 Blocker: Redirects active tab via in-process `NSAppleScript` + `osascript` fallback.
+    @discardableResult
+    func redirectDistractingBrowserTab(bundleID: String, blockedDomain: String) -> Bool {
+        guard BrowserRegistry.allSupportedBundleIDs.contains(bundleID) else { return false }
+        let encoded = blockedDomain.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? blockedDomain
+        let shieldURL = "\(LifeConfig.dashboardURL)/?focustime_blocked=1&domain=\(encoded)"
+        return redirectBrowserTabToURL(
+            bundleID: bundleID,
+            targetURL: shieldURL,
+            skipIfURLContains: "focustime_blocked=1"
+        )
     }
 
     private func runOsascript(script: String, timeoutSec: TimeInterval) -> String? {
@@ -696,6 +807,7 @@ final class MacOSCollectorEngine {
             return cat
         }()
         let idle = hardwareIdleSeconds()
+        let audible = isSystemAudioPlaying()
         let axTrusted = AXIsProcessTrusted()
 
         var domain = ""
@@ -731,6 +843,7 @@ final class MacOSCollectorEngine {
             window_title: title,
             url: url,
             idle_seconds: idle,
+            is_audible: audible,
             ax_trusted: axTrusted,
             automation_status: autoStatus,
             supported_browsers_count: BrowserRegistry.allSupportedBundleIDs.count,
@@ -763,7 +876,7 @@ struct DeepWorkTheme {
 }
 
 // =============================================================================
-// Layer 2 Blocker: Always-On-Top Full-Screen Native macOS Hyper-Focus Shield
+// Layer 2 Blocker: Non-Locking Floating macOS Hyper-Focus Shield Card
 // =============================================================================
 
 struct HyperFocusShieldOverlayView: View {
@@ -772,33 +885,33 @@ struct HyperFocusShieldOverlayView: View {
     let onReturnToWork: () -> Void
     let onEmergencyStop: () -> Void
 
-    var body: some View {
-        ZStack {
-            DeepWorkTheme.air
-                .ignoresSafeArea()
+    @ViewBuilder
+    private func cardContent(isCompact: Bool) -> some View {
+        VStack(alignment: .leading, spacing: isCompact ? 11 : 18) {
+            HStack(alignment: .center, spacing: 8) {
+                Text("deep-work-time · Hyper Focus đang bật")
+                    .font(.system(size: isCompact ? 11.5 : 12, weight: .semibold))
+                    .foregroundColor(DeepWorkTheme.cobalt)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(DeepWorkTheme.cobaltSoft)
+                    .cornerRadius(6)
+                    .lineLimit(1)
 
-            VStack(alignment: .leading, spacing: 20) {
-                HStack(spacing: 8) {
-                    Text("Hyper Focus đang bật")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundColor(DeepWorkTheme.cobalt)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(DeepWorkTheme.cobaltSoft)
-                        .cornerRadius(6)
+                Text(
+                    vm.focusTimeRemainingSec > 0
+                        ? "Còn lại \(vm.formatHMS(Double(vm.focusTimeRemainingSec)))"
+                        : "Phiên bảo vệ đang hoạt động"
+                )
+                    .font(.system(size: isCompact ? 11.5 : 12, weight: .semibold).monospacedDigit())
+                    .foregroundColor(DeepWorkTheme.mint)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(DeepWorkTheme.mintSoft)
+                    .cornerRadius(6)
+                    .lineLimit(1)
 
-                    Text(
-                        vm.focusTimeRemainingSec > 0
-                            ? "Còn lại \(vm.formatHMS(Double(vm.focusTimeRemainingSec)))"
-                            : "Phiên bảo vệ đang hoạt động"
-                    )
-                        .font(.system(size: 12, weight: .semibold).monospacedDigit())
-                        .foregroundColor(DeepWorkTheme.mint)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(DeepWorkTheme.mintSoft)
-                        .cornerRadius(6)
-
+                if !isCompact {
                     Text("Đã giữ \(max(1, vm.blockedAttempts)) lần")
                         .font(.system(size: 12, weight: .medium))
                         .foregroundColor(DeepWorkTheme.muted)
@@ -806,67 +919,138 @@ struct HyperFocusShieldOverlayView: View {
                         .padding(.vertical, 5)
                         .background(DeepWorkTheme.glacier)
                         .cornerRadius(6)
+                        .lineLimit(1)
                 }
 
-                Text(
-                    blockedTarget.contains(".")
-                        ? "Đã giữ mạch làm việc sâu trước \(blockedTarget)"
-                        : "Đã tạm khóa ứng dụng giải trí \(blockedTarget)"
-                )
-                .font(.system(size: 26, weight: .semibold))
-                .foregroundColor(DeepWorkTheme.ink)
-                .lineLimit(3)
+                Spacer(minLength: 4)
+
+                Button(action: onReturnToWork) {
+                    Text("✕")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(DeepWorkTheme.muted)
+                        .frame(width: 26, height: 26)
+                        .background(DeepWorkTheme.glacier)
+                        .cornerRadius(6)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Đóng màn hình chắn")
+            }
+
+            if isCompact {
+                Text("Đã giữ \(max(1, vm.blockedAttempts)) lần")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundColor(DeepWorkTheme.muted)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(DeepWorkTheme.glacier)
+                    .cornerRadius(6)
+            }
+
+            Text(
+                blockedTarget.contains(".")
+                    ? "Đã giữ mạch làm việc sâu trước \(blockedTarget)"
+                    : "Đã tạm khóa ứng dụng giải trí \(blockedTarget)"
+            )
+            .font(.system(size: isCompact ? 19 : 25, weight: .semibold))
+            .foregroundColor(DeepWorkTheme.ink)
+            .lineLimit(isCompact ? 2 : 3)
+            .fixedSize(horizontal: false, vertical: true)
+
+            Text("Mỗi lần ngắt quãng sang mạng xã hội hoặc trò chơi khiến não bộ cần trung bình 23 phút để khôi phục độ sâu tập trung. Bấm \"Quay về\" để trở lại Google hoặc cửa sổ làm việc an toàn.")
+                .font(.system(size: isCompact ? 12.5 : 14.5, weight: .regular))
+                .foregroundColor(DeepWorkTheme.muted)
+                .lineSpacing(isCompact ? 2.5 : 4)
                 .fixedSize(horizontal: false, vertical: true)
 
-                Text("Mỗi lần ngắt quãng sang mạng xã hội hoặc trò chơi khiến não bộ cần trung bình 23 phút để khôi phục lại độ sâu tập trung. Đóng nội dung gây xao nhãng để hoàn thành mục tiêu hôm nay.")
-                    .font(.system(size: 14.5, weight: .regular))
-                    .foregroundColor(DeepWorkTheme.muted)
-                    .lineSpacing(4)
-                    .fixedSize(horizontal: false, vertical: true)
+            Text("Nhấn Esc hoặc bấm Quay về để thoát (không khóa chuyển ứng dụng).")
+                .font(.system(size: isCompact ? 11.5 : 12.5, weight: .medium))
+                .foregroundColor(DeepWorkTheme.muted)
+                .fixedSize(horizontal: false, vertical: true)
 
-                HStack(spacing: 14) {
-                    Button(action: onReturnToWork) {
-                        Text("Quay lại cửa sổ làm việc")
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundColor(.white)
-                            .padding(.horizontal, 22)
-                            .padding(.vertical, 11)
-                            .background(DeepWorkTheme.cobalt)
-                            .cornerRadius(9)
-                    }
-                    .buttonStyle(.plain)
-
-                    Button(action: onEmergencyStop) {
-                        Text("Tắt Hyper Focus")
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundColor(DeepWorkTheme.muted)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 11)
-                            .background(DeepWorkTheme.glacier)
-                            .cornerRadius(9)
-                    }
-                    .buttonStyle(.plain)
+            HStack(spacing: 12) {
+                Button(action: onReturnToWork) {
+                    Text("Quay về")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 22)
+                        .padding(.vertical, isCompact ? 9 : 11)
+                        .background(DeepWorkTheme.cobalt)
+                        .cornerRadius(9)
                 }
-                .padding(.top, 4)
+                .buttonStyle(.plain)
+
+                Button(action: onEmergencyStop) {
+                    Text("Tắt Hyper Focus")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundColor(DeepWorkTheme.muted)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, isCompact ? 9 : 11)
+                        .background(DeepWorkTheme.glacier)
+                        .cornerRadius(9)
+                }
+                .buttonStyle(.plain)
             }
-            .padding(40)
-            .frame(maxWidth: 580, alignment: .leading)
-            .background(DeepWorkTheme.surface)
-            .overlay(
-                RoundedRectangle(cornerRadius: 16)
-                    .stroke(DeepWorkTheme.line, lineWidth: 1)
-            )
-            .cornerRadius(16)
-            .shadow(color: Color.black.opacity(0.05), radius: 24, x: 0, y: 10)
-            .padding(32)
+            .padding(.top, isCompact ? 2 : 4)
+        }
+        .padding(isCompact ? 20 : 38)
+        .frame(maxWidth: isCompact ? .infinity : 600, alignment: .leading)
+        .background(DeepWorkTheme.surface)
+        .overlay(
+            RoundedRectangle(cornerRadius: 16)
+                .stroke(DeepWorkTheme.line, lineWidth: 1)
+        )
+        .cornerRadius(16)
+        .shadow(color: Color.black.opacity(0.06), radius: isCompact ? 12 : 24, x: 0, y: 6)
+        .padding(isCompact ? 10 : 32)
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            let isCompact = geo.size.height <= 460 || geo.size.width <= 620
+            ZStack {
+                DeepWorkTheme.air
+                    .ignoresSafeArea()
+                cardContent(isCompact: isCompact)
+            }
+            .frame(width: geo.size.width, height: geo.size.height)
         }
         .preferredColorScheme(.light)
     }
 }
 
+final class ShieldPanelWindow: NSWindow {
+    var onEscapeOrClose: (() -> Void)?
+
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { true }
+
+    override func cancelOperation(_ sender: Any?) {
+        onEscapeOrClose?()
+    }
+
+    override func keyDown(with event: NSEvent) {
+        if event.keyCode == 53 {
+            onEscapeOrClose?()
+            return
+        }
+        super.keyDown(with: event)
+    }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if event.keyCode == 53 || (flags.contains(.command) && event.charactersIgnoringModifiers?.lowercased() == "w") {
+            onEscapeOrClose?()
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+}
+
 final class HyperFocusShieldController {
     static let shared = HyperFocusShieldController()
-    private var shieldWindows: [NSWindow] = []
+    static let cardSize = NSSize(width: 560, height: 390)
+
+    private var shieldWindow: ShieldPanelWindow?
     private(set) var isVisible: Bool = false
 
     private init() {
@@ -875,26 +1059,70 @@ final class HyperFocusShieldController {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            guard let self = self, self.isVisible else { return }
-            let frames = NSScreen.screens.map { $0.frame }
-            for (idx, win) in self.shieldWindows.enumerated() where idx < frames.count {
-                win.setFrame(frames[idx], display: true)
-            }
+            guard let self = self, self.isVisible, let win = self.shieldWindow else { return }
+            win.setContentSize(Self.cardSize)
+            win.center()
         }
     }
 
-    private func makeShieldWindow(frame: NSRect) -> NSWindow {
-        let win = NSWindow(
-            contentRect: frame,
+    private func makeShieldWindow() -> ShieldPanelWindow {
+        let win = ShieldPanelWindow(
+            contentRect: NSRect(origin: .zero, size: Self.cardSize),
             styleMask: [.borderless],
             backing: .buffered,
             defer: false
         )
-        win.level = .screenSaver
-        win.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+        win.level = .floating
+        win.collectionBehavior = [.moveToActiveSpace]
         win.isOpaque = false
-        win.backgroundColor = NSColor(calibratedRed: 0.96, green: 0.98, blue: 1.0, alpha: 0.96)
+        win.hasShadow = true
+        win.isMovableByWindowBackground = true
+        win.backgroundColor = NSColor(calibratedRed: 0.969, green: 0.984, blue: 1.0, alpha: 1.0)
         win.isReleasedWhenClosed = false
+        return win
+    }
+
+    private func mountOverlay(
+        on win: ShieldPanelWindow,
+        blockedTarget: String,
+        vm: AgentViewModel,
+        onReturnToWork: @escaping () -> Void,
+        onEmergencyStop: @escaping () -> Void
+    ) {
+        let root = HyperFocusShieldOverlayView(
+            vm: vm,
+            blockedTarget: blockedTarget,
+            onReturnToWork: onReturnToWork,
+            onEmergencyStop: onEmergencyStop
+        )
+        let hosting = NSHostingView(rootView: root.environment(\.colorScheme, .light))
+        hosting.appearance = NSAppearance(named: .aqua)
+        if #available(macOS 13.0, *) {
+            hosting.sizingOptions = []
+        }
+        hosting.frame = NSRect(origin: .zero, size: Self.cardSize)
+        hosting.autoresizingMask = [.width, .height]
+        win.contentView = hosting
+        win.onEscapeOrClose = onReturnToWork
+        hosting.layoutSubtreeIfNeeded()
+        win.setContentSize(Self.cardSize)
+        win.center()
+    }
+
+    func buildShieldWindowForTesting(
+        blockedTarget: String,
+        vm: AgentViewModel,
+        onReturnToWork: @escaping () -> Void,
+        onEmergencyStop: @escaping () -> Void
+    ) -> ShieldPanelWindow {
+        let win = makeShieldWindow()
+        mountOverlay(
+            on: win,
+            blockedTarget: blockedTarget,
+            vm: vm,
+            onReturnToWork: onReturnToWork,
+            onEmergencyStop: onEmergencyStop
+        )
         return win
     }
 
@@ -905,48 +1133,38 @@ final class HyperFocusShieldController {
         vm: AgentViewModel
     ) {
         DispatchQueue.main.async {
-            let frames: [NSRect] = NSScreen.screens.isEmpty
-                ? [NSRect(x: 0, y: 0, width: 1440, height: 900)]
-                : NSScreen.screens.map { $0.frame }
-
-            while self.shieldWindows.count < frames.count {
-                self.shieldWindows.append(self.makeShieldWindow(frame: frames[self.shieldWindows.count]))
-            }
-            if self.shieldWindows.count > frames.count {
-                for extra in self.shieldWindows[frames.count...] {
-                    extra.orderOut(nil)
-                }
+            let win: ShieldPanelWindow
+            if let existing = self.shieldWindow {
+                win = existing
+            } else {
+                win = self.makeShieldWindow()
+                self.shieldWindow = win
             }
 
-            for (idx, frame) in frames.enumerated() {
-                let win = self.shieldWindows[idx]
-                win.setFrame(frame, display: true)
-                let root = HyperFocusShieldOverlayView(
-                    vm: vm,
+            let returnAction: () -> Void = {
+                self.dismissAndReturnToProductiveWork(
+                    offendingBundleID: offendingBundleID,
+                    offendingPID: offendingPID,
                     blockedTarget: blockedTarget,
-                    onReturnToWork: {
-                        self.dismissAndReturnToProductiveWork(
-                            offendingBundleID: offendingBundleID,
-                            offendingPID: offendingPID,
-                            blockedTarget: blockedTarget,
-                            vm: vm
-                        )
-                    },
-                    onEmergencyStop: {
-                        self.dismissShield()
-                        vm.stopFocusTimeNow()
-                    }
+                    vm: vm
                 )
-                win.contentView = NSHostingView(rootView: root)
-                if idx == 0 {
-                    win.makeKeyAndOrderFront(nil)
-                } else {
-                    win.orderFrontRegardless()
-                }
+            }
+            let stopAction: () -> Void = {
+                self.dismissShield()
+                vm.stopFocusTimeNow()
             }
 
-            NSApplication.shared.activate(ignoringOtherApps: true)
+            self.mountOverlay(
+                on: win,
+                blockedTarget: blockedTarget,
+                vm: vm,
+                onReturnToWork: returnAction,
+                onEmergencyStop: stopAction
+            )
+            win.makeKeyAndOrderFront(nil)
+
             if !self.isVisible {
+                NSApplication.shared.activate(ignoringOtherApps: true)
                 if let sound = NSSound(named: NSSound.Name("Glass")) {
                     sound.play()
                 } else {
@@ -959,9 +1177,7 @@ final class HyperFocusShieldController {
 
     func dismissShield() {
         DispatchQueue.main.async {
-            for win in self.shieldWindows {
-                win.orderOut(nil)
-            }
+            self.shieldWindow?.orderOut(nil)
             self.isVisible = false
         }
     }
@@ -972,26 +1188,44 @@ final class HyperFocusShieldController {
         blockedTarget: String,
         vm: AgentViewModel
     ) {
-        vm.markShieldGraceCooldown(seconds: 2.5)
+        vm.markShieldGraceCooldown(seconds: 5.0)
         dismissShield()
 
         DispatchQueue.global(qos: .userInitiated).async {
             if BrowserRegistry.allSupportedBundleIDs.contains(offendingBundleID) {
-                _ = MacOSCollectorEngine.shared.redirectDistractingBrowserTab(
+                let redirected = MacOSCollectorEngine.shared.redirectBrowserTabToURL(
                     bundleID: offendingBundleID,
-                    blockedDomain: blockedTarget
+                    targetURL: LifeConfig.safeReturnURL,
+                    skipIfURLContains: nil
                 )
-            } else if offendingPID > 0 {
                 DispatchQueue.main.async {
-                    NSRunningApplication(processIdentifier: offendingPID)?.hide()
+                    if redirected {
+                        if offendingPID > 0 {
+                            NSRunningApplication(processIdentifier: offendingPID)?.activate()
+                        } else if let app = NSRunningApplication.runningApplications(withBundleIdentifier: offendingBundleID).first {
+                            app.activate()
+                        }
+                    } else if let safeURL = URL(string: LifeConfig.safeReturnURL) {
+                        NSWorkspace.shared.open(safeURL)
+                    } else if let safeApp = vm.lastProductiveApp, !safeApp.isTerminated {
+                        safeApp.activate()
+                    }
                 }
-            }
-
-            DispatchQueue.main.async {
-                if let safeApp = vm.lastProductiveApp, !safeApp.isTerminated {
-                    safeApp.activate()
-                } else if let url = URL(string: LifeConfig.dashboardURL) {
-                    NSWorkspace.shared.open(url)
+            } else {
+                DispatchQueue.main.async {
+                    if offendingPID > 0 {
+                        NSRunningApplication(processIdentifier: offendingPID)?.hide()
+                    }
+                    if let safeApp = vm.lastProductiveApp,
+                       !safeApp.isTerminated,
+                       let bid = safeApp.bundleIdentifier,
+                       !BrowserRegistry.allSupportedBundleIDs.contains(bid) {
+                        safeApp.activate()
+                    } else if let safeURL = URL(string: LifeConfig.safeReturnURL) {
+                        NSWorkspace.shared.open(safeURL)
+                    } else if let finder = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.finder").first {
+                        finder.activate()
+                    }
                 }
             }
         }
@@ -1390,13 +1624,49 @@ final class AgentViewModel: ObservableObject {
                 HyperFocusShieldController.shared.dismissShield()
             }
             if let front = NSWorkspace.shared.frontmostApplication,
-               front.bundleIdentifier != "io.hungdata.LifeAnalytics" {
+               let bid = front.bundleIdentifier,
+               bid != "io.hungdata.LifeAnalytics",
+               !BrowserRegistry.allSupportedBundleIDs.contains(bid) {
                 lastProductiveApp = front
             }
             return
         }
 
-        if Date() < graceCooldownUntil || HyperFocusShieldController.shared.isVisible {
+        if HyperFocusShieldController.shared.isVisible {
+            if Date() < graceCooldownUntil || isGuardRunning {
+                return
+            }
+            isGuardRunning = true
+            let blkLevel = activeBlockLevel
+            let extraDoms = serverBlockedDomains
+            let extraApps = serverBlockedApps
+            let dynTargets = dynamicBlockedTargets
+            guardQueue.async { [weak self] in
+                defer { self?.isGuardRunning = false }
+                guard let self = self else { return }
+                let snap = MacOSCollectorEngine.shared.captureSnapshot(enrichBrowser: true)
+                if snap.bundle_id != "io.hungdata.LifeAnalytics",
+                   HyperFocusRules.matchBlockedTarget(
+                       snap: snap,
+                       blockLevel: blkLevel,
+                       extraDomains: extraDoms,
+                       extraApps: extraApps,
+                       dynamicTargets: dynTargets
+                   ) == nil {
+                    DispatchQueue.main.async {
+                        HyperFocusShieldController.shared.dismissShield()
+                        if let front = NSWorkspace.shared.frontmostApplication,
+                           front.bundleIdentifier == snap.bundle_id,
+                           !BrowserRegistry.allSupportedBundleIDs.contains(snap.bundle_id) {
+                            self.lastProductiveApp = front
+                        }
+                    }
+                }
+            }
+            return
+        }
+
+        if Date() < graceCooldownUntil {
             return
         }
 
@@ -1420,8 +1690,9 @@ final class AgentViewModel: ObservableObject {
                 dynamicTargets: dynTargets
             ) {
                 let isBrowser = BrowserRegistry.allSupportedBundleIDs.contains(snap.bundle_id)
+                var redirectSucceeded = false
                 if isBrowser && !snap.bundle_id.isEmpty {
-                    _ = MacOSCollectorEngine.shared.redirectDistractingBrowserTab(
+                    redirectSucceeded = MacOSCollectorEngine.shared.redirectDistractingBrowserTab(
                         bundleID: snap.bundle_id,
                         blockedDomain: matchedTarget
                     )
@@ -1431,12 +1702,19 @@ final class AgentViewModel: ObservableObject {
                         NSRunningApplication(processIdentifier: snap.pid)?.hide()
                     }
                     self.blockedAttempts += 1
-                    HyperFocusShieldController.shared.presentShield(
-                        blockedTarget: matchedTarget,
-                        offendingBundleID: snap.bundle_id,
-                        offendingPID: snap.pid,
-                        vm: self
-                    )
+                    if isBrowser && redirectSucceeded {
+                        self.markShieldGraceCooldown(seconds: 1.2)
+                        if HyperFocusShieldController.shared.isVisible {
+                            HyperFocusShieldController.shared.dismissShield()
+                        }
+                    } else {
+                        HyperFocusShieldController.shared.presentShield(
+                            blockedTarget: matchedTarget,
+                            offendingBundleID: snap.bundle_id,
+                            offendingPID: snap.pid,
+                            vm: self
+                        )
+                    }
                 }
                 self.recordBlockedAttemptOnServer(target: matchedTarget)
             } else if snap.bundle_id != "io.hungdata.LifeAnalytics" {
@@ -1510,7 +1788,7 @@ final class AgentViewModel: ObservableObject {
             "window_title": snap.window_title,
             "url": snap.url,
             "idle_seconds": snap.idle_seconds,
-            "is_audible": false,
+            "is_audible": snap.is_audible,
             "ax_trusted": snap.ax_trusted,
             "automation_status": snap.automation_status,
             "timestamp": snap.timestamp,
@@ -1533,26 +1811,59 @@ final class AgentViewModel: ObservableObject {
                let shouldBlock = ft["should_block"] as? Bool,
                shouldBlock,
                snap.bundle_id != "io.hungdata.LifeAnalytics" {
-                let targetName = snap.domain.isEmpty ? snap.app_name : snap.domain
-                let isBrowser = BrowserRegistry.allSupportedBundleIDs.contains(snap.bundle_id)
-                if isBrowser && !snap.bundle_id.isEmpty {
-                    _ = MacOSCollectorEngine.shared.redirectDistractingBrowserTab(
-                        bundleID: snap.bundle_id,
-                        blockedDomain: targetName
-                    )
+                let targetName = (snap.domain.isEmpty ? snap.app_name : snap.domain)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let cleanLower = targetName.lowercased()
+                let dashHost = LifeConfig.dashboardHost
+                let safeHost = LifeConfig.safeReturnHost
+                let isSafeExempt = cleanLower.isEmpty
+                    || cleanLower == "127.0.0.1"
+                    || cleanLower == "localhost"
+                    || cleanLower == "google.com"
+                    || cleanLower.hasSuffix(".google.com")
+                    || (!safeHost.isEmpty && (cleanLower == safeHost || cleanLower.hasSuffix("." + safeHost)))
+                    || (!dashHost.isEmpty && (cleanLower == dashHost || cleanLower.hasSuffix("." + dashHost)))
+                    || snap.url.lowercased().contains("focustime_blocked=1")
+                if isSafeExempt {
+                    return
                 }
+
+                let isBrowser = BrowserRegistry.allSupportedBundleIDs.contains(snap.bundle_id)
                 DispatchQueue.main.async {
-                    self.dynamicBlockedTargets.insert(targetName.lowercased())
-                    if !isBrowser && snap.pid > 0 {
-                        NSRunningApplication(processIdentifier: snap.pid)?.hide()
+                    guard self.focusTimeActive,
+                          !self.isPaused,
+                          Date() >= self.graceCooldownUntil else {
+                        return
                     }
-                    if !HyperFocusShieldController.shared.isVisible {
-                        HyperFocusShieldController.shared.presentShield(
-                            blockedTarget: targetName,
-                            offendingBundleID: snap.bundle_id,
-                            offendingPID: snap.pid,
-                            vm: self
-                        )
+                    self.dynamicBlockedTargets.insert(cleanLower)
+                    self.guardQueue.async {
+                        var redirectSucceeded = false
+                        if isBrowser && !snap.bundle_id.isEmpty {
+                            redirectSucceeded = MacOSCollectorEngine.shared.redirectDistractingBrowserTab(
+                                bundleID: snap.bundle_id,
+                                blockedDomain: targetName
+                            )
+                        }
+                        DispatchQueue.main.async {
+                            guard self.focusTimeActive,
+                                  !self.isPaused,
+                                  Date() >= self.graceCooldownUntil else {
+                                return
+                            }
+                            if !isBrowser && snap.pid > 0 {
+                                NSRunningApplication(processIdentifier: snap.pid)?.hide()
+                            }
+                            if isBrowser && redirectSucceeded {
+                                self.markShieldGraceCooldown(seconds: 1.2)
+                            } else if !HyperFocusShieldController.shared.isVisible {
+                                HyperFocusShieldController.shared.presentShield(
+                                    blockedTarget: targetName,
+                                    offendingBundleID: snap.bundle_id,
+                                    offendingPID: snap.pid,
+                                    vm: self
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -2826,6 +3137,200 @@ if let idx = CommandLine.arguments.firstIndex(of: "--render-ui-preview"),
         size: NSSize(width: 388, height: 0),
         outputURL: outDir.appendingPathComponent("11_macos_popover_extreme_edge.png")
     )
+    exit(0)
+}
+
+if CommandLine.arguments.contains("--verify-shield-self-test") {
+    let app = NSApplication.shared
+    app.setActivationPolicy(.prohibited)
+    app.appearance = NSAppearance(named: .aqua)
+
+    func fail(_ msg: String) -> Never {
+        FileHandle.standardError.write(Data("SHIELD_SELF_TEST_FAILED: \(msg)\n".utf8))
+        exit(1)
+    }
+
+    func makeSnap(
+        app: String,
+        bundleID: String,
+        domain: String,
+        title: String,
+        url: String = "",
+        category: String = ""
+    ) -> NativeObservation {
+        NativeObservation(
+            source: "macos_native_app",
+            app_name: app,
+            app_category: category,
+            bundle_id: bundleID,
+            pid: 999,
+            domain: domain,
+            window_title: title,
+            url: url,
+            idle_seconds: 0,
+            is_audible: false,
+            ax_trusted: true,
+            automation_status: "granted",
+            supported_browsers_count: BrowserRegistry.allSupportedBundleIDs.count,
+            timestamp: "2026-12-06T12:00:00Z"
+        )
+    }
+
+    for fbDomain in ["facebook.com", "web.facebook.com", "m.facebook.com"] {
+        let s = makeSnap(app: "Google Chrome", bundleID: "com.google.Chrome", domain: fbDomain, title: "Facebook", url: "https://\(fbDomain)/")
+        guard HyperFocusRules.matchBlockedTarget(snap: s, blockLevel: 1, extraDomains: [], extraApps: [], dynamicTargets: []) == fbDomain else {
+            fail("Expected \(fbDomain) to be blocked")
+        }
+    }
+
+    let chessSnap = makeSnap(app: "Chess", bundleID: "com.apple.Chess", domain: "", title: "Chess", category: "public.app-category.games")
+    guard HyperFocusRules.matchBlockedTarget(snap: chessSnap, blockLevel: 1, extraDomains: [], extraApps: [], dynamicTargets: []) == "Chess" else {
+        fail("Expected Chess native app to be blocked")
+    }
+
+    let googleSearchSnap = makeSnap(
+        app: "Google Chrome",
+        bundleID: "com.google.Chrome",
+        domain: "google.com",
+        title: "facebook - Google Search",
+        url: "https://www.google.com/search?q=facebook"
+    )
+    if let hit = HyperFocusRules.matchBlockedTarget(snap: googleSearchSnap, blockLevel: 1, extraDomains: [], extraApps: [], dynamicTargets: ["google.com"]) {
+        fail("Expected google.com search for facebook not to be blocked, got \(hit)")
+    }
+
+    let cloudShieldSnap = makeSnap(
+        app: "Google Chrome",
+        bundleID: "com.google.Chrome",
+        domain: "deep-work-time.streamlit.app",
+        title: "Đã giữ mạch làm việc sâu trước facebook.com",
+        url: "https://deep-work-time.streamlit.app/?focustime_blocked=1&domain=facebook.com"
+    )
+    if let hit = HyperFocusRules.matchBlockedTarget(snap: cloudShieldSnap, blockLevel: 1, extraDomains: [], extraApps: [], dynamicTargets: []) {
+        fail("Expected deep-work-time shield not to be blocked, got \(hit)")
+    }
+
+    let redirectedQuerySnap = makeSnap(
+        app: "Google Chrome",
+        bundleID: "com.google.Chrome",
+        domain: "custom.example.com",
+        title: "Redirected",
+        url: "https://custom.example.com/?focustime_blocked=1&domain=facebook.com"
+    )
+    if let hit = HyperFocusRules.matchBlockedTarget(snap: redirectedQuerySnap, blockLevel: 1, extraDomains: [], extraApps: [], dynamicTargets: []) {
+        fail("Expected focustime_blocked=1 URL not to be blocked, got \(hit)")
+    }
+
+    let axShield = MacOSCollectorEngine.shared.inferBrowserContextFromAXTitle("Đã giữ nhịp làm việc sâu trước facebook.com - Google Chrome")
+    if axShield.inferredDomain.contains("facebook") {
+        fail("Expected AX fallback for shield title not to infer facebook, got \(axShield.inferredDomain)")
+    }
+    let axDeepWork = MacOSCollectorEngine.shared.inferBrowserContextFromAXTitle("deep-work-time · Hyper Focus - Google Chrome")
+    if axDeepWork.inferredDomain.contains("facebook") {
+        fail("Expected AX fallback for deep-work-time title not to infer facebook, got \(axDeepWork.inferredDomain)")
+    }
+    let axGoogle = MacOSCollectorEngine.shared.inferBrowserContextFromAXTitle("facebook - Google Search - Google Chrome")
+    if axGoogle.inferredDomain != "google.com" {
+        fail("Expected AX fallback for Google search to infer google.com, got \(axGoogle.inferredDomain)")
+    }
+
+    let escaped = MacOSCollectorEngine.shared.appleScriptEscaped(#"https://example.com/?q="a"\b"#)
+    if escaped != #"https://example.com/?q=\"a\"\\b"# {
+        fail("Unexpected AppleScript escape output: \(escaped)")
+    }
+
+    let vm = AgentViewModel()
+    vm.focusTimeActive = true
+    vm.focusTimeRemainingSec = 1500
+    vm.blockedAttempts = 2
+    var escapeInvoked = false
+    let win = HyperFocusShieldController.shared.buildShieldWindowForTesting(
+        blockedTarget: "facebook.com",
+        vm: vm,
+        onReturnToWork: { escapeInvoked = true },
+        onEmergencyStop: {}
+    )
+
+    guard win.canBecomeKey else { fail("ShieldPanelWindow.canBecomeKey must be true") }
+    guard win.canBecomeMain else { fail("ShieldPanelWindow.canBecomeMain must be true") }
+    guard win.level == .floating && win.level.rawValue < 100 else {
+        fail("ShieldPanelWindow.level must be .floating, got \(win.level.rawValue)")
+    }
+    guard win.collectionBehavior == [.moveToActiveSpace] else {
+        fail("ShieldPanelWindow.collectionBehavior must be [.moveToActiveSpace], got \(win.collectionBehavior.rawValue)")
+    }
+    guard Int(win.frame.size.width) == 560 && Int(win.frame.size.height) == 390 else {
+        fail("Expected ShieldPanelWindow size 560x390, got \(win.frame.size)")
+    }
+
+    if let escEvent = NSEvent.keyEvent(
+        with: .keyDown,
+        location: .zero,
+        modifierFlags: [],
+        timestamp: 0,
+        windowNumber: win.windowNumber,
+        context: nil,
+        characters: "\u{1b}",
+        charactersIgnoringModifiers: "\u{1b}",
+        isARepeat: false,
+        keyCode: 53
+    ) {
+        win.keyDown(with: escEvent)
+    }
+    guard escapeInvoked else { fail("Expected Esc keyDown on ShieldPanelWindow to trigger onEscapeOrClose") }
+
+    guard let contentView = win.contentView else { fail("ShieldPanelWindow.contentView missing") }
+    contentView.layoutSubtreeIfNeeded()
+    guard let rep = contentView.bitmapImageRepForCachingDisplay(in: contentView.bounds) else {
+        fail("Failed to allocate bitmapImageRepForCachingDisplay")
+    }
+    contentView.cacheDisplay(in: contentView.bounds, to: rep)
+
+    let pw = rep.pixelsWide
+    let ph = rep.pixelsHigh
+    guard pw >= 560 && ph >= 390 else {
+        fail("Expected rendered bitmap >= 560x390, got \(pw)x\(ph)")
+    }
+
+    var nonBackgroundPixels = 0
+    var cobaltBottomPixels = 0
+    let bottomRegionStartY = Int(Double(ph) * 0.65)
+    let bottomRegionEndY = Int(Double(ph) * 0.96)
+    for y in 0..<ph {
+        for x in 0..<pw {
+            guard let c = rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { continue }
+            let r = c.redComponent
+            let g = c.greenComponent
+            let b = c.blueComponent
+            if r < 0.90 || g < 0.90 || b < 0.90 {
+                nonBackgroundPixels += 1
+            }
+            if y >= bottomRegionStartY && y <= bottomRegionEndY && b > 0.70 && (b - r) > 0.35 {
+                cobaltBottomPixels += 1
+            }
+        }
+    }
+    guard nonBackgroundPixels > 2000 else {
+        fail("Rendered ShieldPanelWindow looks blank white (nonBackgroundPixels=\(nonBackgroundPixels))")
+    }
+    guard cobaltBottomPixels > 300 else {
+        fail("Primary cobalt 'Quay về' button missing/clipped in bottom region (cobaltBottomPixels=\(cobaltBottomPixels))")
+    }
+
+    let summary: [String: Any] = [
+        "status": "ok",
+        "window_width": Int(win.frame.size.width),
+        "window_height": Int(win.frame.size.height),
+        "level": win.level.rawValue,
+        "can_become_key": win.canBecomeKey,
+        "can_become_main": win.canBecomeMain,
+        "non_background_pixels": nonBackgroundPixels,
+        "cobalt_bottom_pixels": cobaltBottomPixels,
+    ]
+    if let data = try? JSONSerialization.data(withJSONObject: summary),
+       let text = String(data: data, encoding: .utf8) {
+        print(text)
+    }
     exit(0)
 }
 

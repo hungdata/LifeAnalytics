@@ -40,6 +40,8 @@ def test_swift_source_registers_all_22_webkit_and_chromium_browser_bundle_ids() 
     assert "AXIsProcessTrustedWithOptions" in swift_src
     assert "requestAllMacOSPermissions" in swift_src
     assert "HyperFocusShieldController" in swift_src
+    assert "isSystemAudioPlaying" in swift_src
+    assert "kAudioDevicePropertyDeviceIsRunningSomewhere" in swift_src
     assert "LSApplicationCategoryType" in swift_src
     assert "chess.com" in swift_src
     assert "web.facebook.com" in swift_src
@@ -70,6 +72,7 @@ def test_compiled_macos_mach_o_binary_headless_once_probe() -> None:
     assert isinstance(payload["ax_trusted"], bool)
     assert isinstance(payload["automation_status"], str)
     assert payload["idle_seconds"] >= 0.0
+    assert isinstance(payload["is_audible"], bool)
     assert len(payload["app_name"]) > 0
 
 
@@ -135,3 +138,75 @@ def test_compiled_macos_ui_preview_renders_daylight_porcelain_sheets(tmp_path: P
             # Sample background corners/midpoints to verify daylight porcelain luminance
             top_px = rgb.getpixel((12, 12))
             assert min(top_px) >= 235
+            if fname == "09_macos_shield.png":
+                # Verify 09_macos_shield.png renders non-background card + cobalt "Quay về" button pixels
+                raw = rgb.tobytes()
+                non_bg = 0
+                cobalt = 0
+                for idx in range(0, len(raw), 3):
+                    r, g, b = raw[idx], raw[idx + 1], raw[idx + 2]
+                    if r < 230 or g < 230 or b < 230:
+                        non_bg += 1
+                    if b > 180 and (b - r) > 90:
+                        cobalt += 1
+                assert non_bg > 5000, f"09_macos_shield.png appears blank (non_bg={non_bg})"
+                assert cobalt > 500, f"09_macos_shield.png missing cobalt button pixels (cobalt={cobalt})"
+
+
+def test_swift_shield_eliminates_fullscreen_screensaver_lockup_invariants() -> None:
+    swift_src = (MACOS_DIR / "Sources" / "main.swift").read_text(encoding="utf-8")
+
+    # Forbidden fullscreen/lockout window flags must never exist in main.swift
+    assert ".screenSaver" not in swift_src
+    assert ".stationary" not in swift_src
+    assert ".canJoinAllSpaces" not in swift_src
+
+    # Non-locking ShieldPanelWindow invariants
+    assert "final class ShieldPanelWindow: NSWindow" in swift_src
+    assert "override var canBecomeKey: Bool { true }" in swift_src
+    assert "override var canBecomeMain: Bool { true }" in swift_src
+    assert "override func cancelOperation(_ sender: Any?)" in swift_src
+    assert "event.keyCode == 53" in swift_src
+    assert "onEscapeOrClose?()" in swift_src
+    assert "win.level = .floating" in swift_src
+    assert "cardSize = NSSize(width: 560, height: 390)" in swift_src
+    assert "didChangeScreenParametersNotification" in swift_src
+    assert "win.center()" in swift_src
+    assert "win.setFrame(screen.frame" not in swift_src
+
+    # Proper NSHostingView mounting + "Quay về" safe exit flow
+    assert "hosting.sizingOptions = []" in swift_src
+    assert "hosting.autoresizingMask = [.width, .height]" in swift_src
+    assert 'Text("Quay về")' in swift_src
+    assert 'defaultSafeReturnURL = "https://www.google.com"' in swift_src
+    assert "func appleScriptEscaped(" in swift_src
+    assert 'return "no_window"' in swift_src
+    assert "NSWorkspace.shared.open(safeURL)" in swift_src
+    assert "!BrowserRegistry.allSupportedBundleIDs.contains(bid)" in swift_src
+    assert "Date() >= self.graceCooldownUntil" in swift_src
+    assert 'domLower == "google.com"' in swift_src
+    assert 'urlLower.contains("focustime_blocked=1")' in swift_src
+
+
+def test_compiled_macos_shield_self_test_runtime() -> None:
+    if sys.platform != "darwin":
+        return
+    binary = MACOS_DIR / "dist" / "LifeAnalytics.app" / "Contents" / "MacOS" / "LifeAnalytics"
+    if not binary.exists():
+        subprocess.run(["bash", str(MACOS_DIR / "build_app.sh")], check=True)
+    proc = subprocess.run(
+        [str(binary), "--verify-shield-self-test"],
+        capture_output=True,
+        text=True,
+        timeout=10.0,
+        check=True,
+    )
+    payload = json.loads(proc.stdout.strip())
+    assert payload["status"] == "ok"
+    assert payload["window_width"] == 560
+    assert payload["window_height"] == 390
+    assert payload["level"] == 3  # NSWindow.Level.floating
+    assert payload["can_become_key"] is True
+    assert payload["can_become_main"] is True
+    assert payload["non_background_pixels"] > 2000
+    assert payload["cobalt_bottom_pixels"] > 300

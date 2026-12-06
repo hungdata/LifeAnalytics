@@ -186,24 +186,42 @@ def try_enrich_macos_browser_tab(bundle_id: str) -> tuple[str, str, str]:
         return "", "", ""
 
 
+def _escape_applescript_str(value: str) -> str:
+    """Escape backslashes and double quotes for safe AppleScript string interpolation."""
+    return (value or "").replace("\\", "\\\\").replace('"', '\\"')
+
+
 def redirect_macos_browser_tab(
     bundle_id: str,
     blocked_domain: str,
-    dashboard_url: str = "http://127.0.0.1:8501",
+    dashboard_url: str = "",
 ) -> bool:
     """Redirect an active distracting browser tab to the FocusTime Shield without an extension."""
     if bundle_id not in ALL_SUPPORTED_BROWSER_BUNDLE_IDS:
         return False
-    shield_url = f"{dashboard_url.rstrip('/')}/?focustime_blocked=1&domain={quote(blocked_domain)}"
+    resolved_dash = (
+        dashboard_url or os.getenv("STREAMLIT_DASHBOARD_URL", "https://deep-work-time.streamlit.app")
+    ).strip().rstrip("/")
+    shield_url = f"{resolved_dash}/?focustime_blocked=1&domain={quote(blocked_domain)}"
+    esc_bundle = _escape_applescript_str(bundle_id)
+    esc_url = _escape_applescript_str(shield_url)
     if bundle_id in WEBKIT_BROWSER_BUNDLE_IDS:
         script = (
-            f'tell application id "{bundle_id}" to if (count of windows) > 0 then '
-            f'set URL of current tab of front window to "{shield_url}"'
+            f'tell application id "{esc_bundle}"\n'
+            "  if (count of windows) > 0 then\n"
+            "    set curU to URL of current tab of front window\n"
+            f'    if curU does not contain "focustime_blocked=1" then set URL of current tab of front window to "{esc_url}"\n'
+            "  end if\n"
+            "end tell"
         )
     else:
         script = (
-            f'tell application id "{bundle_id}" to if (count of windows) > 0 then '
-            f'set URL of active tab of front window to "{shield_url}"'
+            f'tell application id "{esc_bundle}"\n'
+            "  if (count of windows) > 0 then\n"
+            "    set curU to URL of active tab of front window\n"
+            f'    if curU does not contain "focustime_blocked=1" then set URL of active tab of front window to "{esc_url}"\n'
+            "  end if\n"
+            "end tell"
         )
     try:
         proc = subprocess.run(

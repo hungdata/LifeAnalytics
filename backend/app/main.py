@@ -1094,15 +1094,24 @@ def ingest_live_heartbeat(hb: LiveHeartbeatRequest, request: Request) -> dict[st
 
         block_lvl = int(ft_state.get("block_level", 1))
         should_block = False
-        dash_host = (urlparse(os.getenv("STREAMLIT_DASHBOARD_URL", "")).hostname or "").lower().lstrip("www.")
+        dash_url = (
+            os.getenv("STREAMLIT_DASHBOARD_URL", "https://deep-work-time.streamlit.app")
+            or "https://deep-work-time.streamlit.app"
+        )
+        dash_host = (urlparse(dash_url).hostname or "").lower().lstrip("www.")
+        is_safe_search_domain = (
+            clean_domain in {"google.com", "google.com.vn", "duckduckgo.com", "bing.com"}
+            or clean_domain.endswith(".google.com")
+            or clean_domain.endswith(".google.com.vn")
+        )
         is_own_shield = (
             "focustime_blocked=1" in (hb.url or "")
-            or clean_domain in {"127.0.0.1", "localhost"}
+            or clean_domain in {"127.0.0.1", "localhost", "deep-work-time.streamlit.app"}
             or (bool(dash_host) and clean_domain == dash_host)
             or "lifeanalytics" in clean_app.lower()
             or "lifeanalytics" in clean_title.lower()
         )
-        if ft_state["is_active"] and not is_own_shield:
+        if ft_state["is_active"] and not is_own_shield and not is_safe_search_domain:
             url_lower = (hb.url or "").lower()
             title_lower = clean_title.lower()
             app_lower = clean_app.lower()

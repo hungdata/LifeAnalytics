@@ -1,8 +1,8 @@
 """
 LifeAnalytics — Daylight Chronometer Deep Work Studio (`@st.fragment(run_every=2)`).
 
-1. Real-Time 2s Live Tracking fed by Native macOS `LifeAnalytics.app` (`macos_app/`),
-   CLI `desktop_agent`, and Chrome Extension Manifest V3 (`browser_extension/`).
+1. Real-Time 2s Live Tracking fed by Native macOS `LifeAnalytics.app` (`macos_app/`)
+   and CLI `desktop_agent` (extension-free 22-browser + CoreAudio tracking).
 2. Daylight Shield Gate when redirected via `?focustime_blocked=1&domain=...`.
 3. 2-Level Hyper Focus Controller (`Level 1: -2 MXH` vs `Level 2: -2 MXH & -1 Chat/Comms`)
    + Daily Review shift metrics (`Distraction shifts/hr`, `Comm shifts/hr`, `Goal Pace`).
@@ -20,7 +20,7 @@ from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -46,7 +46,7 @@ from ml_engine.analytics.web_stats import (  # noqa: E402
     summarize_web_behavior,
 )
 from ml_engine.insights.insight_generator import generate_non_causal_insights  # noqa: E402
-from ml_engine.openai_service import VALID_CATEGORIES  # noqa: E402
+from ml_engine.openai_service import DEFAULT_BLOCKED_DOMAINS, VALID_CATEGORIES  # noqa: E402
 from ml_engine.scoring.focus_score import (  # noqa: E402
     calculate_focus_score,
     calculate_productivity_pulse,
@@ -1116,6 +1116,29 @@ def inject_deepwork_studio_css() -> None:
             outline: 2px solid var(--dw-cobalt);
             outline-offset: 2px;
           }
+          .stApp [data-testid="stMarkdownContainer"] a.dw-sanctuary-secondary,
+          a.dw-sanctuary-secondary {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            padding: 11px 18px;
+            border-radius: 9px;
+            background: var(--dw-surface);
+            border: 1px solid var(--dw-line);
+            color: var(--dw-ink) !important;
+            font-family: var(--dw-sans);
+            font-weight: 500;
+            font-size: 13.5px;
+            text-decoration: none !important;
+            transition: background-color 0.15s ease;
+          }
+          a.dw-sanctuary-secondary:hover {
+            background: var(--dw-stone);
+          }
+          a.dw-sanctuary-secondary:focus-visible {
+            outline: 2px solid var(--dw-cobalt);
+            outline-offset: 2px;
+          }
           .dw-deploy-grid {
             display: grid;
             grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -1404,12 +1427,17 @@ def _set_backend_error(kind: str) -> None:
         pass
 
 
-def fetch_live_status(backend_url: str, goal_hours: float, user_id: str = "local_user") -> dict[str, Any] | None:
+def fetch_live_status(
+    backend_url: str,
+    goal_hours: float,
+    user_id: str = "local_user",
+    timeout: float = 4.0,
+) -> dict[str, Any] | None:
     try:
         resp = _http.get(
             f"{backend_url}/api/v1/live/status",
             params={"user_id": user_id, "goal_hours": goal_hours},
-            timeout=4.0,
+            timeout=timeout,
         )
         if resp.ok:
             _set_backend_error("")
@@ -1480,6 +1508,36 @@ def refresh_live_ai_nudge(
     return None
 
 
+DEFAULT_SAFE_RETURN_URL = "https://www.google.com"
+
+
+def _resolve_safe_return_url(raw_url: str) -> str:
+    """Validate optional return URL: allow only http(s) URLs outside blocked distraction domains."""
+    candidate = (raw_url or "").strip()
+    if not candidate or any(ch in candidate for ch in ("\r", "\n", "\x00")):
+        return DEFAULT_SAFE_RETURN_URL
+    try:
+        parsed = urlparse(candidate)
+    except ValueError:
+        return DEFAULT_SAFE_RETURN_URL
+
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
+        return DEFAULT_SAFE_RETURN_URL
+    if "focustime_blocked=1" in (parsed.query or "").lower():
+        return DEFAULT_SAFE_RETURN_URL
+
+    host = parsed.hostname.lower().rstrip(".")
+    bare_host = host[4:] if host.startswith("www.") else host
+    for blocked in DEFAULT_BLOCKED_DOMAINS:
+        bd = blocked.lower()
+        if host == bd or host.endswith(f".{bd}") or bare_host == bd or bare_host.endswith(f".{bd}"):
+            return DEFAULT_SAFE_RETURN_URL
+    if (bare_host == "youtube.com" or bare_host.endswith(".youtube.com") or bare_host == "youtu.be") and "/shorts" in (parsed.path or "").lower():
+        return DEFAULT_SAFE_RETURN_URL
+
+    return candidate
+
+
 def render_focustime_shield_banner_if_redirected(backend_url: str, goal_hours: float = 4.0) -> bool:
     """Render dedicated full-page Daylight Shield Gate when redirected via `?focustime_blocked=1`."""
     try:
@@ -1487,8 +1545,15 @@ def render_focustime_shield_banner_if_redirected(backend_url: str, goal_hours: f
         if str(qp.get("focustime_blocked", "")) != "1":
             return False
 
-        dom = html.escape(sanitize_text(str(qp.get("domain", "facebook.com"))))
-        status = fetch_live_status(backend_url, goal_hours)
+        raw_dom = str(qp.get("domain") or "").strip()
+        sanitized_dom = sanitize_text(raw_dom).strip() if raw_dom else ""
+        dom = html.escape(sanitized_dom or "trang gây xao nhãng")
+
+        raw_return = str(qp.get("return_to") or qp.get("safe_url") or "").strip()
+        safe_return_url = _resolve_safe_return_url(raw_return)
+        escaped_return_url = html.escape(safe_return_url, quote=True)
+
+        status = fetch_live_status(backend_url, goal_hours, timeout=1.0)
         ft = (status or {}).get("focustime") or {}
         today = (status or {}).get("today") or {}
 
@@ -1509,7 +1574,7 @@ def render_focustime_shield_banner_if_redirected(backend_url: str, goal_hours: f
             <div class="dw-sanctuary-wrap">
               <div class="dw-sanctuary-shield">
                 <div class="dw-sanctuary-pills">
-                  <span class="dw-sanctuary-tag">Hyper Focus đang bật</span>
+                  <span class="dw-sanctuary-tag">deep-work-time · Hyper Focus đang bật</span>
                   <span class="dw-sanctuary-tag mint">{rem_tag}</span>
                   <span class="dw-sanctuary-tag slate">Đã giữ nhịp {blocked_cnt} lần</span>
                 </div>
@@ -1520,10 +1585,11 @@ def render_focustime_shield_banner_if_redirected(backend_url: str, goal_hours: f
                 </p>
                 <p class="dw-sanctuary-body" style="margin-bottom:0;">
                   Tiến độ hôm nay: <strong>{focus_done} / {goal_hours:.1f}h</strong>.
-                  Hãy đóng tab này để quay về trình soạn thảo mã hoặc tài liệu học tập.
+                  Bấm <strong>Quay về</strong> để trở lại trang an toàn hoặc dùng <code>Cmd+Tab</code> để chuyển sang ứng dụng khác bình thường.
                 </p>
                 <div class="dw-sanctuary-actions">
-                  <a class="dw-sanctuary-cta" href="/" target="_self">Quay lại bảng điều khiển</a>
+                  <a class="dw-sanctuary-cta" href="{escaped_return_url}" target="_top" rel="noopener noreferrer">Quay về</a>
+                  <a class="dw-sanctuary-secondary" href="/" target="_top">Mở bảng điều khiển</a>
                 </div>
               </div>
             </div>
@@ -2385,11 +2451,11 @@ def render_setup_and_deploy_tab(
               <div class="dw-deploy-cmd">defaults write io.hungdata.LifeAnalytics backendURL "{safe_backend}"<br/>defaults write io.hungdata.LifeAnalytics apiKey "la_dev_..."</div>
             </div>
             <div class="dw-deploy-cell">
-              <h3 class="dw-deploy-title">Tiện ích Chrome, Brave &amp; Edge</h3>
+              <h3 class="dw-deploy-title">Theo dõi 22 Trình Duyệt &amp; CoreAudio</h3>
               <p class="dw-deploy-copy">
-                Mở popup tiện ích → <strong>Cài đặt máy chủ</strong> → dán URL Backend và Device Token <code>la_dev_...</code> để đồng bộ đúng tài khoản Google của bạn.
+                Không cần cài Chrome Extension! App gốc đọc URL qua AppleEvents (kèm fallback tiêu đề cửa sổ) và phát hiện âm thanh hệ thống qua <strong>CoreAudio</strong>.
               </p>
-              <div class="dw-deploy-cmd">chrome://extensions  |  Load unpacked: browser_extension/</div>
+              <div class="dw-deploy-cmd">bash macos_app/build_app.sh &amp;&amp; open macos_app/dist/LifeAnalytics.app</div>
             </div>
             <div class="dw-deploy-cell">
               <h3 class="dw-deploy-title">Triển khai đa người dùng (Google + Neon)</h3>

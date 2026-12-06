@@ -129,3 +129,64 @@ def test_7x24_heatmap_and_offline_insight_fallback() -> None:
         focustime={"is_active": True},
     )
     assert nudge_break["recommended_action"] == "take_break"
+
+
+def test_classifier_safe_search_shield_and_plus2_false_positive_guards() -> None:
+    # 1. Safe search domains with distractor search queries must NOT classify as -2
+    for search_domain, title in (
+        ("google.com", "facebook - Google Search"),
+        ("www.google.com", "tiktok - Google Search"),
+        ("google.com.vn", "instagram - Tìm trên Google"),
+        ("duckduckgo.com", "facebook at DuckDuckGo"),
+        ("bing.com", "reddit - Search"),
+    ):
+        res = classify_rescuetime_activity(
+            app_name="Google Chrome",
+            domain=search_domain,
+            title=title,
+        )
+        assert res["productivity_level"] >= 0, f"Unexpected -2 for {search_domain}: {res}"
+
+    # 2. deep-work-time.streamlit.app & focustime_blocked shield screen -> +1 Productivity
+    shield = classify_rescuetime_activity(
+        app_name="Google Chrome",
+        domain="deep-work-time.streamlit.app",
+        title="Đã giữ nhịp làm việc sâu trước facebook.com",
+    )
+    assert shield["productivity_level"] == 1
+    assert shield["category"] == "Productivity"
+
+    shield_param = classify_rescuetime_activity(
+        app_name="Google Chrome",
+        domain="",
+        title="focustime_blocked=1&domain=facebook.com",
+    )
+    assert shield_param["productivity_level"] == 1
+    assert shield_param["category"] == "Productivity"
+
+    # 3. +2 productive domain with distractor repo/title stays +2 Coding
+    gh_react = classify_rescuetime_activity(
+        app_name="Google Chrome",
+        domain="github.com",
+        title="facebook/react",
+    )
+    assert gh_react["productivity_level"] == 2
+    assert gh_react["category"] == "Coding"
+
+    # 4. Real distractor domain and empty-domain distractor title remain -2
+    fb_dom = classify_rescuetime_activity(domain="facebook.com", title="Home")
+    assert fb_dom["productivity_level"] == -2
+    assert fb_dom["category"] == "Social Media"
+
+    fb_empty_dom = classify_rescuetime_activity(app_name="Google Chrome", domain="", title="Facebook")
+    assert fb_empty_dom["productivity_level"] == -2
+    assert fb_empty_dom["category"] == "Social Media"
+
+    # 5. YouTube Shorts and generic YouTube remain -2
+    yt_shorts = classify_rescuetime_activity(
+        app_name="Google Chrome",
+        domain="youtube.com",
+        title="Funny clip #shorts",
+    )
+    assert yt_shorts["productivity_level"] == -2
+    assert yt_shorts["category"] == "Entertainment"
