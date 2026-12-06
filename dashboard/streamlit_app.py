@@ -14,10 +14,11 @@ from __future__ import annotations
 import html
 import os
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -75,12 +76,217 @@ DEFAULT_TIMEZONE = resolve_config_value("TIMEZONE", "Asia/Ho_Chi_Minh")
 DEFAULT_OPENAI_MODEL = resolve_config_value("OPENAI_MODEL", "gpt-4o-mini")
 
 
-def _sync_http_api_key(api_key: str) -> None:
-    clean = api_key.strip()
-    if clean:
-        _http.headers["X-API-Key"] = clean
-    else:
+def _sync_http_api_key(api_key: str, *, bearer_token: str = "") -> None:
+    clean_bearer = bearer_token.strip()
+    clean_admin = api_key.strip()
+    if clean_bearer:
+        _http.headers["Authorization"] = f"Bearer {clean_bearer}"
         _http.headers.pop("X-API-Key", None)
+    else:
+        _http.headers.pop("Authorization", None)
+        if clean_admin:
+            _http.headers["X-API-Key"] = clean_admin
+        else:
+            _http.headers.pop("X-API-Key", None)
+
+
+def get_google_oidc_provider() -> str | None:
+    """Return configured Streamlit OIDC provider name ('google' or 'default'), else None."""
+    try:
+        auth_cfg = st.secrets.get("auth")
+        if not isinstance(auth_cfg, Mapping):
+            return None
+        if not auth_cfg.get("redirect_uri") or not auth_cfg.get("cookie_secret"):
+            return None
+        google_cfg = auth_cfg.get("google")
+        if isinstance(google_cfg, Mapping) and google_cfg.get("client_id"):
+            return "google"
+        if auth_cfg.get("client_id"):
+            return "default"
+    except Exception:
+        pass
+    return None
+
+
+def is_google_logged_in() -> bool:
+    try:
+        return bool(getattr(st, "user", None) and getattr(st.user, "is_logged_in", False))
+    except Exception:
+        return False
+
+
+def exchange_google_session(backend_url: str, admin_key: str) -> dict[str, Any] | None:
+    """Exchange Streamlit Google OIDC identity for a per-user scoped backend session token."""
+    try:
+        u = st.user
+        sub = str(u.get("sub") or u.get("email") or "").strip()
+        email = str(u.get("email") or "").strip()
+        name = str(u.get("name") or "").strip()
+        picture = str(u.get("picture") or "").strip()
+    except Exception:
+        return None
+    if not sub:
+        return None
+
+    cached = st.session_state.get("auth_session")
+    if isinstance(cached, dict) and cached.get("google_sub") == sub and cached.get("session_token"):
+        return cached
+
+    headers: dict[str, str] = {}
+    if admin_key.strip():
+        headers["X-API-Key"] = admin_key.strip()
+    try:
+        resp = requests.post(
+            f"{backend_url}/api/v1/auth/session",
+            json={
+                "provider": "google",
+                "subject": sub,
+                "email": email,
+                "display_name": name,
+                "avatar_url": picture,
+                "timezone": DEFAULT_TIMEZONE,
+            },
+            headers=headers,
+            timeout=15.0,
+        )
+        if resp.ok:
+            data = resp.json()
+            data["google_sub"] = sub
+            st.session_state["auth_session"] = data
+            st.session_state.pop("auth_error", None)
+            return data
+        st.session_state["auth_error"] = f"HTTP {resp.status_code}"
+    except requests.RequestException:
+        st.session_state["auth_error"] = "unreachable"
+    return None
+
+
+def verify_device_token_session(backend_url: str, raw_token: str) -> dict[str, Any] | None:
+    clean = raw_token.strip()
+    if not clean:
+        return None
+    try:
+        resp = requests.get(
+            f"{backend_url}/api/v1/auth/me",
+            headers={"Authorization": f"Bearer {clean}"},
+            timeout=10.0,
+        )
+        if resp.ok:
+            data = resp.json()
+            data["session_token"] = clean
+            return data
+    except requests.RequestException:
+        pass
+    return None
+
+
+def resolve_active_auth(backend_url: str, admin_key: str) -> dict[str, Any] | None:
+    """Resolve current signed-in user session (`Google OIDC`, `Device Token`, or explicit local workspace)."""
+    if is_google_logged_in():
+        return exchange_google_session(backend_url, admin_key)
+
+    dev_tok = str(st.session_state.get("device_auth_token") or "").strip()
+    if dev_tok:
+        cached = st.session_state.get("device_auth_profile")
+        if isinstance(cached, dict) and cached.get("session_token") == dev_tok:
+            return cached
+        profile = verify_device_token_session(backend_url, dev_tok)
+        if profile is not None:
+            st.session_state["device_auth_profile"] = profile
+            return profile
+        st.session_state.pop("device_auth_token", None)
+        st.session_state.pop("device_auth_profile", None)
+
+    is_local_host = ("127.0.0.1" in backend_url) or ("localhost" in backend_url)
+    if st.session_state.get("local_dev_signed_in") or (is_local_host and not admin_key.strip() and not get_google_oidc_provider()):
+        return {
+            "user_id": "local_user",
+            "display_name": "Local Workspace",
+            "email": "",
+            "avatar_url": "",
+            "session_token": "",
+            "auth_kind": "local",
+        }
+    return None
+
+
+def render_login_gate(backend_url: str, admin_key: str) -> None:
+    """Render Daylight Chronometer Sign-In Gate with Google OAuth & Device Token login."""
+    provider = get_google_oidc_provider()
+    is_local_host = ("127.0.0.1" in backend_url) or ("localhost" in backend_url)
+    auth_err = str(st.session_state.get("auth_error") or "")
+
+    render_html(
+        """
+        <div class="dw-topbar">
+          <div class="dw-brand-cluster">
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <circle cx="12" cy="12" r="9.5" stroke="#0E1E2E" stroke-width="1.8" />
+              <circle cx="12" cy="12" r="3.5" fill="#1D63ED" />
+            </svg>
+            <h1 class="dw-title">LifeAnalytics</h1>
+          </div>
+          <div class="dw-meta-pills">
+            <span class="dw-pill">Đa người dùng · <strong>Google &amp; Neon</strong></span>
+          </div>
+        </div>
+        """
+    )
+
+    _, center_col, _ = st.columns([1.0, 1.5, 1.0])
+    with center_col:
+        with st.container(border=True):
+            st.markdown("### Đăng nhập vào không gian tập trung của bạn")
+            st.caption("Mỗi tài khoản có dữ liệu thời gian, Khiên Hyper Focus, Device Token và hạn mức OpenAI tách biệt hoàn toàn.")
+
+            if is_google_logged_in() and auth_err:
+                if auth_err == "unreachable":
+                    st.warning("Đã xác thực Google, đang chờ máy chủ Render thức dậy (~30–50 giây). Bấm thử lại ngay bên dưới.")
+                else:
+                    st.error(f"Không tạo được phiên người dùng trên Backend ({auth_err}). Kiểm tra `LIFE_API_KEY` giữa Streamlit và Render.")
+                c_retry, c_out = st.columns(2)
+                if c_retry.button("Kết nối lại Backend", type="primary", use_container_width=True):
+                    st.session_state.pop("auth_session", None)
+                    st.rerun()
+                if c_out.button("Đăng xuất Google", use_container_width=True):
+                    st.session_state.pop("auth_session", None)
+                    st.logout()
+                return
+
+            if provider is not None:
+                if st.button("Đăng nhập bằng Google", type="primary", use_container_width=True):
+                    st.login("google" if provider == "google" else None)
+            else:
+                st.info(
+                    "Chưa cấu hình Google OAuth (`[auth.google]`) trong Streamlit Secrets. "
+                    "Bạn có thể đăng nhập bằng **Device Token** bên dưới hoặc thêm cấu hình Google OIDC vào Secrets."
+                )
+                with st.expander("Hướng dẫn bật nút Đăng nhập Google trong Streamlit Secrets"):
+                    st.code(
+                        '[auth]\n'
+                        'redirect_uri = "https://deep-work-time.streamlit.app/oauth2callback"\n'
+                        'cookie_secret = "chuoi-ngau-nhien-32-ky-tu-tro-len"\n\n'
+                        '[auth.google]\n'
+                        'client_id = "GOOGLE_CLIENT_ID.apps.googleusercontent.com"\n'
+                        'client_secret = "GOOGLE_CLIENT_SECRET"\n'
+                        'server_metadata_url = "https://accounts.google.com/.well-known/openid-configuration"',
+                        language="toml",
+                    )
+                if is_local_host and not admin_key.strip():
+                    if st.button("Mở không gian cục bộ (local_user)", type="primary", use_container_width=True):
+                        st.session_state["local_dev_signed_in"] = True
+                        st.rerun()
+
+            with st.expander("Hoặc đăng nhập bằng Device Token (la_dev_...)", expanded=(provider is None)):
+                tok_in = st.text_input("Dán Device Token cá nhân", value="", type="password", placeholder="la_dev_...").strip()
+                if st.button("Vào bằng Device Token", use_container_width=True) and tok_in:
+                    prof = verify_device_token_session(backend_url, tok_in)
+                    if prof is not None:
+                        st.session_state["device_auth_token"] = tok_in
+                        st.session_state["device_auth_profile"] = prof
+                        st.rerun()
+                    else:
+                        st.error("Device Token không hợp lệ, đã bị thu hồi hoặc máy chủ Render đang ngủ.")
 
 LEVEL_ACCENT: dict[int, tuple[str, str, str]] = {
     2: ("#1D63ED", "#EDF4FF", "#1549B8"),
@@ -1037,11 +1243,11 @@ def _set_backend_error(kind: str) -> None:
         pass
 
 
-def fetch_live_status(backend_url: str, goal_hours: float) -> dict[str, Any] | None:
+def fetch_live_status(backend_url: str, goal_hours: float, user_id: str = "local_user") -> dict[str, Any] | None:
     try:
         resp = _http.get(
             f"{backend_url}/api/v1/live/status",
-            params={"user_id": "local_user", "goal_hours": goal_hours},
+            params={"user_id": user_id, "goal_hours": goal_hours},
             timeout=4.0,
         )
         if resp.ok:
@@ -1055,27 +1261,33 @@ def fetch_live_status(backend_url: str, goal_hours: float) -> dict[str, Any] | N
     return None
 
 
-def trigger_focustime(backend_url: str, start: bool, minutes: int = 30, block_level: int = 1) -> None:
+def trigger_focustime(
+    backend_url: str,
+    start: bool,
+    minutes: int = 30,
+    block_level: int = 1,
+    user_id: str = "local_user",
+) -> None:
     path = "/api/v1/focustime/start" if start else "/api/v1/focustime/stop"
     payload = (
-        {"user_id": "local_user", "target_minutes": minutes, "block_level": block_level}
+        {"user_id": user_id, "target_minutes": minutes, "block_level": block_level}
         if start
-        else {"user_id": "local_user"}
+        else {"user_id": user_id}
     )
     try:
         resp = _http.post(f"{backend_url}{path}", json=payload, timeout=4.0)
         if resp.status_code == 401:
-            st.error("Sai hoặc thiếu mã LIFE_API_KEY để điều khiển Khiên Hyper Focus.")
+            st.error("Phiên đăng nhập hết hạn hoặc thiếu mã truy cập để điều khiển Khiên Hyper Focus.")
     except requests.RequestException:
         st.error("Không kết nối được máy chủ FastAPI để cập nhật Khiên Hyper Focus.")
 
 
-def trigger_macos_permissions(backend_url: str) -> bool:
+def trigger_macos_permissions(backend_url: str, user_id: str = "local_user") -> bool:
     """Trigger `LifeAnalytics.app` to pop official macOS Accessibility & Automation dialogs."""
     try:
         resp = _http.post(
             f"{backend_url}/api/v1/macos/request-permissions",
-            json={"user_id": "local_user", "open_settings_immediately": True},
+            json={"user_id": user_id, "open_settings_immediately": True},
             timeout=4.0,
         )
         return resp.ok
@@ -1083,21 +1295,28 @@ def trigger_macos_permissions(backend_url: str) -> bool:
         return False
 
 
-def refresh_live_ai_nudge(backend_url: str, goal_hours: float, api_key: str = "") -> bool:
+def refresh_live_ai_nudge(
+    backend_url: str,
+    goal_hours: float,
+    custom_openai_key: str = "",
+    user_id: str = "local_user",
+) -> dict[str, Any] | None:
     """Force an immediate synchronous refresh of the live context note."""
     headers: dict[str, str] = {}
-    if api_key:
-        headers["X-OpenAI-Api-Key"] = api_key
+    if custom_openai_key.strip():
+        headers["X-OpenAI-Api-Key"] = custom_openai_key.strip()
     try:
         resp = _http.post(
             f"{backend_url}/api/v1/ai/refresh-live-suggestion",
-            json={"user_id": "local_user", "goal_hours": goal_hours},
+            json={"user_id": user_id, "goal_hours": goal_hours},
             headers=headers,
             timeout=8.0,
         )
-        return resp.ok
+        if resp.ok:
+            return resp.json()
     except requests.RequestException:
-        return False
+        pass
+    return None
 
 
 def render_focustime_shield_banner_if_redirected(backend_url: str, goal_hours: float = 4.0) -> bool:
@@ -1184,10 +1403,12 @@ def render_rescuetime_live_tab(
     daily_goal_hours: float,
     ft_block_level: int,
     effective_api_key: str = "",
+    active_user_id: str = "local_user",
+    user_custom_openai_key: str = "",
 ) -> None:
     @live_fragment(2)
     def _live_panel() -> None:
-        status = fetch_live_status(backend_url, daily_goal_hours)
+        status = fetch_live_status(backend_url, daily_goal_hours, user_id=active_user_id)
         if status is None:
             last_err = str(st.session_state.get("last_backend_error", ""))
             safe_url = html.escape(backend_url)
@@ -1253,6 +1474,9 @@ def render_rescuetime_live_tab(
         ft = status["focustime"]
         perms = status.get("permissions") or {}
         nudge = status.get("live_ai_suggestion") or {}
+        ai_quota = status.get("ai_quota") or {}
+        if ai_quota:
+            st.session_state["last_ai_quota"] = ai_quota
 
         goal_sec = max(1.0, daily_goal_hours * 3600.0)
         focus_sec = float(today["focus_work_sec"])
@@ -1384,6 +1608,11 @@ def render_rescuetime_live_tab(
         with act_left:
             if nudge:
                 ai_prov = html.escape(vi_provider(nudge.get("provider")))
+                quota_suffix = ""
+                if ai_quota:
+                    q_rem = int(ai_quota.get("remaining", 0))
+                    q_lim = int(ai_quota.get("daily_limit", 40))
+                    quota_suffix = f" · Còn {q_rem}/{q_lim} lượt AI hôm nay"
                 ai_head = html.escape(
                     sanitize_text(str(nudge.get("headline") or "Ghi chú nhịp làm việc hiện tại"))
                 )
@@ -1391,7 +1620,7 @@ def render_rescuetime_live_tab(
                 render_html(
                     f"""
                     <div class="dw-note">
-                      <div class="dw-note-meta">{ai_prov}</div>
+                      <div class="dw-note-meta">{ai_prov}{html.escape(quota_suffix)}</div>
                       <h3 class="dw-note-title">{ai_head}</h3>
                       <p class="dw-note-body">{ai_body}</p>
                     </div>
@@ -1405,7 +1634,7 @@ def render_rescuetime_live_tab(
                     + (f", giữ {blocked_cnt} lần)" if blocked_cnt > 0 else ")")
                 )
                 if st.button(stop_lbl, type="primary", use_container_width=True):
-                    trigger_focustime(backend_url, start=False)
+                    trigger_focustime(backend_url, start=False, user_id=active_user_id)
                     st.rerun()
             else:
                 if st.button(
@@ -1413,7 +1642,7 @@ def render_rescuetime_live_tab(
                     type="primary",
                     use_container_width=True,
                 ):
-                    trigger_focustime(backend_url, start=True, minutes=30, block_level=ft_block_level)
+                    trigger_focustime(backend_url, start=True, minutes=30, block_level=ft_block_level, user_id=active_user_id)
                     st.rerun()
 
             rec_act = str(nudge.get("recommended_action") or "keep_going")
@@ -1421,15 +1650,29 @@ def render_rescuetime_live_tab(
                 btn_c1, btn_c2 = st.columns(2)
                 with btn_c1:
                     if st.button("Phiên 25 phút", use_container_width=True):
-                        trigger_focustime(backend_url, start=True, minutes=25, block_level=ft_block_level)
+                        trigger_focustime(backend_url, start=True, minutes=25, block_level=ft_block_level, user_id=active_user_id)
                         st.rerun()
                 with btn_c2:
                     if st.button("Làm mới gợi ý", use_container_width=True):
-                        refresh_live_ai_nudge(backend_url, daily_goal_hours, effective_api_key)
+                        res_n = refresh_live_ai_nudge(
+                            backend_url,
+                            daily_goal_hours,
+                            custom_openai_key=user_custom_openai_key,
+                            user_id=active_user_id,
+                        )
+                        if res_n and res_n.get("quota_exceeded"):
+                            st.toast("Đã hết lượt OpenAI miễn phí hôm nay — đang dùng gợi ý thống kê cục bộ.")
                         st.rerun()
             else:
                 if st.button("Làm mới gợi ý", use_container_width=True):
-                    refresh_live_ai_nudge(backend_url, daily_goal_hours, effective_api_key)
+                    res_n = refresh_live_ai_nudge(
+                        backend_url,
+                        daily_goal_hours,
+                        custom_openai_key=user_custom_openai_key,
+                        user_id=active_user_id,
+                    )
+                    if res_n and res_n.get("quota_exceeded"):
+                        st.toast("Đã hết lượt OpenAI miễn phí hôm nay — đang dùng gợi ý thống kê cục bộ.")
                     st.rerun()
 
         # Architectural 24-Hour Daylight Rhythm & 5-Level Cognitive Spectrum (Zero-flicker HTML)
@@ -1464,7 +1707,7 @@ def render_rescuetime_live_tab(
                     type="secondary",
                     use_container_width=True,
                 ):
-                    if trigger_macos_permissions(backend_url):
+                    if trigger_macos_permissions(backend_url, user_id=active_user_id):
                         st.toast(
                             "Đã gửi yêu cầu tới LifeAnalytics.app. Chọn Allow hoặc bật công tắc trong System Settings.",
                         )
@@ -1507,7 +1750,7 @@ def render_rescuetime_live_tab(
             try:
                 rb = _http.post(
                     f"{backend_url}/api/v1/focustime/blocklist",
-                    json={"user_id": "local_user", "target_app_or_domain": custom_blk.strip()},
+                    json={"user_id": active_user_id, "target_app_or_domain": custom_blk.strip()},
                     timeout=4.0,
                 )
                 if rb.ok:
@@ -1537,7 +1780,7 @@ def render_rescuetime_live_tab(
                 r = _http.post(
                     f"{backend_url}/api/v1/rules/override",
                     json={
-                        "user_id": "local_user",
+                        "user_id": active_user_id,
                         "pattern": pat_in.strip(),
                         "productivity_level": int(lvl_in),
                         "category": cat_in,
@@ -1557,6 +1800,8 @@ def render_openai_coach_tab(
     openai_model: str,
     backend_url: str,
     daily_goal_hours: float,
+    active_user_id: str = "local_user",
+    user_custom_openai_key: str = "",
 ) -> None:
     st.markdown(
         '<h2 class="dw-section-heading">Bản đồ nhiệt 7 ngày &amp; Phân tích từ OpenAI</h2>'
@@ -1564,7 +1809,7 @@ def render_openai_coach_tab(
         unsafe_allow_html=True,
     )
 
-    live_status = fetch_live_status(backend_url, daily_goal_hours)
+    live_status = fetch_live_status(backend_url, daily_goal_hours, user_id=active_user_id)
     live_top = live_status["today"]["top_activities"] if live_status else []
 
     col_gh, col_up = st.columns(2)
@@ -1712,24 +1957,64 @@ def render_openai_coach_tab(
             )
             st.dataframe(ev_df, use_container_width=True, hide_index=True)
 
-    ai_cta_col, _ = st.columns([1.05, 1.95])
+    ai_cta_col, ai_quota_col = st.columns([1.2, 1.8])
     with ai_cta_col:
         run_ai_btn = st.button("Tạo nhận xét cá nhân hóa từ OpenAI", type="primary", use_container_width=True)
+    with ai_quota_col:
+        q_info = (live_status or {}).get("ai_quota") or st.session_state.get("last_ai_quota")
+        if isinstance(q_info, dict) and q_info:
+            st.caption(
+                f"Hạn mức AI hôm nay: còn **{q_info.get('remaining', 0)}/{q_info.get('daily_limit', 40)}** lượt "
+                "(hoặc dùng khóa OpenAI riêng ở thanh bên để không giới hạn)."
+            )
     if run_ai_btn:
         with st.spinner("Đang ẩn danh dữ liệu nhạy cảm và tổng hợp gợi ý..."):
-            st.session_state["last_ai_insight"] = generate_non_causal_insights(
-                metrics_summary={
-                    "study_hours": round(pulse_res["focus_work_sec"] / 3600.0, 2),
-                    "study_goal_hours": daily_goal_hours,
-                    "productivity_pulse": pulse_res["pulse_score"],
-                    "tab_switches": summary["tab_switches"],
-                    "peak_window": summary["peak_window"],
-                },
-                focus_breakdown=score_res.to_dict(),
-                sessions=combined_sessions,
-                api_key=effective_api_key,
-                model=openai_model,
-            )
+            headers_ai: dict[str, str] = {}
+            if user_custom_openai_key.strip():
+                headers_ai["X-OpenAI-Api-Key"] = user_custom_openai_key.strip()
+            payload_ai = {
+                "user_id": active_user_id,
+                "study_hours": round(pulse_res["focus_work_sec"] / 3600.0, 2),
+                "study_goal_hours": daily_goal_hours,
+                "productivity_pulse": pulse_res["pulse_score"],
+                "avg_session_min": 45.0,
+                "tab_switches": summary["tab_switches"],
+                "peak_window": summary["peak_window"],
+                "sessions": combined_sessions[:30],
+            }
+            api_ins = None
+            try:
+                r_ai = _http.post(
+                    f"{backend_url}/api/v1/ai/insights",
+                    json=payload_ai,
+                    headers=headers_ai,
+                    timeout=20.0,
+                )
+                if r_ai.ok:
+                    body_ai = r_ai.json()
+                    api_ins = body_ai.get("insight")
+                    if body_ai.get("ai_quota"):
+                        st.session_state["last_ai_quota"] = body_ai["ai_quota"]
+                    if body_ai.get("quota_exceeded"):
+                        st.info("Bạn đã dùng hết hạn mức OpenAI dùng chung hôm nay — đang hiển thị phân tích thống kê cục bộ.")
+            except requests.RequestException:
+                api_ins = None
+
+            if api_ins is None:
+                api_ins = generate_non_causal_insights(
+                    metrics_summary={
+                        "study_hours": round(pulse_res["focus_work_sec"] / 3600.0, 2),
+                        "study_goal_hours": daily_goal_hours,
+                        "productivity_pulse": pulse_res["pulse_score"],
+                        "tab_switches": summary["tab_switches"],
+                        "peak_window": summary["peak_window"],
+                    },
+                    focus_breakdown=score_res.to_dict(),
+                    sessions=combined_sessions,
+                    api_key=user_custom_openai_key or (effective_api_key if ("127.0.0.1" in backend_url or "localhost" in backend_url) else ""),
+                    model=openai_model,
+                )
+            st.session_state["last_ai_insight"] = api_ins
 
     if st.session_state["last_ai_insight"]:
         ins = st.session_state["last_ai_insight"]
@@ -1828,8 +2113,80 @@ def render_focus_room_and_simulator_tab(backend_url: str, api_key: str = "") -> 
     )
 
 
-def render_setup_and_deploy_tab(backend_url: str = "") -> None:
-    safe_backend = html.escape((backend_url or DEFAULT_BACKEND_URL).rstrip("/"))
+def render_setup_and_deploy_tab(
+    backend_url: str = "",
+    active_user_id: str = "local_user",
+    dashboard_url: str = "https://deep-work-time.streamlit.app",
+) -> None:
+    clean_backend = (backend_url or DEFAULT_BACKEND_URL).rstrip("/")
+    clean_dash = (dashboard_url or "https://deep-work-time.streamlit.app").rstrip("/")
+    safe_backend = html.escape(clean_backend)
+
+    st.markdown('<h3 class="dw-section-heading">Kết nối thiết bị &amp; Device Token cá nhân</h3>', unsafe_allow_html=True)
+    st.markdown(
+        '<p class="dw-section-lead">Mỗi người dùng tạo Device Token riêng (<code>la_dev_...</code>) để dán vào <strong>LifeAnalytics.app</strong> trên macOS hoặc tiện ích Chrome Extension mà không lộ mã quản trị hệ thống.</p>',
+        unsafe_allow_html=True,
+    )
+
+    with st.container(border=True):
+        dc1, dc2 = st.columns([2.1, 1.1])
+        dev_name = dc1.text_input("Tên thiết bị mới", value="MacBook / Chrome của tôi")
+        if dc2.button("Tạo Device Token mới", type="primary", use_container_width=True):
+            try:
+                r_tok = _http.post(
+                    f"{clean_backend}/api/v1/auth/device-tokens",
+                    json={"user_id": active_user_id, "device_name": dev_name.strip() or "LifeAnalytics Device"},
+                    timeout=8.0,
+                )
+                if r_tok.ok:
+                    st.session_state["newly_created_device_token"] = r_tok.json()
+                else:
+                    st.error(f"Không tạo được Device Token (HTTP {r_tok.status_code}).")
+            except requests.RequestException:
+                st.error("Không kết nối được tới máy chủ Backend để tạo Device Token.")
+
+        new_tok = st.session_state.get("newly_created_device_token")
+        if isinstance(new_tok, dict) and new_tok.get("token"):
+            raw_t = str(new_tok["token"])
+            st.success("Đã tạo Device Token mới! Hãy sao chép ngay bên dưới (chỉ hiển thị 1 lần duy nhất):")
+            st.code(raw_t, language="text")
+            pair_url = (
+                f"lifeanalytics://pair?token={quote(raw_t, safe='')}"
+                f"&backend={quote(clean_backend, safe='')}"
+                f"&dashboard={quote(clean_dash, safe='')}"
+            )
+            st.markdown(f"[Bấm để ghép nối tự động vào LifeAnalytics.app trên macOS]({pair_url})")
+            st.code(
+                f'defaults write io.hungdata.LifeAnalytics backendURL "{clean_backend}"\n'
+                f'defaults write io.hungdata.LifeAnalytics apiKey "{raw_t}"\n'
+                f'defaults write io.hungdata.LifeAnalytics dashboardURL "{clean_dash}"',
+                language="bash",
+            )
+
+        try:
+            r_list = _http.get(
+                f"{clean_backend}/api/v1/auth/device-tokens",
+                params={"user_id": active_user_id},
+                timeout=4.0,
+            )
+            if r_list.ok:
+                toks = r_list.json().get("tokens", [])
+                if toks:
+                    st.caption(f"Thiết bị đang hoạt động ({len(toks)}):")
+                    for tk in toks:
+                        tc1, tc2, tc3 = st.columns([1.8, 1.5, 0.8])
+                        tc1.write(f"**{tk.get('device_name', 'Device')}**")
+                        tc2.code(f"{tk.get('token_prefix', '')}...", language="text")
+                        if tc3.button("Thu hồi", key=f"rev_{tk['token_id']}", use_container_width=True):
+                            _http.delete(
+                                f"{clean_backend}/api/v1/auth/device-tokens/{tk['token_id']}",
+                                params={"user_id": active_user_id},
+                                timeout=4.0,
+                            )
+                            st.rerun()
+        except requests.RequestException:
+            pass
+
     render_html(
         f"""
         <div class="dw-sheet">
@@ -1838,22 +2195,21 @@ def render_setup_and_deploy_tab(backend_url: str = "") -> None:
               <h3 class="dw-deploy-title">Ứng dụng gốc trên Menu Bar macOS</h3>
               <p class="dw-deploy-copy">
                 Biên dịch <strong>LifeAnalytics.app</strong> bằng Swift/SwiftUI gốc (<code>LSUIElement = true</code>),
-                nhận diện 22 trình duyệt WebKit &amp; Chromium và trỏ về Backend cloud bằng <code>defaults write</code>.
+                nhận diện 22 trình duyệt WebKit &amp; Chromium và ghép nối bằng Device Token riêng của bạn.
               </p>
-              <div class="dw-deploy-cmd">defaults write io.hungdata.LifeAnalytics backendURL "{safe_backend}"<br/>defaults write io.hungdata.LifeAnalytics apiKey "MA_LIFE_API_KEY"</div>
+              <div class="dw-deploy-cmd">defaults write io.hungdata.LifeAnalytics backendURL "{safe_backend}"<br/>defaults write io.hungdata.LifeAnalytics apiKey "la_dev_..."</div>
             </div>
             <div class="dw-deploy-cell">
               <h3 class="dw-deploy-title">Tiện ích Chrome, Brave &amp; Edge</h3>
               <p class="dw-deploy-copy">
-                Ghi nhận tab đang hoạt động chuẩn Manifest V3, giữ nguyên phiên nghe bài giảng có âm thanh và có mục Cài đặt ngay trong popup.
+                Mở popup tiện ích → <strong>Cài đặt máy chủ</strong> → dán URL Backend và Device Token <code>la_dev_...</code> để đồng bộ đúng tài khoản Google của bạn.
               </p>
               <div class="dw-deploy-cmd">chrome://extensions  |  Load unpacked: browser_extension/</div>
             </div>
             <div class="dw-deploy-cell">
-              <h3 class="dw-deploy-title">Triển khai đám mây (Render + Neon + Streamlit)</h3>
+              <h3 class="dw-deploy-title">Triển khai đa người dùng (Google + Neon)</h3>
               <p class="dw-deploy-copy">
-                Backend trên <strong>Render Blueprint</strong> (<code>render.yaml</code>) nối <strong>Neon Postgres</strong> qua <code>DATABASE_URL</code>;
-                Dashboard trên <strong>Streamlit Cloud</strong> cấu hình <code>BACKEND_URL</code>, <code>LIFE_API_KEY</code> và <code>OPENAI_API_KEY</code> trong Secrets.
+                Mỗi tài khoản Google đăng nhập được cô lập dữ liệu trong <strong>Neon Postgres</strong> và có hạn mức lượt gọi OpenAI mỗi ngày riêng biệt.
               </p>
               <div class="dw-deploy-cmd">BACKEND_URL = "{safe_backend}"</div>
             </div>
@@ -1884,6 +2240,7 @@ def main() -> None:
 
     default_backend = resolve_config_value("BACKEND_URL", DEFAULT_BACKEND_URL).rstrip("/")
     server_life_key = resolve_config_value("LIFE_API_KEY", LIFE_API_KEY)
+    dashboard_public_url = resolve_config_value("STREAMLIT_DASHBOARD_URL", "https://deep-work-time.streamlit.app").rstrip("/")
     _sync_http_api_key(server_life_key)
 
     if render_focustime_shield_banner_if_redirected(backend_url=default_backend):
@@ -1908,18 +2265,46 @@ def main() -> None:
             index=0,
         )
 
-        with st.expander("Kết nối & khóa OpenAI", expanded=False):
+        with st.expander("Kết nối & khóa OpenAI cá nhân", expanded=False):
             backend_url = st.text_input("Địa chỉ máy chủ FastAPI", value=default_backend).rstrip("/")
             if server_life_key:
-                st.caption("Đã nhận mã LIFE_API_KEY từ Secrets.")
-            user_life_key = st.text_input("Mã truy cập Backend (LIFE_API_KEY)", value="", type="password").strip()
+                st.caption("Đã nhận cấu hình kết nối máy chủ.")
+            user_life_key = st.text_input("Mã kết nối dự phòng (tuỳ chọn)", value="", type="password").strip()
             if server_key:
-                st.caption("Đã nhận khóa OpenAI trên máy chủ.")
-            user_key = st.text_input("Khóa OpenAI API (tùy chọn)", value="", type="password").strip()
+                st.caption("Hệ thống đã có OpenAI mặc định (có giới hạn lượt/ngày).")
+            user_key = st.text_input("Khóa OpenAI API riêng (không giới hạn lượt)", value="", type="password").strip()
             openai_model = st.selectbox("Mô hình AI", options=[DEFAULT_OPENAI_MODEL, "gpt-4o"], index=0)
 
-    effective_life_key = user_life_key or server_life_key
-    _sync_http_api_key(effective_life_key)
+    effective_admin_key = user_life_key or server_life_key
+    active_auth = resolve_active_auth(backend_url, effective_admin_key)
+    if active_auth is None:
+        render_login_gate(backend_url, effective_admin_key)
+        return
+
+    active_user_id = str(active_auth.get("user_id") or "local_user")
+    active_token = str(active_auth.get("session_token") or "")
+    _sync_http_api_key(effective_admin_key, bearer_token=active_token)
+
+    with st.sidebar:
+        st.divider()
+        disp_name = html.escape(str(active_auth.get("display_name") or active_user_id))
+        disp_email = html.escape(str(active_auth.get("email") or ""))
+        st.markdown(f"**Tài khoản:** {disp_name}")
+        if disp_email:
+            st.caption(disp_email)
+        q_info = st.session_state.get("last_ai_quota") or active_auth.get("ai_quota")
+        if isinstance(q_info, dict) and q_info:
+            st.caption(f"OpenAI hôm nay: còn {q_info.get('remaining', 0)}/{q_info.get('daily_limit', 40)} lượt")
+        if st.button("Đăng xuất", use_container_width=True):
+            st.session_state.pop("auth_session", None)
+            st.session_state.pop("device_auth_token", None)
+            st.session_state.pop("device_auth_profile", None)
+            st.session_state.pop("local_dev_signed_in", None)
+            st.session_state.pop("newly_created_device_token", None)
+            if is_google_logged_in():
+                st.logout()
+            st.rerun()
+
     effective_key = user_key or server_key
     render_studio_masthead(daily_goal_hours=daily_goal_hours, ft_block_level=int(ft_block_level))
 
@@ -1928,7 +2313,7 @@ def main() -> None:
             "Nhịp tập trung trực tiếp",
             "Bản đồ nhiệt & OpenAI",
             "Phòng tập trung & Mô phỏng",
-            "Ứng dụng macOS & Triển khai",
+            "Thiết bị & Triển khai",
         ]
     )
 
@@ -1938,6 +2323,8 @@ def main() -> None:
             daily_goal_hours=daily_goal_hours,
             ft_block_level=int(ft_block_level),
             effective_api_key=effective_key,
+            active_user_id=active_user_id,
+            user_custom_openai_key=user_key,
         )
     with t2:
         render_openai_coach_tab(
@@ -1945,11 +2332,18 @@ def main() -> None:
             openai_model=openai_model,
             backend_url=backend_url,
             daily_goal_hours=daily_goal_hours,
+            active_user_id=active_user_id,
+            user_custom_openai_key=user_key,
         )
     with t3:
-        render_focus_room_and_simulator_tab(backend_url=backend_url, api_key=effective_life_key)
+        # Focus Room runs in the browser iframe — pass ONLY the per-user scoped token, never LIFE_API_KEY.
+        render_focus_room_and_simulator_tab(backend_url=backend_url, api_key=active_token)
     with t4:
-        render_setup_and_deploy_tab(backend_url=backend_url)
+        render_setup_and_deploy_tab(
+            backend_url=backend_url,
+            active_user_id=active_user_id,
+            dashboard_url=dashboard_public_url,
+        )
 
 
 if __name__ == "__main__":

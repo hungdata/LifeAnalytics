@@ -25,4 +25,5 @@ def generate_non_causal_insights(
         result["insight_markdown"] += (
             "\n\n*(Lưu ý khoa học: Thống kê phản ánh mối tương quan quan sát được — Correlation ≠ Causation.)*"
         )
+    result["used_remote_call"] = bool(coach.last_used_remote_call)
     return result

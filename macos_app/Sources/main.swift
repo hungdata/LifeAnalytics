@@ -30,12 +30,16 @@ enum LifeConfig {
     }
     static var dashboardHost: String { (URL(string: dashboardURL)?.host ?? "").lowercased() }
     static var apiKey: String { setting("apiKey", env: "LIFE_API_KEY", fallback: "") }
+    static var deviceToken: String { setting("deviceToken", env: "LIFE_DEVICE_TOKEN", fallback: "") }
 
-    /// Attach `X-API-Key` when a cloud key is configured.
+    /// Attach `Authorization: Bearer` for scoped user/device tokens (`la_dev_...` / `la_sess_...`) or `X-API-Key`.
     static func authorize(_ req: inout URLRequest) {
-        let key = apiKey
-        if !key.isEmpty {
-            req.setValue(key, forHTTPHeaderField: "X-API-Key")
+        let token = !deviceToken.isEmpty ? deviceToken : apiKey
+        guard !token.isEmpty else { return }
+        if token.hasPrefix("la_dev_") || token.hasPrefix("la_sess_") {
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        } else {
+            req.setValue(token, forHTTPHeaderField: "X-API-Key")
         }
     }
 }
@@ -1652,6 +1656,10 @@ struct DaylightSegmentedControl<Value: Hashable>: View {
 
 struct PopoverDashboardView: View {
     @ObservedObject var vm: AgentViewModel
+    @State private var showAccountConfig: Bool = false
+    @State private var backendDraft: String = LifeConfig.backendURL
+    @State private var tokenDraft: String = (!LifeConfig.deviceToken.isEmpty ? LifeConfig.deviceToken : LifeConfig.apiKey)
+    @State private var saveNotice: String = ""
 
     private func badgePalette(_ lvl: Int) -> (bg: Color, fg: Color) {
         switch lvl {
@@ -2041,6 +2049,46 @@ struct PopoverDashboardView: View {
                 .fill(DeepWorkTheme.line)
                 .frame(height: 1)
 
+            if showAccountConfig {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Kết nối tài khoản (Device Token)")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(DeepWorkTheme.ink)
+                    TextField("Backend URL (https://...)", text: $backendDraft)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 11))
+                    SecureField("Device Token (la_dev_...)", text: $tokenDraft)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 11))
+                    HStack {
+                        Button("Lưu & Kết nối") {
+                            let cleanBackend = backendDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                            let cleanToken = tokenDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if !cleanBackend.isEmpty {
+                                UserDefaults.standard.set(cleanBackend, forKey: "backendURL")
+                            }
+                            UserDefaults.standard.set(cleanToken, forKey: "deviceToken")
+                            UserDefaults.standard.set(cleanToken, forKey: "apiKey")
+                            saveNotice = "Đã lưu cấu hình."
+                            vm.tickHeartbeat()
+                        }
+                        .font(.system(size: 11, weight: .semibold))
+                        if !saveNotice.isEmpty {
+                            Text(saveNotice)
+                                .font(.system(size: 10.5))
+                                .foregroundColor(DeepWorkTheme.mint)
+                        }
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+                .background(DeepWorkTheme.surface)
+
+                Rectangle()
+                    .fill(DeepWorkTheme.line)
+                    .frame(height: 1)
+            }
+
             // 7. Quiet Utility Footer
             HStack {
                 Button(action: { vm.togglePause15Min() }) {
@@ -2052,11 +2100,22 @@ struct PopoverDashboardView: View {
                 Spacer()
 
                 Button(action: {
+                    showAccountConfig.toggle()
+                    vm.onLayoutNeedsSync?()
+                }) {
+                    Text("Tài khoản")
+                }
+                .buttonStyle(.plain)
+                .foregroundColor(DeepWorkTheme.muted)
+
+                Spacer()
+
+                Button(action: {
                     if let url = URL(string: LifeConfig.dashboardURL) {
                         NSWorkspace.shared.open(url)
                     }
                 }) {
-                    Text("Mở bảng điều khiển")
+                    Text("Bảng điều khiển")
                 }
                 .buttonStyle(.plain)
                 .foregroundColor(DeepWorkTheme.cobalt)
@@ -2153,11 +2212,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         viewModel.tickHeartbeat()
-        heartbeatTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+        let interval: TimeInterval = LifeConfig.backendURL.hasPrefix("https://") ? 5.0 : 2.0
+        heartbeatTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
             self?.viewModel.tickHeartbeat()
         }
         guardTimer = Timer.scheduledTimer(withTimeInterval: 0.6, repeats: true) { [weak self] _ in
             self?.viewModel.tickFastHyperFocusGuard()
+        }
+    }
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        for url in urls {
+            guard url.scheme?.lowercased() == "lifeanalytics",
+                  let comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else { continue }
+            let q = comps.queryItems ?? []
+            if let tok = q.first(where: { $0.name == "token" })?.value, !tok.isEmpty {
+                UserDefaults.standard.set(tok, forKey: "deviceToken")
+                UserDefaults.standard.set(tok, forKey: "apiKey")
+            }
+            if let b = q.first(where: { $0.name == "backend" })?.value, !b.isEmpty {
+                UserDefaults.standard.set(b, forKey: "backendURL")
+            }
+            if let d = q.first(where: { $0.name == "dashboard" })?.value, !d.isEmpty {
+                UserDefaults.standard.set(d, forKey: "dashboardURL")
+            }
+            viewModel.tickHeartbeat()
+        }
+        if let button = statusItem?.button, !popover.isShown {
+            syncPopoverContentSize()
+            popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+            NSApplication.shared.activate(ignoringOtherApps: true)
         }
     }
 

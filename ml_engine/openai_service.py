@@ -15,6 +15,7 @@ import hashlib
 import json
 import os
 import re
+import threading
 import tomllib
 from datetime import datetime, timezone
 from pathlib import Path
@@ -465,6 +466,9 @@ class OpenAIStudyCoach:
     """
 
     OPENAI_ENDPOINT = "https://api.openai.com/v1/chat/completions"
+    _shared_cache: dict[str, Any] = {}
+    _shared_cache_lock = threading.Lock()
+    _MAX_SHARED_CACHE = 2048
 
     def __init__(
         self,
@@ -478,7 +482,22 @@ class OpenAIStudyCoach:
         self.api_key = resolved_key
         self.model = (model or os.getenv("OPENAI_MODEL", "gpt-4o-mini")).strip()
         self.timeout_sec = timeout_sec
-        self._cache: dict[str, Any] = {}
+        self.last_used_remote_call = False
+        self._cache = OpenAIStudyCoach._shared_cache
+
+    @classmethod
+    def _cache_get(cls, key: str) -> dict[str, Any] | None:
+        with cls._shared_cache_lock:
+            hit = cls._shared_cache.get(key)
+            return dict(hit) if hit is not None else None
+
+    @classmethod
+    def _cache_set(cls, key: str, value: dict[str, Any]) -> None:
+        with cls._shared_cache_lock:
+            if len(cls._shared_cache) >= cls._MAX_SHARED_CACHE:
+                # Evict oldest entry (Python 3.7+ dict preserves insertion order)
+                cls._shared_cache.pop(next(iter(cls._shared_cache)), None)
+            cls._shared_cache[key] = dict(value)
 
     @property
     def is_configured(self) -> bool:
@@ -495,8 +514,10 @@ class OpenAIStudyCoach:
         domain: str = "",
         app_category: str = "",
         custom_overrides: dict[str, dict[str, Any]] | None = None,
+        allow_remote: bool = True,
     ) -> dict[str, Any]:
         """Classify using <0.1ms RescueTime rules first; call OpenAI once (cached) if ambiguous."""
+        self.last_used_remote_call = False
         rule_res = classify_rescuetime_activity(
             app_name=app_name,
             domain=domain,
@@ -509,8 +530,11 @@ class OpenAIStudyCoach:
 
         safe_ctx = scrub_prompt_pii(f"App={app_name} | Domain={domain} | Title={title} {notes}")[:320]
         ckey = self._cache_key("rt_classify_v3", safe_ctx)
-        if ckey in self._cache:
-            return dict(self._cache[ckey])
+        cached = self._cache_get(ckey)
+        if cached is not None:
+            return cached
+        if not allow_remote:
+            return rule_res
 
         prompt = (
             "Phân loại hoạt động máy tính/trình duyệt theo thang RescueTime:\n"
@@ -520,6 +544,7 @@ class OpenAIStudyCoach:
             f"Ngữ cảnh: {safe_ctx}"
         )
         try:
+            self.last_used_remote_call = True
             resp = requests.post(
                 self.OPENAI_ENDPOINT,
                 headers={
@@ -549,7 +574,7 @@ class OpenAIStudyCoach:
                 confidence=float(parsed.get("confidence", 0.85)),
                 source=f"openai:{self.model}",
             )
-            self._cache[ckey] = result
+            self._cache_set(ckey, result)
             return dict(result)
         except (requests.RequestException, ValueError, KeyError, TypeError):
             return rule_res
@@ -612,8 +637,10 @@ class OpenAIStudyCoach:
             sort_keys=True,
         )
         ckey = self._cache_key("rt_insights_v3", serialized)
-        if ckey in self._cache:
-            return dict(self._cache[ckey])
+        self.last_used_remote_call = False
+        cached_ins = self._cache_get(ckey)
+        if cached_ins is not None:
+            return cached_ins
 
         system_msg = (
             "Bạn là Cố vấn Hiệu suất Cá nhân của hệ thống LifeAnalytics RescueTime AI. "
@@ -622,6 +649,7 @@ class OpenAIStudyCoach:
             "giảm chuyển đổi ngữ cảnh) và kết thúc bằng lưu ý: Correlation != Causation."
         )
         try:
+            self.last_used_remote_call = True
             resp = requests.post(
                 self.OPENAI_ENDPOINT,
                 headers={
@@ -647,7 +675,7 @@ class OpenAIStudyCoach:
                 "insight_markdown": advice_md,
                 "disclaimer": "Correlation != Causation",
             }
-            self._cache[ckey] = out
+            self._cache_set(ckey, out)
             return dict(out)
         except (requests.RequestException, ValueError, KeyError, TypeError):
             return {
@@ -723,6 +751,7 @@ class OpenAIStudyCoach:
             "updated_at": now_iso,
         }
 
+        self.last_used_remote_call = False
         if not self.is_configured:
             return fallback_obj
 
@@ -744,9 +773,10 @@ class OpenAIStudyCoach:
             sort_keys=True,
         )
         ckey = self._cache_key("live_nudge_v6", ctx_payload)
-        if not force_refresh and ckey in self._cache:
-            cached = dict(self._cache[ckey])
-            return cached
+        if not force_refresh:
+            cached = self._cache_get(ckey)
+            if cached is not None:
+                return cached
 
         sys_prompt = (
             "Bạn là AI Coach thời gian thực của ứng dụng macOS LifeAnalytics (kiểu RescueTime AI). "
@@ -757,6 +787,7 @@ class OpenAIStudyCoach:
             "Tuyệt đối không bịa số liệu ngoài JSON đầu vào."
         )
         try:
+            self.last_used_remote_call = True
             resp = requests.post(
                 self.OPENAI_ENDPOINT,
                 headers={
@@ -787,7 +818,7 @@ class OpenAIStudyCoach:
                 "provider": f"openai:{self.model}",
                 "updated_at": now_iso,
             }
-            self._cache[ckey] = out
+            self._cache_set(ckey, out)
             return dict(out)
         except (requests.RequestException, ValueError, KeyError, TypeError):
             return fallback_obj

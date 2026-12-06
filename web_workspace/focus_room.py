@@ -434,9 +434,14 @@ def build_focus_room_html(
   const rawCategory = {js_cat};
   const backendUrl = {js_backend} || "http://127.0.0.1:8000";
   const lifeApiKey = {js_api_key};
-  const apiHeaders = lifeApiKey
-    ? {{ 'Content-Type': 'application/json', 'X-API-Key': lifeApiKey }}
-    : {{ 'Content-Type': 'application/json' }};
+  const apiHeaders = {{ 'Content-Type': 'application/json' }};
+  if (lifeApiKey) {{
+    if (lifeApiKey.startsWith('la_sess_') || lifeApiKey.startsWith('la_dev_')) {{
+      apiHeaders['Authorization'] = 'Bearer ' + lifeApiKey;
+    }} else {{
+      apiHeaders['X-API-Key'] = lifeApiKey;
+    }}
+  }}
   const targetMinutes = {safe_mins};
 
   function notifyParentHeight() {{
@@ -1383,7 +1388,13 @@ def build_deepwork_portal_html(streamlit_url: str = "http://127.0.0.1:8501") -> 
       const h = {{ 'Content-Type': 'application/json' }};
       try {{
         const k = localStorage.getItem('lifeApiKey');
-        if (k) h['X-API-Key'] = k;
+        if (k) {{
+          if (k.startsWith('la_sess_') || k.startsWith('la_dev_')) {{
+            h['Authorization'] = 'Bearer ' + k;
+          }} else {{
+            h['X-API-Key'] = k;
+          }}
+        }}
       }} catch (_) {{}}
       return h;
     }}

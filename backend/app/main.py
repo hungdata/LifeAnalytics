@@ -1,14 +1,15 @@
 """
-FastAPI Service for LifeAnalytics RescueTime AI System (v4.0 — REA Parity).
+FastAPI Service for LifeAnalytics RescueTime AI System (v5.0 — Multi-User Google + Neon Edition).
 
 Provides:
-- `POST /api/v1/live/heartbeat`: Real-time 2s Continuous Interval Merger (zero 300s lag!)
+- Multi-user authentication: trusted BFF `X-API-Key`, scoped per-user session tokens
+  (`Bearer la_sess_...`), and revocable per-user Device Tokens (`Bearer la_dev_...`)
+- Strict per-user isolation across Neon Postgres (`la_users`, `la_device_tokens`, `la_user_state`,
+  `la_events`) with bounded RAM cache and per-user daily OpenAI quota (`OPENAI_DAILY_LIMIT_PER_USER`)
+- `POST /api/v1/live/heartbeat`: Real-time Continuous Interval Merger (zero 300s lag)
 - `GET  /api/v1/live/status`: Live Now banner, Productivity Pulse (0–100), 5-level breakdown,
-  Daily Review metrics (`distraction_shifts_per_hour`, `comm_shifts_per_hour`,
-  `focus_sessions_completed`, `goal_pace_message`), Top Apps/Sites, and FocusTime state
-- `POST /api/v1/focustime/start` (supports `block_level=1` Standard `-2` and `block_level=2`
-  Strict `-2` & `-1` Comms) & `POST /api/v1/focustime/stop`
-- `POST /api/v1/rules/override`: Instant `-2..+2` custom app/domain productivity rating
+  Daily Review metrics, Top Apps/Sites, FocusTime state & OpenAI quota
+- `POST /api/v1/focustime/start|stop|record-block|blocklist` & `POST /api/v1/rules/override`
 """
 
 from __future__ import annotations
@@ -21,23 +22,35 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
 
-from contextlib import asynccontextmanager
-
 from fastapi import FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse
 
+from backend.app.auth import (
+    AuthContext,
+    derive_google_user_id,
+    device_token_cache,
+    generate_device_token,
+    hash_token,
+    is_cloud_auth_enforced,
+    issue_session_token,
+    resolve_effective_user_id,
+    verify_session_token,
+)
 from backend.app.persistence import build_store_from_env, load_local_env_files
 from backend.app.privacy import is_excluded_web_source, sanitize_text, sanitize_url
 from backend.app.schemas import (
     AIInsightsRequest,
+    AuthSessionExchangeRequest,
     BatchEventIngestRequest,
     BatchEventIngestResponse,
+    DeviceTokenCreateRequest,
     EraseUserDataRequest,
     FeedbackRequest,
     FocusTimeBlocklistAddRequest,
@@ -79,56 +92,23 @@ COMM_MARKERS = (
     "messages",
 )
 
+_MAX_CACHED_USERS = 200
 logger = logging.getLogger("lifeanalytics.backend")
 
-# Optional Postgres snapshot store (enabled only when DATABASE_URL is set, e.g. Neon on Render).
+# Optional Postgres store (enabled when DATABASE_URL is set, e.g. Neon on Render).
 persistence_store = build_store_from_env()
 
 
-@asynccontextmanager
-async def _lifespan(_app: FastAPI):  # noqa: ANN202
-    if persistence_store is not None:
-        try:
-            persistence_store.load_into(repo)
-            persistence_store.start(repo)
-        except Exception:  # noqa: BLE001 - keep serving in-memory if DB is unreachable
-            logger.exception("PostgreSQL unavailable at startup; running in-memory only")
-    yield
-    if persistence_store is not None:
-        persistence_store.stop(repo)
-
-
-app = FastAPI(
-    title="LifeAnalytics RescueTime AI Backend",
-    version="4.0.0",
-    description="Real-Time RescueTime Heartbeat Merger, 2-Level FocusTime Shield, Daily Review & OpenAI Coach",
-    lifespan=_lifespan,
-)
-
-
-@app.middleware("http")
-async def _require_api_key(request: Request, call_next):  # noqa: ANN001, ANN202
-    """When `LIFE_API_KEY` is set (cloud deploy), every `/api/*` call must send `X-API-Key`."""
-    expected = os.getenv("LIFE_API_KEY", "").strip()
-    if expected and request.url.path.startswith("/api/") and request.method != "OPTIONS":
-        supplied = request.headers.get("x-api-key") or request.query_params.get("api_key") or ""
-        if not hmac.compare_digest(supplied.strip().encode(), expected.encode()):
-            return JSONResponse(status_code=401, content={"detail": "Missing or invalid X-API-Key"})
-    return await call_next(request)
-
-
-# Added last => outermost, so even 401 responses carry CORS headers for browser clients.
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=False,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+def _openai_daily_limit() -> int:
+    raw = os.getenv("OPENAI_DAILY_LIMIT_PER_USER", "40").strip()
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return 40
 
 
 class RescueTimeStateRepository:
-    """Real-time state store managing finalized intervals, live open sessions, FocusTime & shifts."""
+    """Thread-safe, per-user isolated state repository backed optionally by Neon Postgres."""
 
     def __init__(self) -> None:
         self.events_by_key: dict[str, dict[str, Any]] = {}
@@ -137,6 +117,7 @@ class RescueTimeStateRepository:
         self.context_switches: dict[str, int] = {}
         self.distraction_shifts: dict[str, int] = {}
         self.comm_shifts: dict[str, int] = {}
+        self.shifts_date: dict[str, str] = {}
         self.focustime_by_user: dict[str, dict[str, Any]] = {}
         self.custom_blocked_apps: dict[str, list[str]] = {}
         self.custom_blocked_domains: dict[str, list[str]] = {}
@@ -144,10 +125,26 @@ class RescueTimeStateRepository:
         self.permissions_by_user: dict[str, dict[str, Any]] = {}
         self.pending_permission_prompt: dict[str, bool] = {}
         self.live_ai_suggestions: dict[str, dict[str, Any]] = {}
+        self.ai_quota_by_user: dict[str, dict[str, Any]] = {}
         self.ai_in_flight: set[str] = set()
         self.ai_lock = threading.Lock()
         self.feedback: list[dict[str, Any]] = []
         self.goals: list[dict[str, Any]] = []
+        # Multi-user directory & in-memory token store (used when Postgres is disabled)
+        self.users_by_id: dict[str, dict[str, Any]] = {}
+        self.device_tokens_by_hash: dict[str, dict[str, Any]] = {}
+        self.loaded_users: set[str] = set()
+        self._user_last_access: dict[str, float] = {}
+        self._user_locks: dict[str, threading.RLock] = {}
+        self._locks_guard = threading.Lock()
+
+    def lock_for_user(self, user_id: str) -> threading.RLock:
+        with self._locks_guard:
+            lk = self._user_locks.get(user_id)
+            if lk is None:
+                lk = threading.RLock()
+                self._user_locks[user_id] = lk
+            return lk
 
     def reset(self) -> None:
         self.events_by_key.clear()
@@ -156,6 +153,7 @@ class RescueTimeStateRepository:
         self.context_switches.clear()
         self.distraction_shifts.clear()
         self.comm_shifts.clear()
+        self.shifts_date.clear()
         self.focustime_by_user.clear()
         self.custom_blocked_apps.clear()
         self.custom_blocked_domains.clear()
@@ -163,10 +161,143 @@ class RescueTimeStateRepository:
         self.permissions_by_user.clear()
         self.pending_permission_prompt.clear()
         self.live_ai_suggestions.clear()
+        self.ai_quota_by_user.clear()
         with self.ai_lock:
             self.ai_in_flight.clear()
         self.feedback.clear()
         self.goals.clear()
+        self.users_by_id.clear()
+        self.device_tokens_by_hash.clear()
+        self.loaded_users.clear()
+        self._user_last_access.clear()
+        device_token_cache.clear()
+
+    def export_user_state_dict(self, user_id: str) -> dict[str, Any]:
+        return {
+            "open_session": self.open_sessions.get(user_id),
+            "focustime": self.focustime_by_user.get(user_id),
+            "context_switches": int(self.context_switches.get(user_id, 0)),
+            "distraction_shifts": int(self.distraction_shifts.get(user_id, 0)),
+            "comm_shifts": int(self.comm_shifts.get(user_id, 0)),
+            "shifts_date": self.shifts_date.get(user_id, ""),
+            "custom_blocked_apps": list(self.custom_blocked_apps.get(user_id, [])),
+            "custom_blocked_domains": list(self.custom_blocked_domains.get(user_id, [])),
+            "rule_overrides": dict(self.rule_overrides.get(user_id, {})),
+            "goals": [g for g in self.goals if g.get("user_id") == user_id],
+            "feedback": [f for f in self.feedback if f.get("user_id") == user_id],
+            "ai_quota": dict(self.ai_quota_by_user.get(user_id, {})),
+        }
+
+    def apply_user_state_dict(self, user_id: str, data: dict[str, Any]) -> None:
+        if data.get("open_session"):
+            self.open_sessions[user_id] = data["open_session"]
+        else:
+            self.open_sessions.pop(user_id, None)
+        if data.get("focustime"):
+            self.focustime_by_user[user_id] = data["focustime"]
+        else:
+            self.focustime_by_user.pop(user_id, None)
+        self.context_switches[user_id] = int(data.get("context_switches", 0))
+        self.distraction_shifts[user_id] = int(data.get("distraction_shifts", 0))
+        self.comm_shifts[user_id] = int(data.get("comm_shifts", 0))
+        if data.get("shifts_date"):
+            self.shifts_date[user_id] = str(data["shifts_date"])
+        if data.get("custom_blocked_apps"):
+            self.custom_blocked_apps[user_id] = list(data["custom_blocked_apps"])
+        if data.get("custom_blocked_domains"):
+            self.custom_blocked_domains[user_id] = list(data["custom_blocked_domains"])
+        if data.get("rule_overrides"):
+            self.rule_overrides[user_id] = dict(data["rule_overrides"])
+        if data.get("ai_quota"):
+            self.ai_quota_by_user[user_id] = dict(data["ai_quota"])
+        self.goals = [g for g in self.goals if g.get("user_id") != user_id] + list(data.get("goals") or [])
+        self.feedback = [f for f in self.feedback if f.get("user_id") != user_id] + list(data.get("feedback") or [])
+
+    def _evict_in_memory_user(self, user_id: str) -> None:
+        self.open_sessions.pop(user_id, None)
+        self.last_heartbeat_meta.pop(user_id, None)
+        self.context_switches.pop(user_id, None)
+        self.distraction_shifts.pop(user_id, None)
+        self.comm_shifts.pop(user_id, None)
+        self.shifts_date.pop(user_id, None)
+        self.focustime_by_user.pop(user_id, None)
+        self.custom_blocked_apps.pop(user_id, None)
+        self.custom_blocked_domains.pop(user_id, None)
+        self.rule_overrides.pop(user_id, None)
+        self.live_ai_suggestions.pop(user_id, None)
+        self.ai_quota_by_user.pop(user_id, None)
+        self.goals = [g for g in self.goals if g.get("user_id") != user_id]
+        self.feedback = [f for f in self.feedback if f.get("user_id") != user_id]
+        for k in [key for key, ev in self.events_by_key.items() if ev.get("user_id") == user_id]:
+            self.events_by_key.pop(k, None)
+        self.loaded_users.discard(user_id)
+        self._user_last_access.pop(user_id, None)
+
+    def ensure_user_loaded(self, user_id: str, store: Any | None) -> None:
+        self._user_last_access[user_id] = time.monotonic()
+        if store is None or user_id in self.loaded_users:
+            return
+        with self.lock_for_user(user_id):
+            if user_id in self.loaded_users:
+                return
+            now_local = datetime.now(DEFAULT_TZ)
+            # Load from 24h before local midnight so timezone boundaries are always covered.
+            since_utc = (
+                datetime.combine(now_local.date(), datetime.min.time(), tzinfo=DEFAULT_TZ) - timedelta(days=1)
+            ).astimezone(timezone.utc)
+            try:
+                store.load_user(self, user_id, since_iso=since_utc.isoformat())
+            except Exception:  # noqa: BLE001
+                logger.exception("Failed loading user %s from Postgres; continuing in-memory", user_id)
+                self.loaded_users.add(user_id)
+
+        # Keep cached users in RAM bounded when serving many users.
+        if len(self.loaded_users) > _MAX_CACHED_USERS:
+            candidates = sorted(
+                (uid for uid in self.loaded_users if uid != user_id),
+                key=lambda uid: self._user_last_access.get(uid, 0.0),
+            )
+            for stale_uid in candidates[: max(1, len(self.loaded_users) - _MAX_CACHED_USERS)]:
+                with self.lock_for_user(stale_uid):
+                    try:
+                        store.flush_user(self, stale_uid)
+                    except Exception:  # noqa: BLE001
+                        logger.exception("Failed flushing stale user %s before eviction", stale_uid)
+                    self._evict_in_memory_user(stale_uid)
+
+    def ensure_daily_shift_window(self, user_id: str, today_str: str) -> None:
+        if self.shifts_date.get(user_id) != today_str:
+            self.context_switches[user_id] = 0
+            self.distraction_shifts[user_id] = 0
+            self.comm_shifts[user_id] = 0
+            self.shifts_date[user_id] = today_str
+
+    def get_ai_quota_status(self, user_id: str) -> dict[str, Any]:
+        limit = _openai_daily_limit()
+        today_str = datetime.now(DEFAULT_TZ).date().isoformat()
+        rec = self.ai_quota_by_user.get(user_id)
+        used = int(rec.get("used", 0)) if rec and rec.get("date") == today_str else 0
+        return {
+            "daily_limit": limit,
+            "used_today": used,
+            "remaining": max(0, limit - used),
+            "date": today_str,
+        }
+
+    def can_use_server_openai(self, user_id: str, *, custom_key_supplied: bool = False) -> bool:
+        if custom_key_supplied:
+            return True
+        return self.get_ai_quota_status(user_id)["remaining"] > 0
+
+    def record_server_openai_call(self, user_id: str, *, custom_key_supplied: bool = False) -> dict[str, Any]:
+        today_str = datetime.now(DEFAULT_TZ).date().isoformat()
+        with self.lock_for_user(user_id):
+            rec = self.ai_quota_by_user.get(user_id)
+            used = int(rec.get("used", 0)) if rec and rec.get("date") == today_str else 0
+            if not custom_key_supplied:
+                used += 1
+            self.ai_quota_by_user[user_id] = {"date": today_str, "used": used}
+        return self.get_ai_quota_status(user_id)
 
     def finalize_open_session(self, user_id: str) -> dict[str, Any] | None:
         sess = self.open_sessions.pop(user_id, None)
@@ -183,8 +314,8 @@ class RescueTimeStateRepository:
             "category": sess["category"],
             "productivity_level": sess["productivity_level"],
             "url": sess["url"],
-            "start_time": sess["start_dt"].isoformat(),
-            "end_time": sess["end_dt"].isoformat(),
+            "start_time": sess["start_dt"].astimezone(timezone.utc).isoformat(),
+            "end_time": sess["end_dt"].astimezone(timezone.utc).isoformat(),
             "duration_sec": round(float(sess["duration_sec"]), 2),
             "hidden_duration_sec": 0.0,
             "tab_switches": 0,
@@ -237,6 +368,136 @@ class RescueTimeStateRepository:
 repo = RescueTimeStateRepository()
 
 
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):  # noqa: ANN202
+    if persistence_store is not None:
+        try:
+            persistence_store.ensure_schema()
+            persistence_store.start(repo)
+        except Exception:  # noqa: BLE001 - keep serving in-memory if DB is unreachable
+            logger.exception("PostgreSQL unavailable at startup; running in-memory only")
+    yield
+    if persistence_store is not None:
+        persistence_store.stop(repo)
+
+
+app = FastAPI(
+    title="LifeAnalytics RescueTime AI Backend",
+    version="5.0.0",
+    description="Multi-User Google + Neon RescueTime Heartbeat Merger, 2-Level FocusTime & OpenAI Quota",
+    lifespan=_lifespan,
+)
+
+
+def _resolve_device_token(raw_token: str) -> AuthContext | None:
+    if not raw_token.startswith("la_dev_"):
+        return None
+    th = hash_token(raw_token)
+    cached = device_token_cache.get(th)
+    if cached is not None:
+        return AuthContext(
+            user_id=str(cached["user_id"]),
+            auth_kind="device",
+            is_admin=False,
+            email=str(cached.get("email", "")),
+            display_name=str(cached.get("display_name", "")),
+        )
+
+    found: dict[str, Any] | None = None
+    if persistence_store is not None:
+        try:
+            found = persistence_store.resolve_device_token(th)
+        except Exception:  # noqa: BLE001
+            logger.exception("Failed resolving device token in Postgres")
+    if found is None:
+        mem = repo.device_tokens_by_hash.get(th)
+        if mem and not mem.get("revoked_at"):
+            u = repo.users_by_id.get(mem["user_id"], {})
+            found = {
+                "token_id": mem["token_id"],
+                "user_id": mem["user_id"],
+                "device_name": mem["device_name"],
+                "email": u.get("email", ""),
+                "display_name": u.get("display_name", ""),
+            }
+    if not found:
+        return None
+    device_token_cache.put(th, found)
+    return AuthContext(
+        user_id=str(found["user_id"]),
+        auth_kind="device",
+        is_admin=False,
+        email=str(found.get("email", "")),
+        display_name=str(found.get("display_name", "")),
+    )
+
+
+def _extract_auth_context(request: Request) -> AuthContext | None:
+    auth_hdr = (request.headers.get("authorization") or "").strip()
+    bearer = ""
+    if auth_hdr.lower().startswith("bearer "):
+        bearer = auth_hdr[7:].strip()
+
+    device_hdr = (request.headers.get("x-device-token") or "").strip()
+    api_key_hdr = (request.headers.get("x-api-key") or request.query_params.get("api_key") or "").strip()
+
+    # Check user-scoped tokens first (`la_sess_...` or `la_dev_...`) across standard headers.
+    for candidate in (bearer, device_hdr, api_key_hdr):
+        if not candidate:
+            continue
+        if candidate.startswith("la_sess_"):
+            ctx = verify_session_token(candidate)
+            if ctx is not None:
+                return ctx
+        elif candidate.startswith("la_dev_"):
+            ctx = _resolve_device_token(candidate)
+            if ctx is not None:
+                return ctx
+
+    # Server-to-server admin BFF key (`LIFE_API_KEY`).
+    expected_admin = os.getenv("LIFE_API_KEY", "").strip()
+    if expected_admin and api_key_hdr and hmac.compare_digest(api_key_hdr.encode(), expected_admin.encode()):
+        return AuthContext(user_id="local_user", auth_kind="admin", is_admin=True)
+
+    # Local dev mode (no LIFE_API_KEY / AUTH_SECRET set) and no invalid token explicitly sent.
+    if not is_cloud_auth_enforced() and not bearer and not device_hdr:
+        return AuthContext(user_id="local_user", auth_kind="local", is_admin=True)
+    return None
+
+
+@app.middleware("http")
+async def _authenticate_api_requests(request: Request, call_next):  # noqa: ANN001, ANN202
+    """Enforce `LIFE_API_KEY` or user-scoped Bearer/Device Token on every `/api/*` endpoint."""
+    if request.url.path.startswith("/api/") and request.method != "OPTIONS":
+        ctx = _extract_auth_context(request)
+        if ctx is None:
+            return JSONResponse(status_code=401, content={"detail": "Missing or invalid credentials"})
+        request.state.auth = ctx
+    return await call_next(request)
+
+
+# Added last => outermost, so even 401/403 responses carry CORS headers for browser clients.
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+def _auth_for(request: Request) -> AuthContext:
+    return getattr(request.state, "auth", AuthContext(user_id="local_user", auth_kind="local", is_admin=True))
+
+
+def _flush_user_best_effort(user_id: str) -> None:
+    if persistence_store is not None:
+        try:
+            persistence_store.flush_user(repo, user_id)
+        except Exception:  # noqa: BLE001
+            logger.exception("Immediate user flush failed for %s", user_id)
+
+
 def _ensure_utc(dt: datetime | None) -> datetime:
     if dt is None:
         return datetime.now(timezone.utc)
@@ -257,8 +518,8 @@ def _schedule_live_ai_suggestion(
     focustime: dict[str, Any],
 ) -> dict[str, Any]:
     """
-    Ensure `repo.live_ai_suggestions[user_id]` is always populated immediately (<1ms)
-    and spawn a non-blocking background OpenAI refresh when app/site changes or 90s elapse.
+    Ensure `repo.live_ai_suggestions[user_id]` is populated immediately (<1ms)
+    and refresh via OpenAI in background only when within per-user daily quota.
     """
     ctx_key = (
         f"{current_activity.get('app_name', '')}|"
@@ -281,40 +542,57 @@ def _schedule_live_ai_suggestion(
         return {k: v for k, v in existing.items() if k != "mono_ts"}
 
     coach = OpenAIStudyCoach()
+    quota_ok = repo.can_use_server_openai(user_id)
     elapsed = now_mono - float(existing.get("mono_ts", 0.0))
     context_changed = existing.get("context_key") != ctx_key
-    needs_upgrade = existing.get("provider") == "rule_fallback" and coach.is_configured and elapsed >= 4.0
+    needs_upgrade = existing.get("provider") == "rule_fallback" and coach.is_configured and quota_ok and elapsed >= 4.0
     should_refresh = context_changed or elapsed >= 90.0 or needs_upgrade
 
     if should_refresh:
-        should_spawn = False
-        with repo.ai_lock:
-            if user_id not in repo.ai_in_flight:
-                repo.ai_in_flight.add(user_id)
-                should_spawn = True
+        if not quota_ok or not coach.is_configured:
+            if context_changed or elapsed >= 90.0:
+                fallback = OpenAIStudyCoach(api_key="").generate_live_nudge(
+                    current_activity=current_activity,
+                    today_summary=today_summary,
+                    focustime=focustime,
+                )
+                repo.live_ai_suggestions[user_id] = {
+                    **fallback,
+                    "context_key": ctx_key,
+                    "mono_ts": now_mono,
+                }
+        else:
+            should_spawn = False
+            with repo.ai_lock:
+                if user_id not in repo.ai_in_flight:
+                    repo.ai_in_flight.add(user_id)
+                    should_spawn = True
 
-        if should_spawn:
-            cur_copy = dict(current_activity)
-            tod_copy = dict(today_summary)
-            ft_copy = dict(focustime)
+            if should_spawn:
+                cur_copy = dict(current_activity)
+                tod_copy = dict(today_summary)
+                ft_copy = dict(focustime)
 
-            def _bg_worker() -> None:
-                try:
-                    fresh = OpenAIStudyCoach().generate_live_nudge(
-                        current_activity=cur_copy,
-                        today_summary=tod_copy,
-                        focustime=ft_copy,
-                    )
-                    repo.live_ai_suggestions[user_id] = {
-                        **fresh,
-                        "context_key": ctx_key,
-                        "mono_ts": time.monotonic(),
-                    }
-                finally:
-                    with repo.ai_lock:
-                        repo.ai_in_flight.discard(user_id)
+                def _bg_worker() -> None:
+                    try:
+                        worker_coach = OpenAIStudyCoach()
+                        fresh = worker_coach.generate_live_nudge(
+                            current_activity=cur_copy,
+                            today_summary=tod_copy,
+                            focustime=ft_copy,
+                        )
+                        if worker_coach.last_used_remote_call:
+                            repo.record_server_openai_call(user_id)
+                        repo.live_ai_suggestions[user_id] = {
+                            **fresh,
+                            "context_key": ctx_key,
+                            "mono_ts": time.monotonic(),
+                        }
+                    finally:
+                        with repo.ai_lock:
+                            repo.ai_in_flight.discard(user_id)
 
-            threading.Thread(target=_bg_worker, daemon=True).start()
+                threading.Thread(target=_bg_worker, daemon=True).start()
 
     return {k: v for k, v in repo.live_ai_suggestions[user_id].items() if k != "mono_ts"}
 
@@ -329,177 +607,361 @@ def render_deepwork_web_portal() -> HTMLResponse:
 def health_check() -> dict[str, Any]:
     return {
         "status": "ok",
-        "edition": "rescuetime-ai-v6-proactive",
+        "edition": "rescuetime-ai-v7-multiuser",
         "openai_server_key_configured": OpenAIStudyCoach().is_configured,
+        "openai_daily_limit_per_user": _openai_daily_limit(),
         "persistence": "postgres" if persistence_store is not None else "memory",
         "persistence_direct_migrations": bool(persistence_store and persistence_store.has_separate_unpooled),
-        "api_key_required": bool(os.getenv("LIFE_API_KEY", "").strip()),
+        "api_key_required": is_cloud_auth_enforced(),
     }
 
 
+# ---------------------------------------------------------------------- Auth & Device Tokens
+@app.post("/api/v1/auth/session")
+def exchange_user_session(req: AuthSessionExchangeRequest, request: Request) -> dict[str, Any]:
+    """Trusted BFF endpoint (called by Streamlit with `X-API-Key`) to upsert a Google user and mint a scoped JWT."""
+    auth = _auth_for(request)
+    if not auth.is_admin:
+        raise HTTPException(status_code=403, detail="Admin X-API-Key required for session exchange")
+
+    prov = req.provider.strip().lower()
+    if prov == "local":
+        user_id = "local_user"
+    else:
+        user_id = derive_google_user_id(req.subject, req.email)
+
+    clean_email = sanitize_text(req.email).strip().lower()[:200]
+    clean_name = sanitize_text(req.display_name).strip()[:120] or clean_email.split("@")[0] or "User"
+    clean_avatar = sanitize_url(req.avatar_url)[:500]
+    email_hash = hashlib.sha256(clean_email.encode("utf-8")).hexdigest() if clean_email else ""
+
+    if persistence_store is not None:
+        profile = persistence_store.upsert_user(
+            user_id=user_id,
+            email_hash=email_hash,
+            email=clean_email,
+            display_name=clean_name,
+            avatar_url=clean_avatar,
+            timezone_name=req.timezone,
+        )
+    else:
+        profile = {
+            "user_id": user_id,
+            "email": clean_email,
+            "display_name": clean_name,
+            "avatar_url": clean_avatar,
+            "timezone": req.timezone,
+        }
+    repo.users_by_id[user_id] = profile
+    repo.ensure_user_loaded(user_id, persistence_store)
+
+    token, expires_at = issue_session_token(
+        user_id=user_id,
+        email=clean_email,
+        display_name=clean_name,
+    )
+    return {
+        **profile,
+        "session_token": token,
+        "expires_at": expires_at,
+        "ai_quota": repo.get_ai_quota_status(user_id),
+    }
+
+
+@app.get("/api/v1/auth/me")
+def get_current_user(request: Request, user_id: str = Query(default="local_user")) -> dict[str, Any]:
+    auth = _auth_for(request)
+    uid = resolve_effective_user_id(user_id, auth)
+    repo.ensure_user_loaded(uid, persistence_store)
+    profile: dict[str, Any] | None = repo.users_by_id.get(uid)
+    if profile is None and persistence_store is not None:
+        try:
+            profile = persistence_store.get_user(uid)
+        except Exception:  # noqa: BLE001
+            profile = None
+    return {
+        "user_id": uid,
+        "auth_kind": auth.auth_kind,
+        "email": (profile or {}).get("email") or auth.email,
+        "display_name": (profile or {}).get("display_name") or auth.display_name or uid,
+        "avatar_url": (profile or {}).get("avatar_url", ""),
+        "ai_quota": repo.get_ai_quota_status(uid),
+    }
+
+
+@app.post("/api/v1/auth/device-tokens")
+def create_user_device_token(req: DeviceTokenCreateRequest, request: Request) -> dict[str, Any]:
+    auth = _auth_for(request)
+    uid = resolve_effective_user_id(req.user_id, auth)
+    repo.ensure_user_loaded(uid, persistence_store)
+
+    raw_token, token_id, token_hash, token_prefix = generate_device_token()
+    clean_name = sanitize_text(req.device_name).strip()[:100] or "LifeAnalytics Device"
+    created_at = datetime.now(timezone.utc).isoformat()
+
+    if persistence_store is not None:
+        meta = persistence_store.create_device_token(
+            token_id=token_id,
+            user_id=uid,
+            token_hash=token_hash,
+            token_prefix=token_prefix,
+            device_name=clean_name,
+        )
+    else:
+        meta = {
+            "token_id": token_id,
+            "user_id": uid,
+            "token_prefix": token_prefix,
+            "device_name": clean_name,
+            "created_at": created_at,
+        }
+        repo.device_tokens_by_hash[token_hash] = {
+            **meta,
+            "token_hash": token_hash,
+            "revoked_at": None,
+        }
+
+    return {
+        **meta,
+        "token": raw_token,
+    }
+
+
+@app.get("/api/v1/auth/device-tokens")
+def list_user_device_tokens(request: Request, user_id: str = Query(default="local_user")) -> dict[str, Any]:
+    auth = _auth_for(request)
+    uid = resolve_effective_user_id(user_id, auth)
+    if persistence_store is not None:
+        tokens = persistence_store.list_device_tokens(uid)
+    else:
+        tokens = [
+            {
+                "token_id": m["token_id"],
+                "token_prefix": m["token_prefix"],
+                "device_name": m["device_name"],
+                "created_at": m["created_at"],
+                "last_used_at": m.get("last_used_at"),
+            }
+            for m in repo.device_tokens_by_hash.values()
+            if m["user_id"] == uid and not m.get("revoked_at")
+        ]
+    return {"user_id": uid, "tokens": tokens}
+
+
+@app.delete("/api/v1/auth/device-tokens/{token_id}")
+def revoke_user_device_token(
+    token_id: str,
+    request: Request,
+    user_id: str = Query(default="local_user"),
+) -> dict[str, Any]:
+    auth = _auth_for(request)
+    uid = resolve_effective_user_id(user_id, auth)
+    revoked = False
+    if persistence_store is not None:
+        revoked = persistence_store.revoke_device_token(user_id=uid, token_id=token_id)
+    for m in repo.device_tokens_by_hash.values():
+        if m["token_id"] == token_id and m["user_id"] == uid and not m.get("revoked_at"):
+            m["revoked_at"] = datetime.now(timezone.utc).isoformat()
+            revoked = True
+    device_token_cache.invalidate_user(uid)
+    if not revoked:
+        raise HTTPException(status_code=404, detail="Device token not found")
+    return {"status": "revoked", "token_id": token_id, "user_id": uid}
+
+
+# ---------------------------------------------------------------------- Live Tracking & FocusTime
 @app.post("/api/v1/live/heartbeat")
-def ingest_live_heartbeat(hb: LiveHeartbeatRequest) -> dict[str, Any]:
-    """Real-time 2s RescueTime heartbeat processor & Continuous Interval Merger."""
+def ingest_live_heartbeat(hb: LiveHeartbeatRequest, request: Request) -> dict[str, Any]:
+    """Real-time RescueTime heartbeat processor & Continuous Interval Merger (isolated per user)."""
+    auth = _auth_for(request)
+    uid = resolve_effective_user_id(hb.user_id, auth)
+    repo.ensure_user_loaded(uid, persistence_store)
+
     now_utc = _ensure_utc(hb.timestamp)
-    ft_state = repo.get_focustime_state(hb.user_id, now_utc)
-    trigger_prompt = bool(repo.pending_permission_prompt.pop(hb.user_id, False))
+    now_local = now_utc.astimezone(DEFAULT_TZ)
 
-    if hb.ax_trusted is not None or hb.automation_status is not None:
-        prev_perm = repo.permissions_by_user.get(hb.user_id, {})
-        repo.permissions_by_user[hb.user_id] = {
-            "ax_trusted": hb.ax_trusted if hb.ax_trusted is not None else prev_perm.get("ax_trusted"),
-            "automation_status": hb.automation_status or prev_perm.get("automation_status", "unknown"),
-            "updated_at": now_utc.isoformat(),
-        }
+    with repo.lock_for_user(uid):
+        repo.ensure_daily_shift_window(uid, now_local.date().isoformat())
+        ft_state = repo.get_focustime_state(uid, now_utc)
+        trigger_prompt = bool(repo.pending_permission_prompt.pop(uid, False))
 
-    if is_excluded_web_source(hb.window_title, hb.url or hb.domain, hb.app_name):
-        return {
-            "status": "ignored_privacy_blacklist",
-            "is_idle": False,
-            "trigger_permission_prompt": trigger_prompt,
-            "focustime": {**ft_state, "should_block": False},
-        }
-
-    clean_app = sanitize_text(hb.app_name)[:120] or ("Browser" if hb.domain else "Desktop")
-    clean_domain = sanitize_text(hb.domain).lower().lstrip("www.")[:180]
-    clean_title = sanitize_text(hb.window_title)[:255] or clean_domain or clean_app
-    clean_url = sanitize_url(hb.url)
-
-    is_idle = bool(hb.idle_seconds >= 120.0 and not hb.is_audible)
-    user_overrides = repo.rule_overrides.get(hb.user_id, {})
-
-    coach = OpenAIStudyCoach()
-    clean_app_cat = sanitize_text(hb.app_category).lower()[:120]
-    cls_info = coach.classify_activity(
-        title=clean_title,
-        app_name=clean_app,
-        domain=clean_domain,
-        app_category=clean_app_cat,
-        custom_overrides=user_overrides,
-    )
-    prod_level = int(cls_info["productivity_level"])
-    category = str(cls_info["category"])
-    is_comm = _is_comm_context(clean_app, clean_domain, clean_title)
-
-    block_lvl = int(ft_state.get("block_level", 1))
-    should_block = False
-    dash_host = (urlparse(os.getenv("STREAMLIT_DASHBOARD_URL", "")).hostname or "").lower().lstrip("www.")
-    is_own_shield = (
-        "focustime_blocked=1" in (hb.url or "")
-        or clean_domain in {"127.0.0.1", "localhost"}
-        or (bool(dash_host) and clean_domain == dash_host)
-        or "lifeanalytics" in clean_app.lower()
-        or "lifeanalytics" in clean_title.lower()
-    )
-    if ft_state["is_active"] and not is_own_shield:
-        url_lower = (hb.url or "").lower()
-        title_lower = clean_title.lower()
-        app_lower = clean_app.lower()
-        domain_matched = any(
-            clean_domain == bd or clean_domain.endswith(f".{bd}") or bd in clean_domain
-            for bd in ft_state["blocked_domains"]
-            if clean_domain
-        )
-        app_matched = any(
-            app_lower == ba.lower() or ba.lower() in app_lower
-            for ba in ft_state.get("blocked_apps", [])
-            if ba
-        )
-        os_game_cat = "game" in clean_app_cat or "entertainment" in clean_app_cat
-        shorts_matched = "youtube.com/shorts" in url_lower or "#shorts" in title_lower
-        if prod_level == -2 or domain_matched or app_matched or os_game_cat or shorts_matched:
-            should_block = True
-        elif block_lvl >= 2 and (prod_level <= -1 or is_comm):
-            should_block = True
-
-    if should_block and hb.user_id in repo.focustime_by_user:
-        repo.focustime_by_user[hb.user_id]["blocked_attempts"] = (
-            int(repo.focustime_by_user[hb.user_id].get("blocked_attempts", 0)) + 1
-        )
-        ft_state["blocked_attempts"] = repo.focustime_by_user[hb.user_id]["blocked_attempts"]
-
-    repo.last_heartbeat_meta[hb.user_id] = {
-        "seen_at": now_utc,
-        "is_idle": is_idle,
-        "idle_seconds": round(float(hb.idle_seconds), 1),
-        "source": hb.source,
-        "app_name": clean_app,
-        "domain": clean_domain,
-        "title": clean_title,
-        "category": category,
-        "productivity_level": prod_level,
-    }
-
-    if is_idle:
-        repo.finalize_open_session(hb.user_id)
-        return {
-            "status": "idle",
-            "is_idle": True,
-            "productivity_level": prod_level,
-            "category": category,
-            "trigger_permission_prompt": trigger_prompt,
-            "focustime": {**ft_state, "should_block": False},
-        }
-
-    sig = (clean_app.lower(), clean_domain, clean_title.lower())
-    open_sess = repo.open_sessions.get(hb.user_id)
-
-    if open_sess is not None:
-        gap_sec = (now_utc - open_sess["last_seen_dt"]).total_seconds()
-        if open_sess["sig"] == sig and 0.0 <= gap_sec < 15.0:
-            delta_sec = max(0.5, gap_sec) if gap_sec > 0.0 else 1.0
-            open_sess["end_dt"] = now_utc
-            open_sess["last_seen_dt"] = now_utc
-            open_sess["duration_sec"] += delta_sec
-            open_sess["source"] = hb.source
-            open_sess["category"] = category
-            open_sess["productivity_level"] = prod_level
-            return {
-                "status": "merged_active",
-                "is_idle": False,
-                "streak_sec": round(open_sess["duration_sec"], 1),
-                "productivity_level": prod_level,
-                "level_label": LEVEL_LABELS[prod_level],
-                "category": category,
-                "trigger_permission_prompt": trigger_prompt,
-                "focustime": {**ft_state, "should_block": should_block},
+        if hb.ax_trusted is not None or hb.automation_status is not None:
+            prev_perm = repo.permissions_by_user.get(uid, {})
+            repo.permissions_by_user[uid] = {
+                "ax_trusted": hb.ax_trusted if hb.ax_trusted is not None else prev_perm.get("ax_trusted"),
+                "automation_status": hb.automation_status or prev_perm.get("automation_status", "unknown"),
+                "updated_at": now_utc.isoformat(),
             }
 
-        prev_sig = open_sess["sig"]
-        prev_lvl = int(open_sess["productivity_level"])
-        repo.finalize_open_session(hb.user_id)
-        if prev_sig != sig:
-            repo.context_switches[hb.user_id] = repo.context_switches.get(hb.user_id, 0) + 1
-            if prev_lvl >= 0 and prod_level < 0:
-                repo.distraction_shifts[hb.user_id] = repo.distraction_shifts.get(hb.user_id, 0) + 1
-            if is_comm:
-                repo.comm_shifts[hb.user_id] = repo.comm_shifts.get(hb.user_id, 0) + 1
+        if is_excluded_web_source(hb.window_title, hb.url or hb.domain, hb.app_name):
+            return {
+                "status": "ignored_privacy_blacklist",
+                "user_id": uid,
+                "is_idle": False,
+                "trigger_permission_prompt": trigger_prompt,
+                "focustime": {**ft_state, "should_block": False},
+            }
 
-    initial_slice = 2.0
-    start_dt = now_utc - timedelta(seconds=initial_slice)
-    idem = hashlib.sha256(
-        f"live|{hb.user_id}|{start_dt.isoformat()}|{clean_app}|{clean_domain}|{clean_title}".encode("utf-8")
-    ).hexdigest()[:32]
+        clean_app = sanitize_text(hb.app_name)[:120] or ("Browser" if hb.domain else "Desktop")
+        clean_domain = sanitize_text(hb.domain).lower().lstrip("www.")[:180]
+        clean_title = sanitize_text(hb.window_title)[:255] or clean_domain or clean_app
+        clean_url = sanitize_url(hb.url)
 
-    repo.open_sessions[hb.user_id] = {
-        "idempotency_key": idem,
-        "sig": sig,
-        "source": hb.source,
-        "app_name": clean_app,
-        "domain": clean_domain,
-        "title": clean_title,
-        "url": clean_url,
-        "category": category,
-        "productivity_level": prod_level,
-        "start_dt": start_dt,
-        "end_dt": now_utc,
-        "last_seen_dt": now_utc,
-        "duration_sec": initial_slice,
-    }
+        is_idle = bool(hb.idle_seconds >= 120.0 and not hb.is_audible)
+        user_overrides = repo.rule_overrides.get(uid, {})
 
-    # Kick off non-blocking AI suggestion update immediately when foreground app/tab changes
+        coach = OpenAIStudyCoach()
+        clean_app_cat = sanitize_text(hb.app_category).lower()[:120]
+        cls_info = coach.classify_activity(
+            title=clean_title,
+            app_name=clean_app,
+            domain=clean_domain,
+            app_category=clean_app_cat,
+            custom_overrides=user_overrides,
+            allow_remote=repo.can_use_server_openai(uid),
+        )
+        if coach.last_used_remote_call:
+            repo.record_server_openai_call(uid)
+
+        prod_level = int(cls_info["productivity_level"])
+        category = str(cls_info["category"])
+        is_comm = _is_comm_context(clean_app, clean_domain, clean_title)
+
+        block_lvl = int(ft_state.get("block_level", 1))
+        should_block = False
+        dash_host = (urlparse(os.getenv("STREAMLIT_DASHBOARD_URL", "")).hostname or "").lower().lstrip("www.")
+        is_own_shield = (
+            "focustime_blocked=1" in (hb.url or "")
+            or clean_domain in {"127.0.0.1", "localhost"}
+            or (bool(dash_host) and clean_domain == dash_host)
+            or "lifeanalytics" in clean_app.lower()
+            or "lifeanalytics" in clean_title.lower()
+        )
+        if ft_state["is_active"] and not is_own_shield:
+            url_lower = (hb.url or "").lower()
+            title_lower = clean_title.lower()
+            app_lower = clean_app.lower()
+            domain_matched = any(
+                clean_domain == bd or clean_domain.endswith(f".{bd}") or bd in clean_domain
+                for bd in ft_state["blocked_domains"]
+                if clean_domain
+            )
+            app_matched = any(
+                app_lower == ba.lower() or ba.lower() in app_lower
+                for ba in ft_state.get("blocked_apps", [])
+                if ba
+            )
+            os_game_cat = "game" in clean_app_cat or "entertainment" in clean_app_cat
+            shorts_matched = "youtube.com/shorts" in url_lower or "#shorts" in title_lower
+            if prod_level == -2 or domain_matched or app_matched or os_game_cat or shorts_matched:
+                should_block = True
+            elif block_lvl >= 2 and (prod_level <= -1 or is_comm):
+                should_block = True
+
+        if should_block and uid in repo.focustime_by_user:
+            repo.focustime_by_user[uid]["blocked_attempts"] = (
+                int(repo.focustime_by_user[uid].get("blocked_attempts", 0)) + 1
+            )
+            ft_state["blocked_attempts"] = repo.focustime_by_user[uid]["blocked_attempts"]
+
+        repo.last_heartbeat_meta[uid] = {
+            "seen_at": now_utc,
+            "is_idle": is_idle,
+            "idle_seconds": round(float(hb.idle_seconds), 1),
+            "source": hb.source,
+            "app_name": clean_app,
+            "domain": clean_domain,
+            "title": clean_title,
+            "category": category,
+            "productivity_level": prod_level,
+        }
+
+        if is_idle:
+            repo.finalize_open_session(uid)
+            return {
+                "status": "idle",
+                "user_id": uid,
+                "is_idle": True,
+                "productivity_level": prod_level,
+                "category": category,
+                "trigger_permission_prompt": trigger_prompt,
+                "focustime": {**ft_state, "should_block": False},
+            }
+
+        sig = (clean_app.lower(), clean_domain, clean_title.lower())
+        open_sess = repo.open_sessions.get(uid)
+
+        if open_sess is not None:
+            gap_sec = (now_utc - open_sess["last_seen_dt"]).total_seconds()
+            if open_sess["sig"] == sig and 0.0 <= gap_sec < 15.0:
+                delta_sec = max(0.5, gap_sec) if gap_sec > 0.0 else 1.0
+                open_sess["end_dt"] = now_utc
+                open_sess["last_seen_dt"] = now_utc
+                open_sess["duration_sec"] += delta_sec
+                open_sess["source"] = hb.source
+                open_sess["category"] = category
+                open_sess["productivity_level"] = prod_level
+                return {
+                    "status": "merged_active",
+                    "user_id": uid,
+                    "is_idle": False,
+                    "streak_sec": round(open_sess["duration_sec"], 1),
+                    "productivity_level": prod_level,
+                    "level_label": LEVEL_LABELS[prod_level],
+                    "category": category,
+                    "trigger_permission_prompt": trigger_prompt,
+                    "focustime": {**ft_state, "should_block": should_block},
+                }
+
+            prev_sig = open_sess["sig"]
+            prev_lvl = int(open_sess["productivity_level"])
+            repo.finalize_open_session(uid)
+            if prev_sig != sig:
+                repo.context_switches[uid] = repo.context_switches.get(uid, 0) + 1
+                if prev_lvl >= 0 and prod_level < 0:
+                    repo.distraction_shifts[uid] = repo.distraction_shifts.get(uid, 0) + 1
+                if is_comm:
+                    repo.comm_shifts[uid] = repo.comm_shifts.get(uid, 0) + 1
+
+        initial_slice = 2.0
+        start_dt = now_utc - timedelta(seconds=initial_slice)
+        idem = hashlib.sha256(
+            f"live|{uid}|{start_dt.isoformat()}|{clean_app}|{clean_domain}|{clean_title}".encode("utf-8")
+        ).hexdigest()[:32]
+
+        repo.open_sessions[uid] = {
+            "idempotency_key": idem,
+            "sig": sig,
+            "source": hb.source,
+            "app_name": clean_app,
+            "domain": clean_domain,
+            "title": clean_title,
+            "url": clean_url,
+            "category": category,
+            "productivity_level": prod_level,
+            "start_dt": start_dt,
+            "end_dt": now_utc,
+            "last_seen_dt": now_utc,
+            "duration_sec": initial_slice,
+        }
+
+        today_summary_for_ai = {
+            "productivity_pulse": 75.0 if prod_level > 0 else 40.0,
+            "focus_work_sec": sum(
+                float(e.get("duration_sec", 0.0))
+                for e in repo.events_by_key.values()
+                if e.get("user_id") == uid and int(e.get("productivity_level", 0)) > 0
+            ),
+            "distracting_sec": sum(
+                float(e.get("duration_sec", 0.0))
+                for e in repo.events_by_key.values()
+                if e.get("user_id") == uid and int(e.get("productivity_level", 0)) < 0
+            ),
+            "distraction_shifts_per_hour": float(repo.distraction_shifts.get(uid, 0)),
+        }
+
     _schedule_live_ai_suggestion(
-        user_id=hb.user_id,
+        user_id=uid,
         current_activity={
             "is_tracking": True,
             "is_idle": False,
@@ -510,25 +972,13 @@ def ingest_live_heartbeat(hb: LiveHeartbeatRequest) -> dict[str, Any]:
             "productivity_level": prod_level,
             "streak_sec": initial_slice,
         },
-        today_summary={
-            "productivity_pulse": 75.0 if prod_level > 0 else 40.0,
-            "focus_work_sec": sum(
-                float(e.get("duration_sec", 0.0))
-                for e in repo.events_by_key.values()
-                if e.get("user_id") == hb.user_id and int(e.get("productivity_level", 0)) > 0
-            ),
-            "distracting_sec": sum(
-                float(e.get("duration_sec", 0.0))
-                for e in repo.events_by_key.values()
-                if e.get("user_id") == hb.user_id and int(e.get("productivity_level", 0)) < 0
-            ),
-            "distraction_shifts_per_hour": float(repo.distraction_shifts.get(hb.user_id, 0)),
-        },
+        today_summary=today_summary_for_ai,
         focustime=ft_state,
     )
 
     return {
         "status": "started_active",
+        "user_id": uid,
         "is_idle": False,
         "streak_sec": initial_slice,
         "productivity_level": prod_level,
@@ -539,274 +989,311 @@ def ingest_live_heartbeat(hb: LiveHeartbeatRequest) -> dict[str, Any]:
     }
 
 
-@app.get("/api/v1/live/status")
-def get_live_rescuetime_status(
-    user_id: str = Query(default="local_user"),
-    goal_hours: float = Query(default=4.0, gt=0.0, le=16.0),
-) -> dict[str, Any]:
-    """Return Live Now activity, Productivity Pulse, Daily Review shift rates, Goal Pace & FocusTime."""
+def _build_live_status_payload(user_id: str, goal_hours: float, schedule_ai: bool = True) -> dict[str, Any]:
     now_utc = datetime.now(timezone.utc)
     now_local = now_utc.astimezone(DEFAULT_TZ)
     today_local = now_local.date()
 
-    open_sess = repo.open_sessions.get(user_id)
-    if open_sess and (now_utc - open_sess["last_seen_dt"]).total_seconds() >= 30.0:
-        repo.finalize_open_session(user_id)
-        open_sess = None
+    with repo.lock_for_user(user_id):
+        repo.ensure_daily_shift_window(user_id, today_local.isoformat())
+        open_sess = repo.open_sessions.get(user_id)
+        if open_sess and (now_utc - open_sess["last_seen_dt"]).total_seconds() >= 30.0:
+            repo.finalize_open_session(user_id)
+            open_sess = None
 
-    today_events: list[dict[str, Any]] = []
-    for ev in repo.events_by_key.values():
-        if ev["user_id"] != user_id:
-            continue
-        try:
-            ev_dt = datetime.fromisoformat(ev["start_time"].replace("Z", "+00:00")).astimezone(DEFAULT_TZ)
-            if ev_dt.date() == today_local:
-                today_events.append(dict(ev))
-        except ValueError:
-            continue
+        today_events: list[dict[str, Any]] = []
+        for ev in list(repo.events_by_key.values()):
+            if ev["user_id"] != user_id:
+                continue
+            try:
+                ev_dt = datetime.fromisoformat(ev["start_time"].replace("Z", "+00:00")).astimezone(DEFAULT_TZ)
+                if ev_dt.date() == today_local:
+                    today_events.append(dict(ev))
+            except ValueError:
+                continue
 
-    if open_sess is not None:
-        today_events.append(
+        if open_sess is not None:
+            today_events.append(
+                {
+                    "idempotency_key": open_sess["idempotency_key"],
+                    "user_id": user_id,
+                    "source": open_sess["source"],
+                    "app_name": open_sess["app_name"],
+                    "domain": open_sess["domain"],
+                    "title": open_sess["title"],
+                    "category": open_sess["category"],
+                    "productivity_level": open_sess["productivity_level"],
+                    "start_time": open_sess["start_dt"].isoformat(),
+                    "end_time": open_sess["end_dt"].isoformat(),
+                    "duration_sec": round(float(open_sess["duration_sec"]), 2),
+                    "tab_switches": 0,
+                }
+            )
+
+        pulse_info = calculate_productivity_pulse(today_events)
+        switches = repo.context_switches.get(user_id, 0) + sum(int(e.get("tab_switches", 0)) for e in today_events)
+
+        active_hours_denom = max(pulse_info["total_active_sec"] / 3600.0, 0.25)
+        d_shifts_hr = round(repo.distraction_shifts.get(user_id, 0) / active_hours_denom, 2)
+        c_shifts_hr = round(repo.comm_shifts.get(user_id, 0) / active_hours_denom, 2)
+
+        prod_events = [e for e in today_events if int(e.get("productivity_level", 0)) > 0]
+        focus_sessions_completed = sum(1 for e in prod_events if float(e.get("duration_sec", 0.0)) >= 300.0)
+
+        focus_work_hours = pulse_info["focus_work_sec"] / 3600.0
+        distracting_hours = pulse_info["distracting_sec"] / 3600.0
+        avg_sess_min = (pulse_info["focus_work_sec"] / 60.0 / len(prod_events)) if prod_events else 0.0
+
+        if focus_work_hours >= goal_hours:
+            goal_pace_message = "Goal met!"
+        else:
+            day_fraction = max(0.05, min(1.0, (now_local.hour - 7) / 14.0))
+            if focus_work_hours >= goal_hours * day_fraction * 0.85:
+                goal_pace_message = "On pace"
+            else:
+                goal_pace_message = "Tight pace"
+
+        fscore = calculate_focus_score(
+            study_hours=focus_work_hours,
+            study_goal_hours=goal_hours,
+            avg_session_min=max(avg_sess_min, min(focus_work_hours * 60.0, 45.0)),
+            social_media_hours=distracting_hours,
+            tab_switches=switches,
+            completed_goals=1 if focus_work_hours >= goal_hours else 0,
+            total_goals=1,
+        )
+
+        grouped: dict[tuple[str, str, str, int], float] = {}
+        hourly_map: dict[int, dict[str, float]] = {
+            h: {"focus_min": 0.0, "neutral_min": 0.0, "distracting_min": 0.0} for h in range(24)
+        }
+
+        for ev in today_events:
+            dur = float(ev.get("duration_sec", 0.0))
+            if dur <= 0:
+                continue
+            label = str(ev.get("domain") or ev.get("app_name") or ev.get("title") or "Unknown")
+            app_n = str(ev.get("app_name") or "Web")
+            cat_n = str(ev.get("category") or "Other")
+            lvl = int(ev.get("productivity_level", 0))
+            key = (label, app_n, cat_n, lvl)
+            grouped[key] = grouped.get(key, 0.0) + dur
+
+            try:
+                hr = datetime.fromisoformat(ev["start_time"].replace("Z", "+00:00")).astimezone(DEFAULT_TZ).hour
+                if lvl > 0:
+                    hourly_map[hr]["focus_min"] += dur / 60.0
+                elif lvl < 0:
+                    hourly_map[hr]["distracting_min"] += dur / 60.0
+                else:
+                    hourly_map[hr]["neutral_min"] += dur / 60.0
+            except ValueError:
+                pass
+
+        total_sec = max(pulse_info["total_active_sec"], 1.0)
+        top_activities = [
             {
-                "idempotency_key": open_sess["idempotency_key"],
-                "user_id": user_id,
+                "name": k[0],
+                "app_name": k[1],
+                "category": k[2],
+                "productivity_level": k[3],
+                "level_label": LEVEL_LABELS[k[3]],
+                "duration_sec": round(sec, 1),
+                "share_pct": round((sec / total_sec) * 100.0, 1),
+            }
+            for k, sec in sorted(grouped.items(), key=lambda item: item[1], reverse=True)[:15]
+        ]
+
+        hourly_buckets = [
+            {
+                "hour": h,
+                "focus_min": round(vals["focus_min"], 2),
+                "neutral_min": round(vals["neutral_min"], 2),
+                "distracting_min": round(vals["distracting_min"], 2),
+            }
+            for h, vals in sorted(hourly_map.items())
+        ]
+
+        hb_meta = repo.last_heartbeat_meta.get(user_id)
+        if open_sess is not None:
+            seen_ago = round(max(0.0, (now_utc - open_sess["last_seen_dt"]).total_seconds()), 1)
+            lvl = int(open_sess["productivity_level"])
+            current_activity = {
+                "is_tracking": True,
+                "is_idle": False,
+                "idle_seconds": hb_meta["idle_seconds"] if hb_meta else 0.0,
                 "source": open_sess["source"],
                 "app_name": open_sess["app_name"],
                 "domain": open_sess["domain"],
                 "title": open_sess["title"],
                 "category": open_sess["category"],
-                "productivity_level": open_sess["productivity_level"],
-                "start_time": open_sess["start_dt"].isoformat(),
-                "end_time": open_sess["end_dt"].isoformat(),
-                "duration_sec": round(float(open_sess["duration_sec"]), 2),
-                "tab_switches": 0,
+                "productivity_level": lvl,
+                "level_label": LEVEL_LABELS[lvl],
+                "streak_sec": round(float(open_sess["duration_sec"]), 1),
+                "last_seen_sec_ago": seen_ago,
             }
-        )
-
-    pulse_info = calculate_productivity_pulse(today_events)
-    switches = repo.context_switches.get(user_id, 0) + sum(int(e.get("tab_switches", 0)) for e in today_events)
-
-    active_hours_denom = max(pulse_info["total_active_sec"] / 3600.0, 0.25)
-    d_shifts_hr = round(repo.distraction_shifts.get(user_id, 0) / active_hours_denom, 2)
-    c_shifts_hr = round(repo.comm_shifts.get(user_id, 0) / active_hours_denom, 2)
-
-    prod_events = [e for e in today_events if int(e.get("productivity_level", 0)) > 0]
-    focus_sessions_completed = sum(1 for e in prod_events if float(e.get("duration_sec", 0.0)) >= 300.0)
-
-    focus_work_hours = pulse_info["focus_work_sec"] / 3600.0
-    distracting_hours = pulse_info["distracting_sec"] / 3600.0
-    avg_sess_min = (pulse_info["focus_work_sec"] / 60.0 / len(prod_events)) if prod_events else 0.0
-
-    # RescueTime Goal Pace calculation
-    if focus_work_hours >= goal_hours:
-        goal_pace_message = "Goal met!"
-    else:
-        day_fraction = max(0.05, min(1.0, (now_local.hour - 7) / 14.0))
-        if focus_work_hours >= goal_hours * day_fraction * 0.85:
-            goal_pace_message = "On pace"
+        elif hb_meta is not None and (now_utc - hb_meta["seen_at"]).total_seconds() < 30.0:
+            seen_ago = round(max(0.0, (now_utc - hb_meta["seen_at"]).total_seconds()), 1)
+            lvl = int(hb_meta["productivity_level"])
+            current_activity = {
+                "is_tracking": True,
+                "is_idle": bool(hb_meta["is_idle"]),
+                "idle_seconds": hb_meta["idle_seconds"],
+                "source": hb_meta["source"],
+                "app_name": hb_meta["app_name"],
+                "domain": hb_meta["domain"],
+                "title": hb_meta["title"],
+                "category": hb_meta["category"],
+                "productivity_level": lvl,
+                "level_label": LEVEL_LABELS[lvl],
+                "streak_sec": 0.0,
+                "last_seen_sec_ago": seen_ago,
+            }
         else:
-            goal_pace_message = "Tight pace"
+            current_activity = {
+                "is_tracking": False,
+                "is_idle": False,
+                "idle_seconds": 0.0,
+                "source": "none",
+                "app_name": "",
+                "domain": "",
+                "title": "",
+                "category": "Neutral",
+                "productivity_level": 0,
+                "level_label": LEVEL_LABELS[0],
+                "streak_sec": 0.0,
+                "last_seen_sec_ago": None,
+            }
 
-    fscore = calculate_focus_score(
-        study_hours=focus_work_hours,
-        study_goal_hours=goal_hours,
-        avg_session_min=max(avg_sess_min, min(focus_work_hours * 60.0, 45.0)),
-        social_media_hours=distracting_hours,
-        tab_switches=switches,
-        completed_goals=1 if focus_work_hours >= goal_hours else 0,
-        total_goals=1,
-    )
-
-    grouped: dict[tuple[str, str, str, int], float] = {}
-    hourly_map: dict[int, dict[str, float]] = {
-        h: {"focus_min": 0.0, "neutral_min": 0.0, "distracting_min": 0.0} for h in range(24)
-    }
-
-    for ev in today_events:
-        dur = float(ev.get("duration_sec", 0.0))
-        if dur <= 0:
-            continue
-        label = str(ev.get("domain") or ev.get("app_name") or ev.get("title") or "Unknown")
-        app_n = str(ev.get("app_name") or "Web")
-        cat_n = str(ev.get("category") or "Other")
-        lvl = int(ev.get("productivity_level", 0))
-        key = (label, app_n, cat_n, lvl)
-        grouped[key] = grouped.get(key, 0.0) + dur
-
-        try:
-            hr = datetime.fromisoformat(ev["start_time"].replace("Z", "+00:00")).astimezone(DEFAULT_TZ).hour
-            if lvl > 0:
-                hourly_map[hr]["focus_min"] += dur / 60.0
-            elif lvl < 0:
-                hourly_map[hr]["distracting_min"] += dur / 60.0
-            else:
-                hourly_map[hr]["neutral_min"] += dur / 60.0
-        except ValueError:
-            pass
-
-    total_sec = max(pulse_info["total_active_sec"], 1.0)
-    top_activities = [
-        {
-            "name": k[0],
-            "app_name": k[1],
-            "category": k[2],
-            "productivity_level": k[3],
-            "level_label": LEVEL_LABELS[k[3]],
-            "duration_sec": round(sec, 1),
-            "share_pct": round((sec / total_sec) * 100.0, 1),
+        today_payload = {
+            "productivity_pulse": pulse_info["pulse_score"],
+            "pulse_band": pulse_info["pulse_band"],
+            "focus_score": fscore.total_score,
+            "focus_band": fscore.band_label,
+            "goal_pace_message": goal_pace_message,
+            "total_active_sec": pulse_info["total_active_sec"],
+            "focus_work_sec": pulse_info["focus_work_sec"],
+            "neutral_sec": pulse_info["neutral_sec"],
+            "distracting_sec": pulse_info["distracting_sec"],
+            "distraction_shifts_per_hour": d_shifts_hr,
+            "comm_shifts_per_hour": c_shifts_hr,
+            "focus_sessions_completed": focus_sessions_completed,
+            "five_level_breakdown": {
+                "level_plus_2_sec": pulse_info["level_plus_2_sec"],
+                "level_plus_1_sec": pulse_info["level_plus_1_sec"],
+                "level_0_sec": pulse_info["level_0_sec"],
+                "level_minus_1_sec": pulse_info["level_minus_1_sec"],
+                "level_minus_2_sec": pulse_info["level_minus_2_sec"],
+            },
+            "top_activities": top_activities,
+            "hourly_buckets": hourly_buckets,
+            "context_switches": switches,
         }
-        for k, sec in sorted(grouped.items(), key=lambda item: item[1], reverse=True)[:15]
-    ]
+        ft_now = repo.get_focustime_state(user_id, now_utc)
+        perms = dict(repo.permissions_by_user.get(user_id, {}))
+        pending_p = bool(repo.pending_permission_prompt.get(user_id, False))
+        rules_copy = dict(repo.rule_overrides.get(user_id, {}))
 
-    hourly_buckets = [
-        {
-            "hour": h,
-            "focus_min": round(vals["focus_min"], 2),
-            "neutral_min": round(vals["neutral_min"], 2),
-            "distracting_min": round(vals["distracting_min"], 2),
-        }
-        for h, vals in sorted(hourly_map.items())
-    ]
-
-    hb_meta = repo.last_heartbeat_meta.get(user_id)
-    if open_sess is not None:
-        seen_ago = round(max(0.0, (now_utc - open_sess["last_seen_dt"]).total_seconds()), 1)
-        lvl = int(open_sess["productivity_level"])
-        current_activity = {
-            "is_tracking": True,
-            "is_idle": False,
-            "idle_seconds": hb_meta["idle_seconds"] if hb_meta else 0.0,
-            "source": open_sess["source"],
-            "app_name": open_sess["app_name"],
-            "domain": open_sess["domain"],
-            "title": open_sess["title"],
-            "category": open_sess["category"],
-            "productivity_level": lvl,
-            "level_label": LEVEL_LABELS[lvl],
-            "streak_sec": round(float(open_sess["duration_sec"]), 1),
-            "last_seen_sec_ago": seen_ago,
-        }
-    elif hb_meta is not None and (now_utc - hb_meta["seen_at"]).total_seconds() < 30.0:
-        seen_ago = round(max(0.0, (now_utc - hb_meta["seen_at"]).total_seconds()), 1)
-        lvl = int(hb_meta["productivity_level"])
-        current_activity = {
-            "is_tracking": True,
-            "is_idle": bool(hb_meta["is_idle"]),
-            "idle_seconds": hb_meta["idle_seconds"],
-            "source": hb_meta["source"],
-            "app_name": hb_meta["app_name"],
-            "domain": hb_meta["domain"],
-            "title": hb_meta["title"],
-            "category": hb_meta["category"],
-            "productivity_level": lvl,
-            "level_label": LEVEL_LABELS[lvl],
-            "streak_sec": 0.0,
-            "last_seen_sec_ago": seen_ago,
-        }
-    else:
-        current_activity = {
-            "is_tracking": False,
-            "is_idle": False,
-            "idle_seconds": 0.0,
-            "source": "none",
-            "app_name": "",
-            "domain": "",
-            "title": "",
-            "category": "Neutral",
-            "productivity_level": 0,
-            "level_label": LEVEL_LABELS[0],
-            "streak_sec": 0.0,
-            "last_seen_sec_ago": None,
-        }
-
-    today_payload = {
-        "productivity_pulse": pulse_info["pulse_score"],
-        "pulse_band": pulse_info["pulse_band"],
-        "focus_score": fscore.total_score,
-        "focus_band": fscore.band_label,
-        "goal_pace_message": goal_pace_message,
-        "total_active_sec": pulse_info["total_active_sec"],
-        "focus_work_sec": pulse_info["focus_work_sec"],
-        "neutral_sec": pulse_info["neutral_sec"],
-        "distracting_sec": pulse_info["distracting_sec"],
-        "distraction_shifts_per_hour": d_shifts_hr,
-        "comm_shifts_per_hour": c_shifts_hr,
-        "focus_sessions_completed": focus_sessions_completed,
-        "five_level_breakdown": {
-            "level_plus_2_sec": pulse_info["level_plus_2_sec"],
-            "level_plus_1_sec": pulse_info["level_plus_1_sec"],
-            "level_0_sec": pulse_info["level_0_sec"],
-            "level_minus_1_sec": pulse_info["level_minus_1_sec"],
-            "level_minus_2_sec": pulse_info["level_minus_2_sec"],
-        },
-        "top_activities": top_activities,
-        "hourly_buckets": hourly_buckets,
-        "context_switches": switches,
-    }
-    ft_now = repo.get_focustime_state(user_id, now_utc)
-    live_nudge = _schedule_live_ai_suggestion(
-        user_id=user_id,
-        current_activity=current_activity,
-        today_summary=today_payload,
-        focustime=ft_now,
+    live_nudge = (
+        _schedule_live_ai_suggestion(
+            user_id=user_id,
+            current_activity=current_activity,
+            today_summary=today_payload,
+            focustime=ft_now,
+        )
+        if schedule_ai
+        else {}
     )
 
     return {
+        "user_id": user_id,
         "current_activity": current_activity,
         "today": today_payload,
         "focustime": ft_now,
         "live_ai_suggestion": live_nudge,
+        "ai_quota": repo.get_ai_quota_status(user_id),
         "permissions": {
-            "ax_trusted": repo.permissions_by_user.get(user_id, {}).get("ax_trusted"),
-            "automation_status": repo.permissions_by_user.get(user_id, {}).get("automation_status", "unknown"),
-            "pending_prompt": bool(repo.pending_permission_prompt.get(user_id, False)),
+            "ax_trusted": perms.get("ax_trusted"),
+            "automation_status": perms.get("automation_status", "unknown"),
+            "pending_prompt": pending_p,
         },
-        "rule_overrides": repo.rule_overrides.get(user_id, {}),
+        "rule_overrides": rules_copy,
     }
+
+
+@app.get("/api/v1/live/status")
+def get_live_rescuetime_status(
+    request: Request,
+    user_id: str = Query(default="local_user"),
+    goal_hours: float = Query(default=4.0, gt=0.0, le=16.0),
+) -> dict[str, Any]:
+    """Return Live Now activity, Productivity Pulse, Daily Review shift rates, FocusTime & AI quota."""
+    uid = resolve_effective_user_id(user_id, _auth_for(request))
+    repo.ensure_user_loaded(uid, persistence_store)
+    return _build_live_status_payload(user_id=uid, goal_hours=goal_hours)
 
 
 @app.post("/api/v1/ai/refresh-live-suggestion")
 def refresh_live_ai_suggestion(
     req: RefreshLiveSuggestionRequest,
+    request: Request,
     x_openai_api_key: str | None = Header(default=None),
 ) -> dict[str, Any]:
-    """Force an immediate synchronous refresh of `live_ai_suggestion` via OpenAI or rule coach."""
-    snapshot = get_live_rescuetime_status(user_id=req.user_id, goal_hours=req.goal_hours)
-    custom_key = x_openai_api_key.strip() if x_openai_api_key else None
-    coach = OpenAIStudyCoach(api_key=custom_key)
+    """Force an immediate synchronous refresh of `live_ai_suggestion` respecting per-user OpenAI quota."""
+    uid = resolve_effective_user_id(req.user_id, _auth_for(request))
+    repo.ensure_user_loaded(uid, persistence_store)
+
+    snapshot = _build_live_status_payload(user_id=uid, goal_hours=req.goal_hours, schedule_ai=False)
+    custom_key = (x_openai_api_key or "").strip() or None
+    custom_supplied = bool(custom_key)
+    quota_ok = repo.can_use_server_openai(uid, custom_key_supplied=custom_supplied)
+
+    if custom_supplied:
+        coach = OpenAIStudyCoach(api_key=custom_key)
+    elif quota_ok:
+        coach = OpenAIStudyCoach()
+    else:
+        coach = OpenAIStudyCoach(api_key="")
+
     fresh = coach.generate_live_nudge(
         current_activity=snapshot["current_activity"],
         today_summary=snapshot["today"],
         focustime=snapshot["focustime"],
         force_refresh=True,
     )
+    if coach.last_used_remote_call:
+        repo.record_server_openai_call(uid, custom_key_supplied=custom_supplied)
+        _flush_user_best_effort(uid)
+
     cur = snapshot["current_activity"]
     ctx_key = f"{cur.get('app_name', '')}|{cur.get('domain', '')}|{cur.get('productivity_level', 0)}"
-    repo.live_ai_suggestions[req.user_id] = {
+    repo.live_ai_suggestions[uid] = {
         **fresh,
         "context_key": ctx_key,
         "mono_ts": time.monotonic(),
     }
-    return {"status": "refreshed", "live_ai_suggestion": fresh}
+    return {
+        "status": "refreshed",
+        "quota_exceeded": bool(not quota_ok and not custom_supplied),
+        "ai_quota": repo.get_ai_quota_status(uid),
+        "live_ai_suggestion": fresh,
+    }
 
 
 @app.post("/api/v1/macos/request-permissions")
-def request_macos_permissions(req: MacOSPermissionTriggerRequest) -> dict[str, Any]:
-    """
-    Queue a one-shot permission request consumed by `LifeAnalytics.app` on its next 2s
-    heartbeat, and optionally open macOS System Settings -> Privacy & Security directly.
-    """
-    repo.pending_permission_prompt[req.user_id] = True
+def request_macos_permissions(req: MacOSPermissionTriggerRequest, request: Request) -> dict[str, Any]:
+    uid = resolve_effective_user_id(req.user_id, _auth_for(request))
+    repo.ensure_user_loaded(uid, persistence_store)
+    repo.pending_permission_prompt[uid] = True
     opened_settings = False
 
-    hb_meta = repo.last_heartbeat_meta.get(req.user_id)
+    hb_meta = repo.last_heartbeat_meta.get(uid)
     native_app_recent = bool(
         hb_meta
         and hb_meta.get("source") == "macos_native_app"
         and (datetime.now(timezone.utc) - hb_meta["seen_at"]).total_seconds() < 10.0
     )
 
-    # If LifeAnalytics.app is not actively polling yet and we are on macOS, open System Settings directly
     if req.open_settings_immediately and sys.platform == "darwin" and not native_app_recent:
         try:
             subprocess.Popen(
@@ -823,109 +1310,132 @@ def request_macos_permissions(req: MacOSPermissionTriggerRequest) -> dict[str, A
 
     return {
         "status": "queued",
-        "user_id": req.user_id,
+        "user_id": uid,
         "native_app_polling": native_app_recent,
         "opened_settings_fallback": opened_settings,
     }
 
 
 @app.post("/api/v1/focustime/start")
-def start_focustime(req: FocusTimeStartRequest) -> dict[str, Any]:
+def start_focustime(req: FocusTimeStartRequest, request: Request) -> dict[str, Any]:
+    uid = resolve_effective_user_id(req.user_id, _auth_for(request))
+    repo.ensure_user_loaded(uid, persistence_store)
     now_utc = datetime.now(timezone.utc)
     domains = [
         d.strip().lower().lstrip("www.")
         for d in (req.blocked_domains or DEFAULT_BLOCKED_DOMAINS)
         if d.strip()
     ]
-    prev_attempts = int(repo.focustime_by_user.get(req.user_id, {}).get("blocked_attempts", 0))
-    repo.focustime_by_user[req.user_id] = {
-        "is_active": True,
-        "target_minutes": req.target_minutes,
-        "block_level": req.block_level,
-        "blocked_attempts": prev_attempts,
-        "started_at": now_utc,
-        "ends_at": now_utc + timedelta(minutes=req.target_minutes),
-        "blocked_domains": domains,
-    }
-    return repo.get_focustime_state(req.user_id, now_utc)
+    with repo.lock_for_user(uid):
+        prev_attempts = int(repo.focustime_by_user.get(uid, {}).get("blocked_attempts", 0))
+        repo.focustime_by_user[uid] = {
+            "is_active": True,
+            "target_minutes": req.target_minutes,
+            "block_level": req.block_level,
+            "blocked_attempts": prev_attempts,
+            "started_at": now_utc,
+            "ends_at": now_utc + timedelta(minutes=req.target_minutes),
+            "blocked_domains": domains,
+        }
+        res = repo.get_focustime_state(uid, now_utc)
+    _flush_user_best_effort(uid)
+    return res
 
 
 @app.post("/api/v1/focustime/record-block")
-def record_focustime_block(req: FocusTimeRecordBlockRequest) -> dict[str, Any]:
-    """Increment blocked distraction attempts counter when native Shield intercepts a site/app."""
-    ft = repo.focustime_by_user.get(req.user_id)
-    if ft is not None:
-        ft["blocked_attempts"] = int(ft.get("blocked_attempts", 0)) + 1
+def record_focustime_block(req: FocusTimeRecordBlockRequest, request: Request) -> dict[str, Any]:
+    uid = resolve_effective_user_id(req.user_id, _auth_for(request))
+    repo.ensure_user_loaded(uid, persistence_store)
+    with repo.lock_for_user(uid):
+        ft = repo.focustime_by_user.get(uid)
+        if ft is not None:
+            ft["blocked_attempts"] = int(ft.get("blocked_attempts", 0)) + 1
+        state = repo.get_focustime_state(uid)
     return {
         "status": "recorded",
+        "user_id": uid,
         "blocked_target": sanitize_text(req.blocked_target),
-        "focustime": repo.get_focustime_state(req.user_id),
+        "focustime": state,
     }
 
 
 @app.post("/api/v1/focustime/blocklist")
-def add_custom_focustime_blocklist(req: FocusTimeBlocklistAddRequest) -> dict[str, Any]:
-    """Add any custom macOS app name (e.g. `Chess`, `Music`) or website domain to Hyper-Focus blocklist."""
+def add_custom_focustime_blocklist(req: FocusTimeBlocklistAddRequest, request: Request) -> dict[str, Any]:
+    uid = resolve_effective_user_id(req.user_id, _auth_for(request))
+    repo.ensure_user_loaded(uid, persistence_store)
     raw = sanitize_text(req.target_app_or_domain).strip()
     if not raw:
         raise HTTPException(status_code=400, detail="target_app_or_domain must not be empty")
 
-    if "." in raw and " " not in raw:
-        clean_dom = raw.lower().lstrip("www.")
-        doms = repo.custom_blocked_domains.setdefault(req.user_id, [])
-        if clean_dom not in doms:
-            doms.append(clean_dom)
-    else:
-        apps = repo.custom_blocked_apps.setdefault(req.user_id, [])
-        if raw not in apps:
-            apps.append(raw)
+    with repo.lock_for_user(uid):
+        if "." in raw and " " not in raw:
+            clean_dom = raw.lower().lstrip("www.")
+            doms = repo.custom_blocked_domains.setdefault(uid, [])
+            if clean_dom not in doms:
+                doms.append(clean_dom)
+        else:
+            apps = repo.custom_blocked_apps.setdefault(uid, [])
+            if raw not in apps:
+                apps.append(raw)
 
-    # Also rate it -2 Very Distracting in user rules so Pulse & Shield treat it consistently
-    user_rules = repo.rule_overrides.setdefault(req.user_id, {})
-    user_rules[raw.lower()] = {"productivity_level": -2, "category": "Entertainment"}
+        user_rules = repo.rule_overrides.setdefault(uid, {})
+        user_rules[raw.lower()] = {"productivity_level": -2, "category": "Entertainment"}
+        state = repo.get_focustime_state(uid)
 
+    _flush_user_best_effort(uid)
     return {
         "status": "added",
+        "user_id": uid,
         "target": raw,
-        "focustime": repo.get_focustime_state(req.user_id),
+        "focustime": state,
     }
 
 
 @app.post("/api/v1/focustime/stop")
-def stop_focustime(req: FocusTimeStopRequest) -> dict[str, Any]:
-    if req.user_id in repo.focustime_by_user:
-        repo.focustime_by_user[req.user_id]["is_active"] = False
-    return repo.get_focustime_state(req.user_id)
+def stop_focustime(req: FocusTimeStopRequest, request: Request) -> dict[str, Any]:
+    uid = resolve_effective_user_id(req.user_id, _auth_for(request))
+    repo.ensure_user_loaded(uid, persistence_store)
+    with repo.lock_for_user(uid):
+        if uid in repo.focustime_by_user:
+            repo.focustime_by_user[uid]["is_active"] = False
+        state = repo.get_focustime_state(uid)
+    _flush_user_best_effort(uid)
+    return state
 
 
 @app.post("/api/v1/rules/override")
-def set_rule_override(req: RuleOverrideRequest) -> dict[str, Any]:
+def set_rule_override(req: RuleOverrideRequest, request: Request) -> dict[str, Any]:
+    uid = resolve_effective_user_id(req.user_id, _auth_for(request))
+    repo.ensure_user_loaded(uid, persistence_store)
     pat = sanitize_text(req.pattern).lower().strip()
     if not pat:
         raise HTTPException(status_code=400, detail="pattern must not be empty")
 
-    user_rules = repo.rule_overrides.setdefault(req.user_id, {})
-    user_rules[pat] = {
-        "productivity_level": req.productivity_level,
-        "category": req.category,
-    }
+    with repo.lock_for_user(uid):
+        user_rules = repo.rule_overrides.setdefault(uid, {})
+        user_rules[pat] = {
+            "productivity_level": req.productivity_level,
+            "category": req.category,
+        }
 
-    for ev in repo.events_by_key.values():
-        if ev["user_id"] == req.user_id:
-            hay = f"{ev.get('app_name', '')} {ev.get('domain', '')} {ev.get('title', '')}".lower()
+        for ev in repo.events_by_key.values():
+            if ev["user_id"] == uid:
+                hay = f"{ev.get('app_name', '')} {ev.get('domain', '')} {ev.get('title', '')}".lower()
+                if pat in hay:
+                    ev["productivity_level"] = req.productivity_level
+                    ev["category"] = req.category
+
+        open_sess = repo.open_sessions.get(uid)
+        if open_sess:
+            hay = f"{open_sess['app_name']} {open_sess['domain']} {open_sess['title']}".lower()
             if pat in hay:
-                ev["productivity_level"] = req.productivity_level
-                ev["category"] = req.category
+                open_sess["productivity_level"] = req.productivity_level
+                open_sess["category"] = req.category
 
-    open_sess = repo.open_sessions.get(req.user_id)
-    if open_sess:
-        hay = f"{open_sess['app_name']} {open_sess['domain']} {open_sess['title']}".lower()
-        if pat in hay:
-            open_sess["productivity_level"] = req.productivity_level
-            open_sess["category"] = req.category
-
+    _flush_user_best_effort(uid)
     return {
         "status": "updated",
+        "user_id": uid,
         "pattern": pat,
         "productivity_level": req.productivity_level,
         "level_label": LEVEL_LABELS[req.productivity_level],
@@ -934,12 +1444,17 @@ def set_rule_override(req: RuleOverrideRequest) -> dict[str, Any]:
 
 
 @app.post("/api/v1/events/ingest", response_model=BatchEventIngestResponse)
-def ingest_web_events(batch: BatchEventIngestRequest) -> BatchEventIngestResponse:
+def ingest_web_events(batch: BatchEventIngestRequest, request: Request) -> BatchEventIngestResponse:
+    auth = _auth_for(request)
     accepted = 0
     duplicates = 0
     excluded = 0
+    touched_users: set[str] = set()
 
     for item in batch.events:
+        uid = resolve_effective_user_id(item.user_id, auth)
+        repo.ensure_user_loaded(uid, persistence_store)
+
         if is_excluded_web_source(item.title, item.url, item.app_name):
             excluded += 1
             continue
@@ -956,13 +1471,13 @@ def ingest_web_events(batch: BatchEventIngestRequest) -> BatchEventIngestRespons
                     app_name=item.app_name,
                     domain=item.domain,
                     title=clean_title,
-                    custom_overrides=repo.rule_overrides.get(item.user_id, {}),
+                    custom_overrides=repo.rule_overrides.get(uid, {}),
                 )["productivity_level"]
             )
 
         repo.events_by_key[item.idempotency_key] = {
             "idempotency_key": item.idempotency_key,
-            "user_id": item.user_id,
+            "user_id": uid,
             "source": item.source,
             "app_name": sanitize_text(item.app_name),
             "domain": sanitize_text(item.domain).lower(),
@@ -970,14 +1485,18 @@ def ingest_web_events(batch: BatchEventIngestRequest) -> BatchEventIngestRespons
             "category": item.category,
             "productivity_level": lvl,
             "url": sanitize_url(item.url),
-            "start_time": item.start_time.isoformat(),
-            "end_time": item.end_time.isoformat(),
+            "start_time": _ensure_utc(item.start_time).isoformat(),
+            "end_time": _ensure_utc(item.end_time).isoformat(),
             "duration_sec": item.duration_sec,
             "hidden_duration_sec": item.hidden_duration_sec,
             "tab_switches": item.tab_switches,
             "is_passive_reading": item.is_passive_reading,
         }
         accepted += 1
+        touched_users.add(uid)
+
+    for uid in touched_users:
+        _flush_user_best_effort(uid)
 
     return BatchEventIngestResponse(
         accepted=accepted,
@@ -987,46 +1506,80 @@ def ingest_web_events(batch: BatchEventIngestRequest) -> BatchEventIngestRespons
 
 
 @app.post("/api/v1/feedback")
-def submit_classification_feedback(payload: FeedbackRequest) -> dict[str, Any]:
+def submit_classification_feedback(payload: FeedbackRequest, request: Request) -> dict[str, Any]:
+    uid = resolve_effective_user_id(payload.user_id, _auth_for(request))
+    repo.ensure_user_loaded(uid, persistence_store)
     entry = {
-        "user_id": payload.user_id,
+        "user_id": uid,
         "pattern_text": sanitize_text(payload.pattern_text),
         "predicted_category": payload.predicted_category,
         "corrected_category": payload.corrected_category,
         "productivity_level": payload.productivity_level,
     }
-    repo.feedback.append(entry)
-    return {"status": "recorded", "feedback_count": len(repo.feedback)}
+    with repo.lock_for_user(uid):
+        repo.feedback.append(entry)
+        cnt = sum(1 for f in repo.feedback if f.get("user_id") == uid)
+    _flush_user_best_effort(uid)
+    return {"status": "recorded", "user_id": uid, "feedback_count": cnt}
 
 
 @app.post("/api/v1/goals")
-def upsert_user_goal(payload: UserGoalRequest) -> dict[str, Any]:
+def upsert_user_goal(payload: UserGoalRequest, request: Request) -> dict[str, Any]:
+    uid = resolve_effective_user_id(payload.user_id, _auth_for(request))
+    repo.ensure_user_loaded(uid, persistence_store)
     goal = {
-        "user_id": payload.user_id,
+        "user_id": uid,
         "title": sanitize_text(payload.title),
         "target_study_hours": payload.target_study_hours,
         "is_completed": payload.is_completed,
     }
-    repo.goals.append(goal)
+    with repo.lock_for_user(uid):
+        repo.goals.append(goal)
+    _flush_user_best_effort(uid)
     return {"status": "saved", "goal": goal}
 
 
 @app.get("/api/v1/goals")
-def list_user_goals(user_id: str = Query(default="local_user")) -> dict[str, Any]:
-    return {"user_id": user_id, "goals": [g for g in repo.goals if g["user_id"] == user_id]}
+def list_user_goals(request: Request, user_id: str = Query(default="local_user")) -> dict[str, Any]:
+    uid = resolve_effective_user_id(user_id, _auth_for(request))
+    repo.ensure_user_loaded(uid, persistence_store)
+    return {"user_id": uid, "goals": [g for g in repo.goals if g["user_id"] == uid]}
 
 
 @app.get("/api/v1/analytics/daily")
 def get_daily_analytics(
+    request: Request,
     user_id: str = Query(default="local_user"),
     target_date: str | None = Query(default=None, alias="date"),
 ) -> dict[str, Any]:
+    uid = resolve_effective_user_id(user_id, _auth_for(request))
+    repo.ensure_user_loaded(uid, persistence_store)
     day_str = target_date or date.today().isoformat()
-    user_events = [
-        ev
-        for ev in repo.events_by_key.values()
-        if ev["user_id"] == user_id and ev["start_time"].startswith(day_str)
-    ]
+
+    if persistence_store is not None:
+        try:
+            day_obj = date.fromisoformat(day_str)
+            day_start = datetime.combine(day_obj, datetime.min.time(), tzinfo=DEFAULT_TZ).astimezone(timezone.utc)
+            day_end = (datetime.combine(day_obj, datetime.min.time(), tzinfo=DEFAULT_TZ) + timedelta(days=1)).astimezone(timezone.utc)
+            user_events = persistence_store.fetch_user_events(
+                uid,
+                start_iso=(day_start - timedelta(days=1)).isoformat(),
+                end_iso=(day_end + timedelta(days=1)).isoformat(),
+            )
+            user_events = [e for e in user_events if str(e.get("start_time", "")).startswith(day_str)]
+        except Exception:  # noqa: BLE001
+            user_events = [
+                ev
+                for ev in repo.events_by_key.values()
+                if ev["user_id"] == uid and ev["start_time"].startswith(day_str)
+            ]
+    else:
+        user_events = [
+            ev
+            for ev in repo.events_by_key.values()
+            if ev["user_id"] == uid and ev["start_time"].startswith(day_str)
+        ]
+
     pulse = calculate_productivity_pulse(user_events)
     tab_switches = sum(int(e.get("tab_switches", 0)) for e in user_events)
     study_hours = pulse["focus_work_sec"] / 3600.0
@@ -1040,7 +1593,7 @@ def get_daily_analytics(
         tab_switches=tab_switches,
     )
     return {
-        "user_id": user_id,
+        "user_id": uid,
         "date": day_str,
         "event_count": len(user_events),
         "total_active_sec": pulse["total_active_sec"],
@@ -1055,8 +1608,12 @@ def get_daily_analytics(
 @app.post("/api/v1/ai/insights")
 def create_ai_study_insights(
     req: AIInsightsRequest,
+    request: Request,
     x_openai_api_key: str | None = Header(default=None),
 ) -> dict[str, Any]:
+    uid = resolve_effective_user_id(req.user_id, _auth_for(request))
+    repo.ensure_user_loaded(uid, persistence_store)
+
     score = calculate_focus_score(
         study_hours=req.study_hours,
         study_goal_hours=req.study_goal_hours,
@@ -1064,7 +1621,17 @@ def create_ai_study_insights(
         social_media_hours=req.social_media_hours,
         tab_switches=req.tab_switches,
     )
-    effective_key = (x_openai_api_key or os.getenv("OPENAI_API_KEY", "")).strip()
+    custom_key = (x_openai_api_key or "").strip()
+    custom_supplied = bool(custom_key)
+    quota_ok = repo.can_use_server_openai(uid, custom_key_supplied=custom_supplied)
+
+    if custom_supplied:
+        effective_key = custom_key
+    elif quota_ok:
+        effective_key = os.getenv("OPENAI_API_KEY", "").strip()
+    else:
+        effective_key = ""
+
     insight = generate_non_causal_insights(
         metrics_summary={
             "study_hours": req.study_hours,
@@ -1077,32 +1644,54 @@ def create_ai_study_insights(
         sessions=req.sessions,
         api_key=effective_key,
     )
-    return {"focus_score": score.to_dict(), "insight": insight}
+    used_remote = bool(insight.pop("used_remote_call", False))
+    if used_remote:
+        repo.record_server_openai_call(uid, custom_key_supplied=custom_supplied)
+        _flush_user_best_effort(uid)
+
+    return {
+        "focus_score": score.to_dict(),
+        "insight": insight,
+        "quota_exceeded": bool(not quota_ok and not custom_supplied),
+        "ai_quota": repo.get_ai_quota_status(uid),
+    }
 
 
 @app.get("/api/v1/privacy/export")
-def export_user_data(user_id: str = Query(...)) -> dict[str, Any]:
-    events = [e for e in repo.events_by_key.values() if e["user_id"] == user_id]
-    goals = [g for g in repo.goals if g["user_id"] == user_id]
-    feedback = [f for f in repo.feedback if f["user_id"] == user_id]
-    return {"user_id": user_id, "events": events, "goals": goals, "feedback": feedback}
+def export_user_data(request: Request, user_id: str = Query(default="local_user")) -> dict[str, Any]:
+    uid = resolve_effective_user_id(user_id, _auth_for(request))
+    repo.ensure_user_loaded(uid, persistence_store)
+    if persistence_store is not None:
+        try:
+            events = persistence_store.fetch_user_events(uid, limit=20000)
+        except Exception:  # noqa: BLE001
+            events = [e for e in repo.events_by_key.values() if e["user_id"] == uid]
+    else:
+        events = [e for e in repo.events_by_key.values() if e["user_id"] == uid]
+    goals = [g for g in repo.goals if g["user_id"] == uid]
+    feedback = [f for f in repo.feedback if f["user_id"] == uid]
+    return {"user_id": uid, "events": events, "goals": goals, "feedback": feedback}
 
 
 @app.post("/api/v1/privacy/erase-user-data")
-def erase_user_data(req: EraseUserDataRequest) -> dict[str, Any]:
+def erase_user_data(req: EraseUserDataRequest, request: Request) -> dict[str, Any]:
     if not req.confirm_erasure:
         raise HTTPException(status_code=400, detail="confirm_erasure must be True")
-    repo.open_sessions.pop(req.user_id, None)
-    repo.last_heartbeat_meta.pop(req.user_id, None)
-    repo.focustime_by_user.pop(req.user_id, None)
-    keys_to_remove = [k for k, v in repo.events_by_key.items() if v["user_id"] == req.user_id]
-    for k in keys_to_remove:
-        del repo.events_by_key[k]
-    repo.goals = [g for g in repo.goals if g["user_id"] != req.user_id]
-    repo.feedback = [f for f in repo.feedback if f["user_id"] != req.user_id]
-    if persistence_store is not None:
-        try:
-            persistence_store.flush(repo)
-        except Exception:  # noqa: BLE001 - erasure already succeeded in memory
-            logger.exception("Immediate persistence flush after erase_user_data failed")
-    return {"status": "erased", "user_id": req.user_id, "deleted_events": len(keys_to_remove)}
+    uid = resolve_effective_user_id(req.user_id, _auth_for(request))
+
+    with repo.lock_for_user(uid):
+        mem_removed = sum(1 for v in repo.events_by_key.values() if v["user_id"] == uid)
+        repo._evict_in_memory_user(uid)
+        for m in repo.device_tokens_by_hash.values():
+            if m["user_id"] == uid and not m.get("revoked_at"):
+                m["revoked_at"] = datetime.now(timezone.utc).isoformat()
+        device_token_cache.invalidate_user(uid)
+
+        db_removed = 0
+        if persistence_store is not None:
+            try:
+                db_removed = persistence_store.erase_user(uid)
+            except Exception:  # noqa: BLE001
+                logger.exception("Failed erasing user %s from Postgres", uid)
+
+    return {"status": "erased", "user_id": uid, "deleted_events": max(mem_removed, db_removed)}

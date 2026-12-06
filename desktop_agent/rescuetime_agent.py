@@ -264,8 +264,12 @@ def run_agent_loop(
     endpoint = f"{backend_url.rstrip('/')}/api/v1/live/heartbeat"
     queue: deque[dict[str, object]] = deque(maxlen=250)
     http = requests.Session()
-    if api_key.strip():
-        http.headers["X-API-Key"] = api_key.strip()
+    clean_key = api_key.strip()
+    if clean_key:
+        if clean_key.startswith("la_dev_") or clean_key.startswith("la_sess_"):
+            http.headers["Authorization"] = f"Bearer {clean_key}"
+        else:
+            http.headers["X-API-Key"] = clean_key
 
     while True:
         snap = collect_desktop_snapshot(enrich_browser=not once)
@@ -308,8 +312,8 @@ def main() -> None:
     )
     parser.add_argument(
         "--api-key",
-        default=os.getenv("LIFE_API_KEY", ""),
-        help="Cloud backend X-API-Key (or env LIFE_API_KEY)",
+        default=os.getenv("LIFE_DEVICE_TOKEN", "") or os.getenv("LIFE_API_KEY", ""),
+        help="Personal Device Token (la_dev_...) or X-API-Key (env LIFE_DEVICE_TOKEN / LIFE_API_KEY)",
     )
     parser.add_argument("--user", default="local_user", help="User identifier")
     parser.add_argument("--interval", type=float, default=2.0, help="Polling interval in seconds")

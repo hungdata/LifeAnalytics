@@ -115,7 +115,13 @@ function matchesFocusBlock(rawUrl, domain, ftState) {
 function apiHeaders(apiKey, withJson) {
   const h = {};
   if (withJson) h["Content-Type"] = "application/json";
-  if (apiKey) h["X-API-Key"] = apiKey;
+  if (apiKey) {
+    if (apiKey.startsWith("la_dev_") || apiKey.startsWith("la_sess_")) {
+      h["Authorization"] = `Bearer ${apiKey}`;
+    } else {
+      h["X-API-Key"] = apiKey;
+    }
+  }
   return h;
 }
 

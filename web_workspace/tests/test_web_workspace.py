@@ -157,3 +157,15 @@ def test_streamlit_css_injection_prevents_commonmark_html_block_split(monkeypatc
     # Guard against Streamlit Emotion h3 specificity overriding panel titles
     assert '.stApp [data-testid="stMarkdownContainer"] .dw-panel-title' in css_payload
     assert '.stApp [data-testid="stMarkdownContainer"] a.dw-sanctuary-cta' in css_payload
+
+
+def test_focus_room_supports_bearer_tokens_for_multi_user_isolation() -> None:
+    rendered = build_focus_room_html(
+        task_title="Multi-User Test",
+        category="Coding",
+        target_minutes=25,
+        backend_url="https://lifeanalytics-api.onrender.com",
+        api_key="la_sess_test_token",
+    )
+    assert "Authorization" in rendered
+    assert "la_sess_" in rendered

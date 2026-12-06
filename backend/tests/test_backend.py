@@ -469,3 +469,156 @@ def test_load_local_env_files_prefers_env_local_over_dotenv_without_clobbering_e
     assert os.environ["LA_ENV_A"] == "from-env-local"
     assert os.environ["LA_ENV_B"] == "from-dotenv"
     assert os.environ["LA_ENV_C"] == "from-process"
+
+
+def test_multi_user_google_session_device_token_and_cross_user_isolation(monkeypatch) -> None:
+    repo.reset()
+    monkeypatch.setenv("LIFE_API_KEY", "bff-admin-secret")
+    admin_hdr = {"X-API-Key": "bff-admin-secret"}
+
+    # 1. Exchange two distinct Google identities -> distinct isolated user_ids & session tokens
+    s_alice = client.post(
+        "/api/v1/auth/session",
+        headers=admin_hdr,
+        json={"provider": "google", "subject": "sub_alice_1", "email": "alice@example.com", "display_name": "Alice"},
+    )
+    assert s_alice.status_code == 200
+    alice = s_alice.json()
+    alice_hdr = {"Authorization": f"Bearer {alice['session_token']}"}
+
+    s_bob = client.post(
+        "/api/v1/auth/session",
+        headers=admin_hdr,
+        json={"provider": "google", "subject": "sub_bob_2", "email": "bob@example.com", "display_name": "Bob"},
+    )
+    assert s_bob.status_code == 200
+    bob = s_bob.json()
+    bob_hdr = {"Authorization": f"Bearer {bob['session_token']}"}
+    assert alice["user_id"] != bob["user_id"]
+
+    # Scoped session token cannot mint another user's session via /auth/session
+    assert (
+        client.post(
+            "/api/v1/auth/session",
+            headers=alice_hdr,
+            json={"provider": "google", "subject": "sub_bob_2", "email": "bob@example.com"},
+        ).status_code
+        == 403
+    )
+
+    # 2. Alice creates a Device Token (la_dev_...) and uses it for heartbeat
+    dt_resp = client.post(
+        "/api/v1/auth/device-tokens",
+        headers=alice_hdr,
+        json={"device_name": "Alice MacBook"},
+    )
+    assert dt_resp.status_code == 200
+    dev_token = dt_resp.json()["token"]
+    dev_id = dt_resp.json()["token_id"]
+    assert dev_token.startswith("la_dev_")
+
+    # Even if client sends default user_id="local_user", token scopes strictly to Alice's user_id
+    hb_alice = client.post(
+        "/api/v1/live/heartbeat",
+        headers={"Authorization": f"Bearer {dev_token}"},
+        json={
+            "user_id": "local_user",
+            "source": "macos_native_app",
+            "app_name": "Visual Studio Code",
+            "window_title": "alice_secret.py",
+            "idle_seconds": 0.0,
+        },
+    )
+    assert hb_alice.status_code == 200
+    assert hb_alice.json()["user_id"] == alice["user_id"]
+
+    # 3. Cross-user isolation: Alice cannot read Bob's status or forge Bob's user_id
+    assert client.get(f"/api/v1/live/status?user_id={bob['user_id']}", headers=alice_hdr).status_code == 403
+    assert client.get("/api/v1/live/status", headers=bob_hdr).json()["today"]["total_active_sec"] == 0.0
+    assert client.get("/api/v1/live/status", headers=alice_hdr).json()["today"]["total_active_sec"] > 0.0
+
+    # 4. Revoking Alice's Device Token immediately rejects further calls (401)
+    assert client.delete(f"/api/v1/auth/device-tokens/{dev_id}", headers=alice_hdr).status_code == 200
+    assert (
+        client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {dev_token}"}).status_code
+        == 401
+    )
+
+
+def test_openai_daily_quota_per_user_and_custom_key_bypass(monkeypatch) -> None:
+    repo.reset()
+    monkeypatch.setenv("LIFE_API_KEY", "bff-admin-secret")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-shared-server-test")
+    monkeypatch.setenv("OPENAI_DAILY_LIMIT_PER_USER", "1")
+    admin_hdr = {"X-API-Key": "bff-admin-secret"}
+
+    alice = client.post(
+        "/api/v1/auth/session",
+        headers=admin_hdr,
+        json={"provider": "google", "subject": "quota_alice", "email": "qa@example.com"},
+    ).json()
+    bob = client.post(
+        "/api/v1/auth/session",
+        headers=admin_hdr,
+        json={"provider": "google", "subject": "quota_bob", "email": "qb@example.com"},
+    ).json()
+    alice_hdr = {"Authorization": f"Bearer {alice['session_token']}"}
+    bob_hdr = {"Authorization": f"Bearer {bob['session_token']}"}
+
+    # Mock remote OpenAI HTTP POST so test runs offline and deterministic
+    import requests as req_mod
+    from ml_engine.openai_service import OpenAIStudyCoach
+
+    OpenAIStudyCoach._shared_cache.clear()
+    calls: list[str] = []
+
+    class FakeResp:
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict:
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "content": '{"headline":"Tập trung tốt","suggestion":"Tiếp tục 20p.","recommended_action":"keep_going"}'
+                        }
+                    }
+                ]
+            }
+
+    def fake_post(url, headers=None, json=None, timeout=None):  # noqa: A002
+        calls.append(headers.get("Authorization", ""))
+        return FakeResp()
+
+    monkeypatch.setattr(req_mod, "post", fake_post)
+
+    # 1st call for Alice uses shared key -> consumes 1/1 quota
+    r1 = client.post("/api/v1/ai/refresh-live-suggestion", headers=alice_hdr, json={"goal_hours": 4.0})
+    assert r1.status_code == 200
+    assert r1.json()["quota_exceeded"] is False
+    assert r1.json()["ai_quota"]["remaining"] == 0
+    assert len(calls) == 1
+
+    # 2nd call for Alice without own key -> quota exceeded, falls back without calling OpenAI
+    r2 = client.post("/api/v1/ai/refresh-live-suggestion", headers=alice_hdr, json={"goal_hours": 4.0})
+    assert r2.status_code == 200
+    assert r2.json()["quota_exceeded"] is True
+    assert r2.json()["live_ai_suggestion"]["provider"] == "rule_fallback"
+    assert len(calls) == 1
+
+    # Alice bringing her own X-OpenAI-Api-Key bypasses shared quota
+    r3 = client.post(
+        "/api/v1/ai/refresh-live-suggestion",
+        headers={**alice_hdr, "X-OpenAI-Api-Key": "sk-alice-own-key"},
+        json={"goal_hours": 4.0},
+    )
+    assert r3.status_code == 200
+    assert r3.json()["quota_exceeded"] is False
+    assert calls[-1] == "Bearer sk-alice-own-key"
+
+    # Bob still has his own independent 1/1 quota
+    rb = client.post("/api/v1/ai/refresh-live-suggestion", headers=bob_hdr, json={"goal_hours": 4.0})
+    assert rb.status_code == 200
+    assert rb.json()["quota_exceeded"] is False
+    assert rb.json()["ai_quota"]["remaining"] == 0
