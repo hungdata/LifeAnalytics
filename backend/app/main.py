@@ -32,7 +32,7 @@ from fastapi import FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse
 
-from backend.app.persistence import build_store_from_env
+from backend.app.persistence import build_store_from_env, load_local_env_files
 from backend.app.privacy import is_excluded_web_source, sanitize_text, sanitize_url
 from backend.app.schemas import (
     AIInsightsRequest,
@@ -60,6 +60,10 @@ from ml_engine.openai_service import (
 )
 from ml_engine.scoring.focus_score import calculate_focus_score, calculate_productivity_pulse
 from web_workspace.focus_room import build_deepwork_portal_html
+
+# Load `.env.local` (Neon `neon env pull`) then `.env` when running outside pytest.
+if "pytest" not in sys.modules:
+    load_local_env_files()
 
 DEFAULT_TZ = ZoneInfo(os.getenv("TIMEZONE", "Asia/Ho_Chi_Minh"))
 
@@ -328,6 +332,7 @@ def health_check() -> dict[str, Any]:
         "edition": "rescuetime-ai-v6-proactive",
         "openai_server_key_configured": OpenAIStudyCoach().is_configured,
         "persistence": "postgres" if persistence_store is not None else "memory",
+        "persistence_direct_migrations": bool(persistence_store and persistence_store.has_separate_unpooled),
         "api_key_required": bool(os.getenv("LIFE_API_KEY", "").strip()),
     }
 

@@ -309,14 +309,18 @@ def test_postgres_snapshot_store_flush_and_load_roundtrip(monkeypatch) -> None:
     from backend.app.main import RescueTimeStateRepository
     from backend.app.persistence import PostgresSnapshotStore, build_store_from_env
 
-    # 1. Env parsing & postgres:// normalization
+    # 1. Env parsing, postgres:// normalization, and pooled vs unpooled resolution
     monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.delenv("DATABASE_URL_UNPOOLED", raising=False)
     assert build_store_from_env() is None
-    monkeypatch.setenv("DATABASE_URL", "postgres://user:pass@ep-cool.neon.tech/neondb?sslmode=require")
+    monkeypatch.setenv("DATABASE_URL", "postgres://user:pass@ep-cool-pooler.neon.tech/neondb?sslmode=require")
+    monkeypatch.setenv("DATABASE_URL_UNPOOLED", "postgres://user:pass@ep-cool.neon.tech/neondb?sslmode=require")
     monkeypatch.delenv("LIFE_DISABLE_PERSISTENCE", raising=False)
     store = build_store_from_env()
     assert store is not None
     assert store.dsn.startswith("postgresql://")
+    assert store.unpooled_dsn.startswith("postgresql://")
+    assert store.has_separate_unpooled is True
     monkeypatch.setenv("LIFE_DISABLE_PERSISTENCE", "1")
     assert build_store_from_env() is None
 
@@ -373,8 +377,14 @@ def test_postgres_snapshot_store_flush_and_load_roundtrip(monkeypatch) -> None:
         for idem, _uid, _st, payload_json in rows:
             events_table[idem] = dict(payload_json.adapted)
 
+    connected_dsns: list[str] = []
+
+    def fake_connect(dsn: str, **_kw) -> FakeConn:
+        connected_dsns.append(dsn)
+        return FakeConn()
+
     fake_psycopg2 = types.ModuleType("psycopg2")
-    fake_psycopg2.connect = lambda *_a, **_kw: FakeConn()
+    fake_psycopg2.connect = fake_connect
     fake_extras = types.ModuleType("psycopg2.extras")
     fake_extras.Json = FakeJson
     fake_extras.execute_values = fake_execute_values
@@ -408,8 +418,9 @@ def test_postgres_snapshot_store_flush_and_load_roundtrip(monkeypatch) -> None:
     }
     src_repo.goals.append({"user_id": "u1", "title": "Deep Work", "target_study_hours": 4.0, "is_completed": False})
 
-    writer = PostgresSnapshotStore("postgresql://fake")
+    writer = PostgresSnapshotStore("postgresql://pooled-ep", unpooled_dsn="postgresql://direct-ep")
     assert writer.flush(src_repo) == {"upserted": 1, "deleted": 0, "state": 1}
+    assert connected_dsns[-1] == "postgresql://pooled-ep"
     assert writer.flush(src_repo) == {"upserted": 0, "deleted": 0, "state": 0}
 
     # Update + delete flow
@@ -431,9 +442,30 @@ def test_postgres_snapshot_store_flush_and_load_roundtrip(monkeypatch) -> None:
     writer.flush(src_repo)
 
     restored_repo = RescueTimeStateRepository()
-    loader = PostgresSnapshotStore("postgresql://fake")
+    loader = PostgresSnapshotStore("postgresql://pooled-ep", unpooled_dsn="postgresql://direct-ep")
+    connected_dsns.clear()
     assert loader.load_into(restored_repo) == 1
+    assert connected_dsns == ["postgresql://direct-ep", "postgresql://pooled-ep"]
     assert restored_repo.events_by_key["k1"]["duration_sec"] == 90.0
     assert restored_repo.open_sessions["u1"]["sig"] == ("code", "", "app.py")
     assert restored_repo.open_sessions["u1"]["start_dt"] == now
     assert len(restored_repo.goals) == 1
+
+
+def test_load_local_env_files_prefers_env_local_over_dotenv_without_clobbering_env(tmp_path: Path, monkeypatch) -> None:
+    from backend.app.persistence import load_local_env_files
+
+    monkeypatch.delenv("LA_ENV_A", raising=False)
+    monkeypatch.delenv("LA_ENV_B", raising=False)
+    monkeypatch.setenv("LA_ENV_C", "from-process")
+
+    (tmp_path / ".env").write_text('LA_ENV_A="from-dotenv"\nLA_ENV_B="from-dotenv"\nLA_ENV_C="stale"\n', encoding="utf-8")
+    (tmp_path / ".env.local").write_text('LA_ENV_A="from-env-local"\n', encoding="utf-8")
+
+    loaded = load_local_env_files(repo_root=tmp_path)
+    assert loaded == [".env.local", ".env"]
+    import os
+
+    assert os.environ["LA_ENV_A"] == "from-env-local"
+    assert os.environ["LA_ENV_B"] == "from-dotenv"
+    assert os.environ["LA_ENV_C"] == "from-process"

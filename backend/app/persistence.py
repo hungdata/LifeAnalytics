@@ -1,19 +1,19 @@
 """
-Durable snapshot persistence for the in-memory `RescueTimeStateRepository`.
+Durable snapshot persistence for the in-memory `RescueTimeStateRepository` on Lakebase / Neon Postgres.
 
-Why: free cloud hosts (Render Free, Koyeb, HF Spaces) restart / sleep the process, which
-wipes RAM. When `DATABASE_URL` is set (Neon / Supabase / Render Postgres), this module:
-
-- loads every finalized event + small state blob on startup,
-- flushes only *changed* events and the state blob every `PERSIST_INTERVAL_SEC` seconds
-  in a background thread (heartbeats arrive every 2s, so we never write per-request),
-- flushes once more on graceful shutdown (SIGTERM when the host puts the app to sleep).
-
-Without `DATABASE_URL` everything stays purely in-memory (local dev & tests unchanged).
+Design aligned with Neon Postgres best practices:
+- Loads `.env.local` then `.env` for local runs without overriding explicit process env vars.
+- Uses pooled `DATABASE_URL` (`-pooler` / PgBouncer) for application runtime reads & delta flushes.
+- Uses direct `DATABASE_URL_UNPOOLED` (non-pooled) for DDL / schema migrations (`ensure_schema`,
+  `apply_sql_schema`), avoiding PgBouncer transaction-pooling pitfalls.
+- Uses short-lived connections + idle no-op skips so Neon compute can cleanly scale to zero when idle
+  and resumes without stale pooled socket errors.
+- Selects only required columns (`idempotency_key`, `payload`) to minimize database egress.
 """
 
 from __future__ import annotations
 
+import argparse
 import json
 import logging
 import os
@@ -21,9 +21,13 @@ import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 logger = logging.getLogger("lifeanalytics.persistence")
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_CORE_SCHEMA_PATH = REPO_ROOT / "backend" / "sql" / "schema.sql"
 
 # Small per-user state persisted as a single JSON blob (events are stored row-per-event).
 STATE_FIELDS: tuple[str, ...] = (
@@ -54,6 +58,52 @@ CREATE TABLE IF NOT EXISTS la_state (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 """
+
+
+def _strip_wrapping_quotes(val: str) -> str:
+    if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
+        return val[1:-1]
+    return val
+
+
+def load_local_env_files(repo_root: Path | None = None) -> list[str]:
+    """
+    Load `.env.local` then `.env` into `os.environ` without overwriting existing non-empty vars.
+
+    `.env.local` takes precedence over `.env` so `neon deploy` / `neon env pull --file .env.local`
+    connection strings (`DATABASE_URL`, `DATABASE_URL_UNPOOLED`) are picked up automatically locally,
+    while explicit process env vars (Render, Docker, CI) always win.
+    """
+    root = repo_root or REPO_ROOT
+    loaded: list[str] = []
+    for filename in (".env.local", ".env"):
+        path = root / filename
+        if not path.is_file():
+            continue
+        try:
+            lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()
+        except OSError:
+            continue
+        for raw_line in lines:
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            if line.startswith("export "):
+                line = line[len("export "):].lstrip()
+            key, val = line.split("=", 1)
+            key = key.strip()
+            val = _strip_wrapping_quotes(val.strip())
+            if key and not os.getenv(key):
+                os.environ[key] = val
+        loaded.append(filename)
+    return loaded
+
+
+def _normalize_pg_dsn(raw: str) -> str:
+    dsn = _strip_wrapping_quotes(raw.strip())
+    if dsn.startswith("postgres://"):
+        return "postgresql://" + dsn[len("postgres://"):]
+    return dsn
 
 
 def _encode(obj: Any) -> Any:
@@ -110,10 +160,12 @@ def _snapshot_state_json(repo: Any) -> str:
 
 
 class PostgresSnapshotStore:
-    """Incremental snapshot writer for `RescueTimeStateRepository` backed by PostgreSQL."""
+    """Incremental snapshot writer for `RescueTimeStateRepository` backed by Neon/PostgreSQL."""
 
-    def __init__(self, dsn: str, interval_sec: float = 10.0) -> None:
-        self.dsn = dsn
+    def __init__(self, dsn: str, unpooled_dsn: str | None = None, interval_sec: float = 10.0) -> None:
+        self.dsn = _normalize_pg_dsn(dsn)
+        clean_unpooled = _normalize_pg_dsn(unpooled_dsn) if unpooled_dsn else ""
+        self.unpooled_dsn = clean_unpooled or self.dsn
         self.interval_sec = max(2.0, float(interval_sec))
         self._saved_events: dict[str, tuple[Any, ...]] = {}
         self._saved_state_json: str | None = None
@@ -121,13 +173,18 @@ class PostgresSnapshotStore:
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
+    @property
+    def has_separate_unpooled(self) -> bool:
+        return bool(self.unpooled_dsn and self.unpooled_dsn != self.dsn)
+
     # ------------------------------------------------------------------ connection
     @contextmanager
-    def _connect(self) -> Iterator[Any]:
-        """Open a short-lived connection, commit on success, rollback on error, always close."""
+    def _connect(self, *, direct: bool = False) -> Iterator[Any]:
+        """Open a short-lived connection (pooled for queries, direct for DDL), commit/close safely."""
         import psycopg2
 
-        conn = psycopg2.connect(self.dsn, connect_timeout=10)
+        target_dsn = self.unpooled_dsn if direct else self.dsn
+        conn = psycopg2.connect(target_dsn, connect_timeout=10)
         try:
             with conn:  # transaction scope (commit / rollback)
                 yield conn
@@ -135,13 +192,23 @@ class PostgresSnapshotStore:
             conn.close()
 
     def ensure_schema(self) -> None:
-        with self._connect() as conn, conn.cursor() as cur:
+        """Create snapshot tables using the direct (unpooled) connection per Neon best practices."""
+        with self._connect(direct=True) as conn, conn.cursor() as cur:
             cur.execute(SCHEMA_SQL)
+
+    def apply_sql_schema(self, schema_path: Path | None = None) -> None:
+        """Apply both snapshot tables and the core 12-table DDL over the direct (unpooled) URL."""
+        self.ensure_schema()
+        path = schema_path or DEFAULT_CORE_SCHEMA_PATH
+        if path.is_file():
+            sql_text = path.read_text(encoding="utf-8")
+            with self._connect(direct=True) as conn, conn.cursor() as cur:
+                cur.execute(sql_text)
 
     # ------------------------------------------------------------------ load
     def load_into(self, repo: Any) -> int:
         self.ensure_schema()
-        with self._connect() as conn, conn.cursor() as cur:
+        with self._connect(direct=False) as conn, conn.cursor() as cur:
             cur.execute("SELECT idempotency_key, payload FROM la_events")
             rows = cur.fetchall()
             cur.execute("SELECT payload FROM la_state WHERE state_key = 'repo'")
@@ -182,7 +249,7 @@ class PostgresSnapshotStore:
             if not upserts and not deletes and not state_changed:
                 return {"upserted": 0, "deleted": 0, "state": 0}
 
-            with self._connect() as conn, conn.cursor() as cur:
+            with self._connect(direct=False) as conn, conn.cursor() as cur:
                 if upserts:
                     execute_values(
                         cur,
@@ -232,9 +299,28 @@ class PostgresSnapshotStore:
 
 
 def build_store_from_env() -> PostgresSnapshotStore | None:
-    dsn = os.getenv("DATABASE_URL", "").strip()
-    if not dsn or os.getenv("LIFE_DISABLE_PERSISTENCE", "").strip() == "1":
+    if os.getenv("LIFE_DISABLE_PERSISTENCE", "").strip() == "1":
         return None
-    if dsn.startswith("postgres://"):
-        dsn = "postgresql://" + dsn[len("postgres://"):]
-    return PostgresSnapshotStore(dsn, interval_sec=float(os.getenv("PERSIST_INTERVAL_SEC", "10")))
+    pooled = os.getenv("DATABASE_URL", "").strip()
+    unpooled = os.getenv("DATABASE_URL_UNPOOLED", "").strip()
+    dsn = pooled or unpooled
+    if not dsn:
+        return None
+    return PostgresSnapshotStore(
+        dsn=dsn,
+        unpooled_dsn=unpooled or dsn,
+        interval_sec=float(os.getenv("PERSIST_INTERVAL_SEC", "10")),
+    )
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="LifeAnalytics Neon/PostgreSQL Persistence & Schema Helper")
+    parser.add_argument("--migrate", action="store_true", help="Apply snapshot and core SQL schemas via direct DSN")
+    args = parser.parse_args()
+    load_local_env_files()
+    store = build_store_from_env()
+    if store is None:
+        raise SystemExit("DATABASE_URL is not configured (or persistence disabled).")
+    if args.migrate:
+        store.apply_sql_schema()
+        print("Applied snapshot and core SQL schemas successfully.")
