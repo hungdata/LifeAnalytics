@@ -2,9 +2,16 @@
 
 from __future__ import annotations
 
+import json
+import re
+import shutil
+import subprocess
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
+
+from web_workspace import jitai
 
 from web_workspace.focus_room import (
     build_deepwork_portal_html,
@@ -21,7 +28,7 @@ def test_focus_room_html_embeds_page_visibility_and_blur_hooks() -> None:
         backend_url="http://localhost:8000",
     )
     assert "visibilitychange" in rendered
-    assert "window.addEventListener('blur'" in rendered
+    assert "document.hasFocus()" in rendered
     assert "window.addEventListener('focus'" in rendered
     assert "45:00" in rendered
     assert "Thiết kế CSDL Cloud PostgreSQL" in rendered
@@ -259,3 +266,225 @@ def test_fetch_live_status_preserves_4s_default_timeout(monkeypatch: pytest.Monk
     res = st_app.fetch_live_status("http://127.0.0.1:8000", 4.0)
     assert res == {"status": "ok"}
     assert seen_timeouts == [4.0]
+
+
+# ---------------------------------------------------------------- GĐ 4: attention inference
+_NODE_HARNESS = r"""
+const vm = require('vm');
+const els = {};
+const mkEl = () => ({ textContent: '', style: {}, hidden: true, checked: false,
+  classList: { toggle() {} }, getBoundingClientRect: () => ({ height: 200 }) });
+const docL = {}, winL = {};
+let nowMs = 1e12, focused = true, tick = null;
+Date.now = () => nowMs;
+globalThis.document = { hidden: false, body: {}, hasFocus: () => focused,
+  getElementById: (id) => els[id] || (els[id] = mkEl()),
+  querySelector: () => mkEl(),
+  addEventListener: (ev, fn) => { docL[ev] = fn; } };
+globalThis.window = { document, addEventListener: (ev, fn) => { winL[ev] = fn; },
+  postMessage() {} };
+window.top = window; window.parent = window;
+globalThis.fetch = async () => ({ ok: true });
+globalThis.setInterval = (fn) => { tick = fn; };
+globalThis.setTimeout = () => {};
+vm.runInThisContext(require('fs').readFileSync(process.argv[2], 'utf8'));
+
+function advance(seconds, withInput) {
+  for (let i = 0; i < seconds; i++) {
+    nowMs += 1000;
+    if (withInput) docL.pointermove();
+    tick();
+  }
+}
+const snap = () => vm.runInThisContext('({ activeSec, idleSec, blurSec, interruptions, bestStreakSec })');
+const out = {};
+startSession();
+advance(30, true);                 // working with input
+out.working = snap();
+focused = false; advance(20, true); // other window in front (split screen)
+out.blurred = snap();
+focused = true; winL.focus();
+advance(70, false);                // tab left open, nobody there
+out.idle = snap();
+els.passiveToggle.checked = true; docL.pointermove();
+advance(300, false);               // passive reading until the confirmation shows
+out.confirmShown = els.confirmBar.hidden === false;
+markInput();                       // "still reading"
+advance(1, false);
+out.confirmed = snap();
+advance(330, false);               // confirmation ignored
+out.unanswered = snap();
+console.log(JSON.stringify(out));
+"""
+
+
+def test_focus_room_counts_only_attended_time(tmp_path: Path) -> None:
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is required to execute the Focus Room script")
+    rendered = build_focus_room_html(task_title="Đọc giáo trình", target_minutes=60)
+    script = re.search(r"<script>(.*)</script>", rendered, re.S).group(1)
+    (tmp_path / "room.js").write_text(script, encoding="utf-8")
+    (tmp_path / "harness.js").write_text(_NODE_HARNESS, encoding="utf-8")
+    proc = subprocess.run(
+        [node, str(tmp_path / "harness.js"), str(tmp_path / "room.js")],
+        capture_output=True, text=True, encoding="utf-8", timeout=30, check=True,
+    )
+    out = json.loads(proc.stdout)
+
+    assert out["working"]["activeSec"] == 30
+    # Window lost focus while the tab stayed visible: the clock must stop (old code kept counting).
+    assert out["blurred"]["activeSec"] == 30
+    assert out["blurred"]["blurSec"] == 20
+    # 70s without input: nothing of that stretch is credited as focus.
+    assert out["idle"]["activeSec"] == 30
+    assert out["idle"]["idleSec"] == 70
+    assert out["idle"]["interruptions"] == 2
+    assert out["idle"]["bestStreakSec"] == 30
+    # Passive Reading: counted without input, then a confirmation is requested.
+    assert out["confirmShown"] is True
+    assert out["confirmed"]["activeSec"] == 30 + 301
+    # Ignored confirmation: every second since the last confirmation is reclassified as idle.
+    assert out["unanswered"]["activeSec"] == 30 + 300
+    assert out["unanswered"]["idleSec"] == 70 + 331
+
+
+def test_focus_room_sends_real_user_block_level_and_mode() -> None:
+    rendered = build_focus_room_html(
+        task_title="Học nhóm", user_id="viet_01", block_level=2, intervention_mode="jitai"
+    )
+    assert "user_id: 'local_user'" not in rendered
+    assert 'const userId = "viet_01";' in rendered
+    assert "const blockLevel = 2;" in rendered
+    assert 'const interventionMode = "jitai";' in rendered
+
+    norm = validate_focus_session_payload(
+        {
+            "task_title": "Học nhóm",
+            "active_duration_sec": 600,
+            "hidden_duration_sec": 100,
+            "idle_duration_sec": 60,
+            "blur_duration_sec": 40,
+            "interruptions": 3,
+        }
+    )
+    assert norm["attention_ratio"] == 0.75
+    assert norm["interruptions"] == 3
+    with pytest.raises(ValueError):
+        validate_focus_session_payload({"task_title": "Bad", "idle_duration_sec": -1})
+
+
+# ---------------------------------------------------------------- GĐ 4: JITAI friction policy
+def test_jitai_friction_escalates_then_falls_back_to_hard_block() -> None:
+    assert jitai.choose_friction("hard", 0)["tier"] == "hard"
+    assert jitai.choose_friction("jitai", 0) == {"tier": "soft", "countdown_sec": 10, "passes_left": 2}
+    assert jitai.choose_friction("jitai", 1)["countdown_sec"] == 20
+    assert jitai.choose_friction("jitai", jitai.MAX_PASSES_PER_SESSION)["tier"] == "hard"
+
+    now = datetime(2026, 12, 6, 12, 0, tzinfo=timezone.utc)
+    ft = {"is_active": True, "intervention_mode": "jitai"}
+    with pytest.raises(ValueError):
+        jitai.grant_pass(ft, "facebook.com", "hi", now)
+    jitai.grant_pass(ft, "www.Facebook.com", "xem tin nhắn nhóm", now)
+    assert jitai.has_pass(ft, "m.facebook.com", now + timedelta(seconds=119))
+    assert not jitai.has_pass(ft, "facebook.com", now + timedelta(seconds=121))
+    assert not jitai.has_pass(ft, "notfacebook.com", now)
+    jitai.grant_pass(ft, "zalo.me", "hỏi bạn đề bài", now)
+    with pytest.raises(ValueError):
+        jitai.grant_pass(ft, "tiktok.com", "một lý do nữa", now)
+
+    assert "phút nữa" in jitai.nudge_message("facebook.com", 240, 1)
+    assert "lần thứ 3" in jitai.nudge_message("facebook.com", 1200, 3)
+
+
+def test_jitai_outcomes_compare_hard_and_soft_blocks() -> None:
+    now = datetime(2026, 12, 6, 12, 0, tzinfo=timezone.utc)
+    sec = lambda n: now + timedelta(seconds=n)  # noqa: E731
+
+    hard = {"is_active": True, "intervention_mode": "hard"}
+    jitai.record_block(hard, "facebook.com", sec(0))
+    jitai.record_block(hard, "facebook.com", sec(2))  # same visit, next heartbeat
+    jitai.record_stop(hard, sec(20))  # gave up and switched the shield off
+
+    soft = {"is_active": True, "intervention_mode": "jitai", "interventions": hard["interventions"]}
+    jitai.record_block(soft, "facebook.com", sec(100))
+    jitai.record_productive(soft, sec(110))  # went back to work
+    jitai.record_productive(soft, sec(112))  # counted once per block
+    jitai.record_block(soft, "tiktok.com", sec(200))
+    jitai.grant_pass(soft, "tiktok.com", "xem clip thầy gửi", sec(215))
+    jitai.record_block(soft, "facebook.com", sec(400))
+    jitai.record_productive(soft, sec(400 + jitai.OUTCOME_WINDOW_SEC + 1))  # too late to attribute
+
+    summary = jitai.summarize_outcomes(soft["interventions"])
+    assert summary["hard"] == {
+        "blocked": 1, "returned": 0, "pass": 0, "shield_off": 1,
+        "returned_rate": 0.0, "pass_rate": 0.0, "shield_off_rate": 1.0,
+    }
+    assert summary["jitai"]["blocked"] == 3
+    assert summary["jitai"]["returned"] == 1
+    assert summary["jitai"]["pass"] == 1
+    assert summary["jitai"]["shield_off"] == 0
+    assert summary["jitai"]["returned_rate"] == 0.333
+
+
+def test_exception_pass_api_unblocks_one_domain_for_two_minutes() -> None:
+    from fastapi.testclient import TestClient
+
+    from backend.app.main import app, repo
+
+    repo.reset()
+    client = TestClient(app)
+    uid = "jitai_tester"
+    t0 = datetime.now(timezone.utc)
+
+    def heartbeat(domain: str, title: str, offset_sec: float, app_name: str = "Google Chrome") -> dict:
+        return client.post(
+            "/api/v1/live/heartbeat",
+            json={
+                "user_id": uid,
+                "source": "macos_native_app",
+                "app_name": app_name,
+                "domain": domain,
+                "window_title": title,
+                "idle_seconds": 0.1,
+                "timestamp": (t0 + timedelta(seconds=offset_sec)).isoformat(),
+            },
+        ).json()["focustime"]
+
+    def ask_pass(domain: str, reason: str):
+        return client.post(
+            "/api/v1/focustime/exception", json={"user_id": uid, "domain": domain, "reason": reason}
+        )
+
+    # Hard mode (default) never grants a pass.
+    client.post("/api/v1/focustime/start", json={"user_id": uid, "target_minutes": 30})
+    assert ask_pass("facebook.com", "xem tin nhắn nhóm").status_code == 409
+
+    started = client.post(
+        "/api/v1/focustime/start",
+        json={"user_id": uid, "target_minutes": 30, "intervention_mode": "jitai"},
+    ).json()
+    assert started["friction_tier"] == "soft"
+    assert started["countdown_sec"] == 10
+
+    blocked = heartbeat("facebook.com", "Facebook", 1)
+    assert blocked["should_block"] is True
+    assert blocked["block_episodes"] == 1
+
+    assert ask_pass("facebook.com", "hi").status_code == 409  # reason too short
+    granted = ask_pass("facebook.com", "xem tin nhắn nhóm").json()
+    assert granted["status"] == "granted"
+    assert granted["focustime"]["exception_domains"] == ["facebook.com"]
+    assert granted["focustime"]["countdown_sec"] == 20  # next pass costs more waiting
+
+    assert heartbeat("facebook.com", "Facebook", 5)["should_block"] is False
+    assert heartbeat("tiktok.com", "TikTok", 40)["should_block"] is True  # pass covers one domain
+    after_expiry = heartbeat("facebook.com", "Facebook", 200)
+    assert after_expiry["should_block"] is True
+    assert after_expiry["exception_domains"] == []
+
+    client.post("/api/v1/focustime/stop", json={"user_id": uid})
+    status = client.get("/api/v1/live/status", params={"user_id": uid}).json()["focustime"]
+    assert status["intervention_summary"]["jitai"]["pass"] == 1
+    assert status["intervention_summary"]["jitai"]["shield_off"] == 1
+    repo.reset()

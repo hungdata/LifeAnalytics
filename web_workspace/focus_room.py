@@ -4,9 +4,12 @@ Standalone Deep Work Live Web Workspace (`GET /` on FastAPI).
 
 Tracks real study sessions directly inside Chrome / Safari / Edge / Firefox with zero
 desktop or mobile app installation:
-- `document.addEventListener('visibilitychange', ...)` detects exact tab switches
-- `window.addEventListener('blur' / 'focus', ...)` tracks window focus loss
-- Passive Reading Mode toggle preserves academic lecture / PDF reading intervals
+- Multi-signal attention inference: time only counts as focused while the tab is visible
+  (`visibilitychange`), the window holds focus (`blur` / `focus`) and the user interacted
+  within the last minute (pointer / keyboard / scroll)
+- Passive Reading Mode keeps counting without interaction, but asks for a confirmation
+  every 5 minutes; an unanswered check reclassifies that stretch as idle
+- Focus streaks and interruption recovery feedback for the current session
 - 1-Click POST to FastAPI `/api/v1/events/ingest` or JSON session export
 """
 
@@ -56,9 +59,14 @@ def validate_focus_session_payload(data: dict[str, Any]) -> dict[str, Any]:
 
     active_sec = float(data.get("active_duration_sec", 0.0))
     hidden_sec = float(data.get("hidden_duration_sec", 0.0))
+    idle_sec = float(data.get("idle_duration_sec", 0.0))
+    blur_sec = float(data.get("blur_duration_sec", 0.0))
+    streak_sec = float(data.get("longest_streak_sec", 0.0))
     tab_switches = int(data.get("tab_switches", 0))
-    if active_sec < 0 or hidden_sec < 0 or tab_switches < 0:
+    interruptions = int(data.get("interruptions", 0))
+    if min(active_sec, hidden_sec, idle_sec, blur_sec, streak_sec, tab_switches, interruptions) < 0:
         raise ValueError("Durations and tab_switches must be non-negative")
+    observed_sec = active_sec + hidden_sec + idle_sec + blur_sec
 
     now_iso = datetime.now(timezone.utc).isoformat()
     return {
@@ -66,7 +74,12 @@ def validate_focus_session_payload(data: dict[str, Any]) -> dict[str, Any]:
         "category": category,
         "active_duration_sec": round(active_sec, 2),
         "hidden_duration_sec": round(hidden_sec, 2),
+        "idle_duration_sec": round(idle_sec, 2),
+        "blur_duration_sec": round(blur_sec, 2),
+        "longest_streak_sec": round(streak_sec, 2),
+        "attention_ratio": round(active_sec / observed_sec, 3) if observed_sec > 0 else 0.0,
         "tab_switches": tab_switches,
+        "interruptions": interruptions,
         "is_passive_reading": bool(data.get("is_passive_reading", False)),
         "start_ts": str(data.get("start_ts") or now_iso),
         "end_ts": str(data.get("end_ts") or now_iso),
@@ -80,6 +93,9 @@ def build_focus_room_html(
     target_minutes: int = 25,
     backend_url: str = "",
     api_key: str = "",
+    user_id: str = "local_user",
+    block_level: int = 1,
+    intervention_mode: str = "hard",
 ) -> str:
     """
     Build a self-contained HTML5/CSS/JS Live Web Focus Chronometer component embeddable
@@ -97,6 +113,9 @@ def build_focus_room_html(
     js_cat = _js_str(raw_cat)
     js_backend = _js_str(raw_backend)
     js_api_key = _js_str(api_key.strip())
+    js_user_id = _js_str(user_id.strip() or "local_user")
+    safe_block_level = 2 if int(block_level) >= 2 else 1
+    js_mode = _js_str("jitai" if intervention_mode == "jitai" else "hard")
     total_sec = safe_mins * 60
     circumference = 376.99  # 2 * pi * 60
 
@@ -308,6 +327,18 @@ def build_focus_room_html(
     color: var(--muted);
     line-height: 1.45;
   }}
+  .confirm-bar {{
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+    background: var(--cobalt-soft);
+    border-radius: 8px;
+    padding: 8px 12px;
+    font-size: 12.5px;
+    font-weight: 500;
+  }}
+  .confirm-bar[hidden] {{ display: none; }}
   @media (max-width: 620px) {{
     .room-shell {{
       grid-template-columns: 74px 1fr;
@@ -397,11 +428,11 @@ def build_focus_room_html(
       </div>
       <div class="metric-cell">
         <div class="metric-val" id="tabSwitchVal">0</div>
-        <div class="metric-lbl">Lần rời tab</div>
+        <div class="metric-lbl">Lần ngắt mạch</div>
       </div>
       <div class="metric-cell">
         <div class="metric-val" id="awaySecVal">0s</div>
-        <div class="metric-lbl">Thời gian khuất</div>
+        <div class="metric-lbl">Không chú ý</div>
       </div>
     </div>
 
@@ -414,8 +445,13 @@ def build_focus_room_html(
       </label>
     </div>
 
-    <div class="status-line" id="statusLine">
-      Tự động đo thời gian mở cửa sổ thực tế ngay trên trình duyệt.
+    <div class="confirm-bar" id="confirmBar" role="alert" hidden>
+      <span>Bạn vẫn đang đọc tài liệu chứ?</span>
+      <button class="btn-start" type="button" onclick="markInput()">Vẫn đang đọc</button>
+    </div>
+
+    <div class="status-line" id="statusLine" role="status" aria-live="polite">
+      Chỉ tính giờ khi tab hiển thị, cửa sổ đang được chọn và bạn còn tương tác.
     </div>
   </div>
 </div>
@@ -429,6 +465,20 @@ def build_focus_room_html(
   let tabSwitches = 0;
   let hiddenStartedAt = null;
   let sessionStartIso = null;
+
+  // Multi-signal attention inference
+  const IDLE_LIMIT_SEC = 60;         // no input for this long = tab left open, not attended
+  const PASSIVE_CONFIRM_SEC = 300;   // Passive Reading: ask "still reading?" this often
+  const CONFIRM_GRACE_SEC = 30;      // time to answer before the stretch counts as idle
+  let idleSec = 0;
+  let blurSec = 0;
+  let interruptions = 0;
+  let lastInputAt = Date.now();
+  let unverifiedSec = 0;             // focused seconds counted since the last real input
+  let streakSec = 0;
+  let bestStreakSec = 0;
+  let attState = 'attending';
+  let awayStartedAt = null;
   const circumference = {circumference};
   const rawTaskTitle = {js_title};
   const rawCategory = {js_cat};
@@ -443,6 +493,9 @@ def build_focus_room_html(
     }}
   }}
   const targetMinutes = {safe_mins};
+  const userId = {js_user_id};
+  const blockLevel = {safe_block_level};
+  const interventionMode = {js_mode};
 
   function notifyParentHeight() {{
     try {{
@@ -473,8 +526,8 @@ def build_focus_room_html(
   function refreshUI() {{
     document.getElementById('clockDisplay').textContent = fmtClock(remainingSec);
     document.getElementById('activeSecVal').textContent = activeSec + 's';
-    document.getElementById('tabSwitchVal').textContent = String(tabSwitches);
-    document.getElementById('awaySecVal').textContent = hiddenSec + 's';
+    document.getElementById('tabSwitchVal').textContent = String(interruptions);
+    document.getElementById('awaySecVal').textContent = (hiddenSec + blurSec + idleSec) + 's';
     const ring = document.getElementById('dialRing');
     const ratio = totalSessionSec > 0 ? Math.max(0, Math.min(1, remainingSec / totalSessionSec)) : 1;
     ring.style.strokeDashoffset = String(circumference * (1 - ratio));
@@ -499,6 +552,8 @@ def build_focus_room_html(
       sessionStartIso = new Date().toISOString();
     }}
     running = true;
+    attState = 'attending';
+    markInput();
     document.getElementById('dialState').textContent = 'Đang tập trung';
     document.getElementById('statusLine').textContent = 'Đang bật Khiên Hyper Focus và ghi nhận phiên làm việc...';
     refreshUI();
@@ -507,9 +562,10 @@ def build_focus_room_html(
         method: 'POST',
         headers: apiHeaders,
         body: JSON.stringify({{
-          user_id: 'local_user',
+          user_id: userId,
           target_minutes: Math.max(1, Math.ceil(remainingSec / 60)),
-          block_level: 1
+          block_level: blockLevel,
+          intervention_mode: interventionMode
         }})
       }});
       document.getElementById('statusLine').textContent = 'Khiên Hyper Focus đang hoạt động, các trang gây xao nhãng đã tạm khóa.';
@@ -524,6 +580,7 @@ def build_focus_room_html(
       hiddenStartedAt = null;
     }}
     running = false;
+    document.getElementById('confirmBar').hidden = true;
     document.getElementById('dialState').textContent = 'Tạm dừng';
     document.getElementById('statusLine').textContent = 'Đã tạm dừng đồng hồ và tắt Khiên Hyper Focus.';
     refreshUI();
@@ -531,9 +588,87 @@ def build_focus_room_html(
       await fetch(backendUrl + '/api/v1/focustime/stop', {{
         method: 'POST',
         headers: apiHeaders,
-        body: JSON.stringify({{ user_id: 'local_user' }})
+        body: JSON.stringify({{ user_id: userId }})
       }});
     }} catch (_) {{}}
+  }}
+
+  function fmtSpan(sec) {{
+    return sec >= 60 ? Math.floor(sec / 60) + ' phút ' + (sec % 60) + 's' : sec + 's';
+  }}
+
+  function hasWindowFocus() {{
+    // Embedded in a Streamlit iframe: focus anywhere in the host page still counts.
+    // shortcut: a cross-origin host only sees focus inside this frame; revisit if embedded off-site.
+    try {{ return window.top.document.hasFocus(); }} catch (_) {{ return document.hasFocus(); }}
+  }}
+
+  // Any input only stamps a time; the 1 Hz tick samples it, so no per-event work is needed.
+  function markInput() {{
+    lastInputAt = Date.now();
+    unverifiedSec = 0;
+  }}
+  function watchInput(doc) {{
+    ['pointermove', 'pointerdown', 'keydown', 'wheel', 'scroll', 'touchstart'].forEach((ev) => {{
+      doc.addEventListener(ev, markInput, {{ passive: true, capture: true }});
+    }});
+  }}
+  watchInput(document);
+  try {{ if (window.top !== window) watchInput(window.top.document); }} catch (_) {{}}
+
+  function attentionState() {{
+    if (document.hidden) return 'hidden';
+    const quietSec = (Date.now() - lastInputAt) / 1000;
+    if (document.getElementById('passiveToggle').checked) {{
+      // Reading on a second screen is legitimate, so focus is not required here.
+      if (quietSec >= PASSIVE_CONFIRM_SEC + CONFIRM_GRACE_SEC) return 'idle';
+      return quietSec >= PASSIVE_CONFIRM_SEC ? 'confirm' : 'attending';
+    }}
+    if (!hasWindowFocus()) return 'blurred';
+    return quietSec >= IDLE_LIMIT_SEC ? 'idle' : 'attending';
+  }}
+
+  const STATE_LABELS = {{
+    attending: 'Đang tập trung',
+    confirm: 'Chờ xác nhận',
+    hidden: 'Tab bị khuất',
+    blurred: 'Mất tiêu điểm',
+    idle: 'Không tương tác'
+  }};
+
+  function isCounting(state) {{
+    return state === 'attending' || state === 'confirm';
+  }}
+
+  function onAttentionChange(prev, next) {{
+    const statusLine = document.getElementById('statusLine');
+    if (isCounting(prev) && !isCounting(next)) {{
+      if (next === 'idle') {{
+        // Nobody confirmed presence since the last input: that stretch was not attention.
+        const n = Math.min(unverifiedSec, activeSec);
+        activeSec -= n;
+        remainingSec += n;
+        idleSec += n;
+        streakSec = Math.max(0, streakSec - n);
+        unverifiedSec = 0;
+      }}
+      bestStreakSec = Math.max(bestStreakSec, streakSec);
+      streakSec = 0;
+      interruptions += 1;
+      awayStartedAt = Date.now();
+      statusLine.textContent = next === 'idle'
+        ? 'Không thấy tương tác, đồng hồ tạm ngừng tính giờ tập trung.'
+        : 'Bạn vừa rời phiên, đồng hồ tạm ngừng tính giờ tập trung.';
+    }} else if (!isCounting(prev) && isCounting(next)) {{
+      const awaySec = awayStartedAt ? Math.round((Date.now() - awayStartedAt) / 1000) : 0;
+      awayStartedAt = null;
+      statusLine.textContent = 'Quay lại sau ' + fmtSpan(awaySec) + '. '
+        + (bestStreakSec >= 60
+          ? 'Chuỗi tập trung dài nhất phiên này là ' + fmtSpan(bestStreakSec) + ', thử vượt qua nó.'
+          : 'Giữ một nhịp 5 phút liền mạch để lấy lại đà.');
+    }}
+    document.getElementById('confirmBar').hidden = next !== 'confirm';
+    document.getElementById('dialState').textContent = STATE_LABELS[next];
   }}
 
   document.addEventListener('visibilitychange', () => {{
@@ -541,30 +676,31 @@ def build_focus_room_html(
     if (document.hidden) {{
       tabSwitches += 1;
       hiddenStartedAt = Date.now();
-    }} else if (hiddenStartedAt !== null) {{
-      hiddenSec += Math.round((Date.now() - hiddenStartedAt) / 1000);
-      hiddenStartedAt = null;
+    }} else {{
+      if (hiddenStartedAt !== null) {{
+        hiddenSec += Math.round((Date.now() - hiddenStartedAt) / 1000);
+        hiddenStartedAt = null;
+      }}
+      markInput();
     }}
     refreshUI();
   }});
 
-  window.addEventListener('blur', () => {{
-    if (running && !document.hidden) {{
-      document.getElementById('statusLine').textContent = 'Cửa sổ trình duyệt vừa rời tiêu điểm.';
-    }}
-  }});
-
-  window.addEventListener('focus', () => {{
-    if (running) {{
-      document.getElementById('statusLine').textContent = 'Đã quay lại cửa sổ làm việc.';
-    }}
-  }});
+  // Coming back to the window is itself a sign of presence.
+  window.addEventListener('focus', markInput);
 
   setInterval(() => {{
-    if (!running) return;
-    if (!document.hidden && remainingSec > 0) {{
+    if (!running || remainingSec <= 0) return;
+    const next = attentionState();
+    if (next !== attState) {{
+      onAttentionChange(attState, next);
+      attState = next;
+    }}
+    if (isCounting(next)) {{
       activeSec += 1;
       remainingSec -= 1;
+      unverifiedSec += 1;
+      streakSec += 1;
       if (remainingSec === 0) {{
         running = false;
         document.getElementById('dialState').textContent = 'Hoàn thành';
@@ -572,13 +708,15 @@ def build_focus_room_html(
         fetch(backendUrl + '/api/v1/focustime/stop', {{
           method: 'POST',
           headers: apiHeaders,
-          body: JSON.stringify({{ user_id: 'local_user' }})
+          body: JSON.stringify({{ user_id: userId }})
         }}).catch(() => {{}});
       }}
-      refreshUI();
-    }} else if (document.hidden) {{
-      refreshUI();
+    }} else if (next === 'blurred') {{
+      blurSec += 1;
+    }} else if (next === 'idle') {{
+      idleSec += 1;
     }}
+    refreshUI();
   }}, 1000);
 
   async function copyOrSyncSession() {{
@@ -588,7 +726,11 @@ def build_focus_room_html(
       category: rawCategory,
       active_duration_sec: activeSec,
       hidden_duration_sec: hiddenSec,
+      idle_duration_sec: idleSec,
+      blur_duration_sec: blurSec,
+      longest_streak_sec: Math.max(bestStreakSec, streakSec),
       tab_switches: tabSwitches,
+      interruptions: interruptions,
       is_passive_reading: document.getElementById('passiveToggle').checked,
       start_ts: sessionStartIso || nowIso,
       end_ts: nowIso,
@@ -615,7 +757,8 @@ def build_focus_room_html(
               start_time: payload.start_ts,
               end_time: payload.end_ts,
               duration_sec: Math.max(1, payload.active_duration_sec),
-              hidden_duration_sec: payload.hidden_duration_sec,
+              // The ingest schema has one "not attending" field, so all three kinds go there.
+              hidden_duration_sec: payload.hidden_duration_sec + payload.idle_duration_sec + payload.blur_duration_sec,
               tab_switches: payload.tab_switches,
               is_passive_reading: payload.is_passive_reading
             }}]
@@ -623,7 +766,7 @@ def build_focus_room_html(
         }});
         if (!resp.ok) throw new Error('HTTP ' + resp.status);
       }}
-      document.getElementById('statusLine').textContent = 'Đã lưu phiên (' + activeSec + 's tập trung, ' + tabSwitches + ' lần rời tab).';
+      document.getElementById('statusLine').textContent = 'Đã lưu phiên (' + activeSec + 's tập trung, ' + interruptions + ' lần ngắt mạch).';
     }} catch (err) {{
       document.getElementById('statusLine').textContent = 'JSON phiên học sẵn sàng: ' + JSON.stringify(payload);
     }}
