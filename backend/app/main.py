@@ -57,6 +57,7 @@ from backend.app.schemas import (
     EraseUserDataRequest,
     FeedbackRequest,
     FocusTimeBlocklistAddRequest,
+    FocusTimeExceptionRequest,
     FocusTimeRecordBlockRequest,
     FocusTimeStartRequest,
     FocusTimeStopRequest,
@@ -78,6 +79,7 @@ from ml_engine.openai_service import (
     classify_rescuetime_activity,
 )
 from ml_engine.scoring.focus_score import calculate_focus_score, calculate_productivity_pulse
+from web_workspace import jitai
 from web_workspace.focus_room import build_deepwork_portal_html
 
 # Load `.env.local` (Neon `neon env pull`) then `.env` when running outside pytest.
@@ -344,6 +346,7 @@ class RescueTimeStateRepository:
 
         if not ft or not ft.get("is_active"):
             return {
+                **jitai.public_state(ft, now),
                 "is_active": False,
                 "remaining_sec": 0,
                 "target_minutes": 30,
@@ -356,6 +359,7 @@ class RescueTimeStateRepository:
         if rem <= 0:
             ft["is_active"] = False
             return {
+                **jitai.public_state(ft, now),
                 "is_active": False,
                 "remaining_sec": 0,
                 "target_minutes": ft["target_minutes"],
@@ -365,6 +369,7 @@ class RescueTimeStateRepository:
                 "blocked_domains": merged_doms,
             }
         return {
+            **jitai.public_state(ft, now),
             "is_active": True,
             "remaining_sec": rem,
             "target_minutes": ft["target_minutes"],
@@ -1132,11 +1137,16 @@ def ingest_live_heartbeat(hb: LiveHeartbeatRequest, request: Request) -> dict[st
             elif block_lvl >= 2 and (prod_level <= -1 or is_comm):
                 should_block = True
 
-        if should_block and uid in repo.focustime_by_user:
-            repo.focustime_by_user[uid]["blocked_attempts"] = (
-                int(repo.focustime_by_user[uid].get("blocked_attempts", 0)) + 1
-            )
-            ft_state["blocked_attempts"] = repo.focustime_by_user[uid]["blocked_attempts"]
+        ft_raw = repo.focustime_by_user.get(uid)
+        if should_block and jitai.has_pass(ft_raw, clean_domain, now_utc):
+            should_block = False
+
+        if should_block and ft_raw is not None:
+            ft_raw["blocked_attempts"] = int(ft_raw.get("blocked_attempts", 0)) + 1
+            jitai.record_block(ft_raw, clean_domain or clean_app, now_utc)
+            ft_state = repo.get_focustime_state(uid, now_utc)
+        elif prod_level >= 1:
+            jitai.record_productive(ft_raw, now_utc)
 
         repo.last_heartbeat_meta[uid] = {
             "seen_at": now_utc,
@@ -1601,8 +1611,12 @@ def start_focustime(req: FocusTimeStartRequest, request: Request) -> dict[str, A
         if d.strip()
     ]
     with repo.lock_for_user(uid):
-        prev_attempts = int(repo.focustime_by_user.get(uid, {}).get("blocked_attempts", 0))
+        prev = repo.focustime_by_user.get(uid, {})
+        prev_attempts = int(prev.get("blocked_attempts", 0))
         repo.focustime_by_user[uid] = {
+            "intervention_mode": req.intervention_mode,
+            # The outcome log outlives one session so hard and JITAI sessions can be compared.
+            "interventions": list(prev.get("interventions") or []),
             "is_active": True,
             "target_minutes": req.target_minutes,
             "block_level": req.block_level,
@@ -1629,6 +1643,31 @@ def record_focustime_block(req: FocusTimeRecordBlockRequest, request: Request) -
         "status": "recorded",
         "user_id": uid,
         "blocked_target": sanitize_text(req.blocked_target),
+        "focustime": state,
+    }
+
+
+@app.post("/api/v1/focustime/exception")
+def grant_focustime_exception(req: FocusTimeExceptionRequest, request: Request) -> dict[str, Any]:
+    """JITAI soft block: grant a short exception pass for one domain, with a stated reason."""
+    uid = resolve_effective_user_id(req.user_id, _auth_for(request))
+    repo.ensure_user_loaded(uid, persistence_store)
+    now_utc = datetime.now(timezone.utc)
+    with repo.lock_for_user(uid):
+        state = repo.get_focustime_state(uid, now_utc)  # expires a finished session first
+        ft = repo.focustime_by_user.get(uid)
+        if ft is None or not state["is_active"]:
+            raise HTTPException(status_code=409, detail="Khiên Hyper Focus hiện không bật.")
+        try:
+            expires = jitai.grant_pass(ft, sanitize_text(req.domain), sanitize_text(req.reason), now_utc)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        state = repo.get_focustime_state(uid, now_utc)
+    _flush_user_best_effort(uid)
+    return {
+        "status": "granted",
+        "user_id": uid,
+        "expires_at": expires.isoformat(),
         "focustime": state,
     }
 
@@ -1671,6 +1710,7 @@ def stop_focustime(req: FocusTimeStopRequest, request: Request) -> dict[str, Any
     repo.ensure_user_loaded(uid, persistence_store)
     with repo.lock_for_user(uid):
         if uid in repo.focustime_by_user:
+            jitai.record_stop(repo.focustime_by_user[uid], datetime.now(timezone.utc))
             repo.focustime_by_user[uid]["is_active"] = False
         state = repo.get_focustime_state(uid)
     _flush_user_best_effort(uid)

@@ -144,13 +144,22 @@ flowchart LR
 
 ### Giai đoạn 4: Nghiên cứu Đo lường Tập trung trên Trình duyệt & Cơ chế Can thiệp Hành vi — **Quốc Việt**
 - **Phạm vi nghiên cứu:** [`web_workspace/focus_room.py`](./web_workspace/focus_room.py), phối hợp logic Khiên chặn Hyper Focus trong [`macos_app/Sources/main.swift`](./macos_app/Sources/main.swift) và [`backend/app/main.py`](./backend/app/main.py)
-- **Giới hạn kỹ thuật hiện tại:**
+- **Giới hạn kỹ thuật ban đầu:**
   - Trong `build_focus_room_html`, đồng hồ chỉ dừng cộng `activeSec` khi `document.hidden == true`. Nếu mở tab Focus Room trên màn hình phụ (split-screen) hoặc rời máy mà không ẩn tab, `window.blur` mới đổi dòng trạng thái chứ chưa dừng đếm; ngoài ra `startSession()` đang gán cứng `user_id: 'local_user'` và `block_level: 1`.
   - Khiên chặn hiện tại mới áp dụng **chặn cứng nhị phân** (chuyển hướng URL ngay lập tức + bật `ShieldPanelWindow`), dễ gây phản ứng tắt khiên khi người dùng cần tra cứu nhanh trong lúc học nhóm.
 - **Hướng nghiên cứu & cải thiện:**
   1. **Multi-Signal Browser Attention Inference:** Kết hợp `Page Visibility API` + `window.blur/focus` + theo dõi tương tác nhẹ có debounce + xác nhận định kỳ cho chế độ *Passive Reading* để phân biệt đọc tài liệu thật với mở tab bỏ đó.
   2. **Can thiệp Thích ứng (Just-in-Time Adaptive Intervention — JITAI):** Thử nghiệm các mức ma sát (chặn mềm kèm đếm ngược suy nghĩ 10 giây, thẻ ngoại lệ ngắn 2 phút có lý do) và so sánh với chặn cứng qua tỷ lệ quay lại công việc và tỷ lệ tắt khiên.
   3. **Động lực học Phiên tập trung (Behavioral Loop):** Nghiên cứu cơ chế streak, phục hồi nhịp tập trung sau ngắt quãng và cá nhân hoá thông điệp nhắc nhở theo ngữ cảnh phiên.
+- **Đã triển khai:**
+  - **Đo chú ý đa tín hiệu** ([`focus_room.py`](./web_workspace/focus_room.py)): `activeSec` chỉ tăng khi tab hiển thị, cửa sổ đang được chọn (`document.hasFocus()`) và có tương tác trong 60 giây gần nhất; đoạn chưa được xác minh bị tính lại thành `idle_duration_sec`. Chế độ *Đọc tài liệu* hỏi xác nhận mỗi 5 phút, chờ trả lời 30 giây. `startSession()` nhận `user_id`, `block_level` và `intervention_mode` từ dashboard thay cho giá trị gán cứng.
+  - **JITAI** ([`jitai.py`](./web_workspace/jitai.py), `POST /api/v1/focustime/exception`): bật bằng ô *Chặn mềm thích ứng* ở tab Phòng tập trung (mặc định vẫn là chặn cứng). Chặn mềm đếm ngược 10 giây rồi cho xin thẻ ngoại lệ 2 phút kèm lý do; thẻ thứ hai chờ 20 giây, hết 2 thẻ mỗi phiên thì quay về chặn cứng.
+  - **So sánh chặn cứng với JITAI:** backend ghi `blocked`, `returned`, `pass`, `shield_off` theo từng chế độ và trả tỷ lệ trong `focustime.intervention_summary` của `GET /api/v1/live/status`.
+  - **Behavioral loop:** payload phiên có thêm `longest_streak_sec`, `interruptions`, `attention_ratio`; Focus Room hiện lời nhắc phục hồi khi quay lại sau ngắt quãng.
+- **Giới hạn còn lại:**
+  - Bộ chặn cục bộ trong `main.swift` chưa đọc `focustime.exception_domains`, nên thẻ ngoại lệ chưa có hiệu lực trên ứng dụng macOS.
+  - Cổng chặn mềm trên trang khiên chỉ chạy ở chế độ một người dùng (`local_user`) vì trang hiện ra trước bước đăng nhập.
+  - Chưa có số liệu thực nghiệm so sánh hai chế độ; cần chạy phiên thật ở cả `hard` và `jitai`.
 
 ### Giai đoạn 5: Nghiên cứu Trực quan hoá Hành vi, Mô hình Nhịp độ & Đánh giá Thực nghiệm Hệ thống — **Hiếu**
 - **Phạm vi nghiên cứu:** [`dashboard/streamlit_app.py`](./dashboard/streamlit_app.py) và phần tổng hợp chỉ số `_build_live_status_payload` trong [`backend/app/main.py`](./backend/app/main.py)

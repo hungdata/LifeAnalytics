@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, model_validator
 
@@ -38,10 +38,17 @@ class FocusTimeStartRequest(BaseModel):
     target_minutes: int = Field(default=30, ge=1, le=240)
     block_level: int = Field(default=1, ge=1, le=2)
     blocked_domains: list[str] | None = None
+    intervention_mode: Literal["hard", "jitai"] = "hard"
 
 
 class FocusTimeStopRequest(BaseModel):
     user_id: str = Field(default="local_user", max_length=64)
+
+
+class FocusTimeExceptionRequest(BaseModel):
+    user_id: str = Field(default="local_user", max_length=64)
+    domain: str = Field(..., min_length=1, max_length=180)
+    reason: str = Field(..., min_length=1, max_length=200)
 
 
 class FocusTimeRecordBlockRequest(BaseModel):

@@ -52,6 +52,7 @@ from ml_engine.scoring.focus_score import (  # noqa: E402
     calculate_productivity_pulse,
 )
 from web_workspace.focus_room import build_focus_room_html  # noqa: E402
+from web_workspace.jitai import MIN_REASON_CHARS, nudge_message  # noqa: E402
 
 def resolve_config_value(key: str, default: str = "") -> str:
     """Resolve configuration from process env first, then Streamlit Secrets."""
@@ -1538,6 +1539,51 @@ def _resolve_safe_return_url(raw_url: str) -> str:
     return candidate
 
 
+def render_jitai_soft_gate(backend_url: str, domain: str, ft: Mapping[str, Any]) -> None:
+    """JITAI soft block: thinking countdown first, then a reasoned 2-minute exception pass."""
+    gate_key = f"jitai_gate_opened_{domain}"
+    opened_at = st.session_state.setdefault(gate_key, time.time())
+    countdown = int(ft.get("countdown_sec") or 0)
+    st.markdown(
+        f"**{nudge_message(domain, float(ft.get('remaining_sec') or 0), int(ft.get('block_episodes') or 0))}**"
+    )
+
+    if time.time() - opened_at < countdown:
+
+        @st.fragment(run_every=1.0)
+        def _countdown() -> None:
+            left = countdown - int(time.time() - opened_at)
+            if left <= 0:
+                st.rerun()
+            st.info(f"Hãy dành {left} giây để cân nhắc trước khi quyết định.")
+
+        _countdown()
+        return
+
+    st.caption(f"Phiên này còn {int(ft.get('passes_left') or 0)} thẻ ngoại lệ, mỗi thẻ mở trang trong 2 phút.")
+    reason = st.text_input(f"Lý do cần mở trang (ít nhất {MIN_REASON_CHARS} ký tự)", max_chars=200, key=f"jitai_reason_{domain}")
+    if not st.button("Mở 2 phút", key=f"jitai_pass_{domain}"):
+        return
+    try:
+        resp = _http.post(
+            f"{backend_url}/api/v1/focustime/exception",
+            json={"user_id": "local_user", "domain": domain, "reason": reason},
+            timeout=4.0,
+        )
+        body = resp.json()
+        detail = body.get("detail") if not resp.ok else ""
+    except (requests.RequestException, ValueError):
+        st.error("Không kết nối được máy chủ để cấp thẻ ngoại lệ.")
+        return
+    if not resp.ok:
+        st.warning(str(detail or "Không cấp được thẻ ngoại lệ."))
+        return
+    st.session_state.pop(gate_key, None)
+    left = int((body.get("focustime") or {}).get("passes_left") or 0)
+    st.success(f"Đã cấp thẻ 2 phút. Sau thẻ này phiên còn {left} thẻ.")
+    st.link_button(f"Mở {domain}", f"https://{quote(domain, safe='.-')}")
+
+
 def render_focustime_shield_banner_if_redirected(backend_url: str, goal_hours: float = 4.0) -> bool:
     """Render dedicated full-page Daylight Shield Gate when redirected via `?focustime_blocked=1`."""
     try:
@@ -1594,6 +1640,8 @@ def render_focustime_shield_banner_if_redirected(backend_url: str, goal_hours: f
             </div>
             """
         )
+        if sanitized_dom and ft.get("friction_tier") == "soft":
+            render_jitai_soft_gate(backend_url, sanitized_dom.lower(), ft)
         _, dash_col, _ = st.columns([1.2, 1.4, 1.2])
         if dash_col.button("Mở bảng điều khiển", key="dw_shield_open_dash", use_container_width=True):
             try:
@@ -2257,7 +2305,9 @@ def render_openai_coach_tab(
             st.markdown(ins["insight_markdown"])
 
 
-def render_focus_room_and_simulator_tab(backend_url: str, api_key: str = "") -> None:
+def render_focus_room_and_simulator_tab(
+    backend_url: str, api_key: str = "", user_id: str = "local_user", block_level: int = 1
+) -> None:
     st.markdown(
         '<h2 class="dw-section-heading">Phòng tập trung trực tuyến</h2>'
         '<p class="dw-section-lead">Đếm ngược phiên làm việc kết hợp W3C Page Visibility API để ghi nhận thời gian tập trung thực tế ngay trên trình duyệt.</p>',
@@ -2272,6 +2322,10 @@ def render_focus_room_and_simulator_tab(backend_url: str, api_key: str = "") -> 
         index=0,
     )
     target_m = c3.number_input("Thời lượng chu kỳ (phút)", min_value=5, max_value=180, value=25, step=5)
+    soft_block = st.checkbox(
+        "Chặn mềm thích ứng (JITAI): đếm ngược suy nghĩ và thẻ ngoại lệ 2 phút có lý do",
+        value=False,
+    )
     components.html(
         build_focus_room_html(
             task_title=task_name,
@@ -2279,6 +2333,9 @@ def render_focus_room_and_simulator_tab(backend_url: str, api_key: str = "") -> 
             target_minutes=int(target_m),
             backend_url=backend_url,
             api_key=api_key,
+            user_id=user_id,
+            block_level=block_level,
+            intervention_mode="jitai" if soft_block else "hard",
         ),
         height=218,
     )
@@ -2647,7 +2704,12 @@ def main() -> None:
         )
     with t3:
         # Focus Room runs in the browser iframe — pass ONLY the per-user scoped token, never LIFE_API_KEY.
-        render_focus_room_and_simulator_tab(backend_url=backend_url, api_key=active_token)
+        render_focus_room_and_simulator_tab(
+            backend_url=backend_url,
+            api_key=active_token,
+            user_id=active_user_id,
+            block_level=ft_block_level,
+        )
     with t4:
         render_setup_and_deploy_tab(
             backend_url=backend_url,
