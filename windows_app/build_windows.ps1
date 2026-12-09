@@ -72,23 +72,36 @@ if (-not (Test-Path -LiteralPath $BuiltExe)) {
 
 if (-not $SkipSmokeTests) {
     Write-Host "[3/5] Running Contract C native executable smoke probes..."
-    $HeadlessJson = & $BuiltExe --headless-once
-    if ($LASTEXITCODE -ne 0) {
-        throw "LifeAnalytics.exe --headless-once failed with exit code $LASTEXITCODE"
+    $HeadlessProbeFile = Join-Path $BuildDir "headless_probe.json"
+    $ShieldProbeFile = Join-Path $BuildDir "shield_probe.json"
+    Remove-Item -LiteralPath $HeadlessProbeFile, $ShieldProbeFile -Force -ErrorAction SilentlyContinue
+
+    $HeadProc = Start-Process -FilePath $BuiltExe -ArgumentList @("--headless-once", "--out", $HeadlessProbeFile) -Wait -PassThru -NoNewWindow
+    if ($HeadProc.ExitCode -ne 0) {
+        throw "LifeAnalytics.exe --headless-once failed with exit code $($HeadProc.ExitCode)"
     }
+    if (-not (Test-Path -LiteralPath $HeadlessProbeFile)) {
+        throw "Headless probe JSON output was not written to $HeadlessProbeFile"
+    }
+    $HeadlessJson = Get-Content -LiteralPath $HeadlessProbeFile -Raw -Encoding UTF8
     $ParsedHeadless = $HeadlessJson | ConvertFrom-Json
     if ($ParsedHeadless.source -ne "windows_native_app" -or $ParsedHeadless.supported_browsers_count -ne 24) {
         throw "Unexpected --headless-once payload: $HeadlessJson"
     }
 
-    $ShieldJson = & $BuiltExe --verify-shield-self-test
-    if ($LASTEXITCODE -ne 0) {
-        throw "LifeAnalytics.exe --verify-shield-self-test failed with exit code $LASTEXITCODE"
+    $ShieldProc = Start-Process -FilePath $BuiltExe -ArgumentList @("--verify-shield-self-test", "--out", $ShieldProbeFile) -Wait -PassThru -NoNewWindow
+    if ($ShieldProc.ExitCode -ne 0) {
+        throw "LifeAnalytics.exe --verify-shield-self-test failed with exit code $($ShieldProc.ExitCode)"
     }
+    if (-not (Test-Path -LiteralPath $ShieldProbeFile)) {
+        throw "Shield self-test JSON output was not written to $ShieldProbeFile"
+    }
+    $ShieldJson = Get-Content -LiteralPath $ShieldProbeFile -Raw -Encoding UTF8
     $ParsedShield = $ShieldJson | ConvertFrom-Json
     if ($ParsedShield.status -ne "ok" -or $ParsedShield.window_width -ne 560 -or $ParsedShield.window_height -ne 390) {
         throw "Unexpected --verify-shield-self-test payload: $ShieldJson"
     }
+    Remove-Item -LiteralPath $HeadlessProbeFile, $ShieldProbeFile -Force -ErrorAction SilentlyContinue
 }
 
 Write-Host "[4/5] Assembling LifeAnalytics-Windows distribution bundle..."

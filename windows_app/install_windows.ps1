@@ -76,22 +76,24 @@ if (Test-Path -LiteralPath $TargetIcon) {
 $Shortcut.Save()
 
 Write-Host "[3/4] Registering HKCU lifeanalytics:// URI protocol and logon autostart..."
-& $TargetExe --register-protocol | Out-Null
-if ($LASTEXITCODE -ne 0) {
-    throw "Protocol registration failed with exit code $LASTEXITCODE"
+$ProtoProc = Start-Process -FilePath $TargetExe -ArgumentList @("--register-protocol") -Wait -PassThru -NoNewWindow
+if ($ProtoProc.ExitCode -ne 0) {
+    throw "Protocol registration failed with exit code $($ProtoProc.ExitCode)"
 }
 
 if (-not $NoAutostart) {
-    & $TargetExe --enable-autostart | Out-Null
-    if ($LASTEXITCODE -ne 0) {
-        throw "Autostart registration failed with exit code $LASTEXITCODE"
+    $AutoProc = Start-Process -FilePath $TargetExe -ArgumentList @("--enable-autostart") -Wait -PassThru -NoNewWindow
+    if ($AutoProc.ExitCode -ne 0) {
+        throw "Autostart registration failed with exit code $($AutoProc.ExitCode)"
     }
 }
 
 if ($UseScheduledTask) {
     $TaskXmlPath = Join-Path $InstallDir "LifeAnalyticsTrayAgent.xml"
-    $TaskXml = & $TargetExe --print-task-xml
-    [System.IO.File]::WriteAllText($TaskXmlPath, ($TaskXml -join "`n"), [System.Text.Encoding]::Unicode)
+    $TaskProc = Start-Process -FilePath $TargetExe -ArgumentList @("--print-task-xml", "--out", $TaskXmlPath) -Wait -PassThru -NoNewWindow
+    if ($TaskProc.ExitCode -ne 0) {
+        throw "Scheduled task XML generation failed with exit code $($TaskProc.ExitCode)"
+    }
     & schtasks.exe /Create /TN "LifeAnalyticsTrayAgent" /XML $TaskXmlPath /F | Out-Null
 }
 

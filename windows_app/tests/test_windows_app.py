@@ -599,9 +599,10 @@ def test_generated_app_icon_ico_multi_size_structure(tmp_path: Path) -> None:
 def test_contract_c_cli_headless_once_shield_self_test_and_ui_previews(tmp_path: Path) -> None:
     env = {**os.environ, "PYTHONPATH": str(REPO_ROOT), "LIFE_ANALYTICS_CONFIG_DIR": str(tmp_path / "cfg")}
 
-    # 1. `--headless-once`
+    # 1. `--headless-once` (including `--out` UTF-8 file emission for Windows --noconsole builds)
+    head_out_file = tmp_path / "headless_out.json"
     p_head = subprocess.run(
-        [sys.executable, "-m", "windows_app", "--headless-once"],
+        [sys.executable, "-m", "windows_app", "--headless-once", "--out", str(head_out_file)],
         cwd=str(REPO_ROOT),
         env=env,
         capture_output=True,
@@ -610,6 +611,7 @@ def test_contract_c_cli_headless_once_shield_self_test_and_ui_previews(tmp_path:
         check=True,
     )
     head_json = json.loads(p_head.stdout.strip())
+    assert json.loads(head_out_file.read_text(encoding="utf-8")) == head_json
     assert head_json["source"] == "windows_native_app"
     assert head_json["os_platform"] == "windows"
     assert head_json["supported_browsers_count"] == 24

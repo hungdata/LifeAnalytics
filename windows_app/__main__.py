@@ -15,9 +15,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
-from typing import Sequence
+from typing import Any, Sequence
 
 from windows_app.agent_vm import apply_deep_link_to_config, collect_native_windows_observation
 from windows_app.config import WindowsAppConfig
@@ -87,30 +88,81 @@ def build_arg_parser() -> argparse.ArgumentParser:
         metavar="LIFEANALYTICS_URL",
         help="Handle a lifeanalytics:// deep-link callback (forwards to running tray instance or saves token).",
     )
+    parser.add_argument(
+        "--out",
+        "--output-file",
+        dest="out_file",
+        metavar="PATH",
+        help="Optional UTF-8 file path to write CLI JSON/XML output (reliable for Windows --noconsole builds).",
+    )
     return parser
 
 
+def _sanitize_noconsole_stdio() -> None:
+    """Prevent `OSError: [Errno 22]` on Windows `--noconsole` GUI binaries when no console handle exists."""
+    if sys.platform != "win32" or not getattr(sys, "frozen", False):
+        return
+    try:
+        import msvcrt
+
+        for attr in ("stdout", "stderr"):
+            stream = getattr(sys, attr, None)
+            needs_devnull = stream is None
+            if not needs_devnull:
+                try:
+                    fd = stream.fileno()
+                    handle = msvcrt.get_osfhandle(fd)
+                    if handle in (0, -1):
+                        needs_devnull = True
+                except Exception:  # noqa: BLE001
+                    needs_devnull = True
+            if needs_devnull:
+                setattr(sys, attr, open(os.devnull, "w", encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _emit_output(text: str, out_file: str | None = None, *, trailing_newline: bool = True) -> None:
+    payload = text + ("\n" if trailing_newline and not text.endswith("\n") else "")
+    if out_file:
+        out_path = Path(out_file)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(payload, encoding="utf-8")
+    try:
+        if sys.stdout is not None:
+            sys.stdout.write(payload)
+            sys.stdout.flush()
+    except OSError:
+        pass
+
+
 def main(argv: Sequence[str] | None = None) -> int:
+    _sanitize_noconsole_stdio()
     parser = build_arg_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
+    out_file: str | None = getattr(args, "out_file", None)
 
     if args.headless_once:
         obs = collect_native_windows_observation(enrich_browser=True)
-        print(json.dumps(obs.to_headless_dict(), ensure_ascii=False))
+        _emit_output(json.dumps(obs.to_headless_dict(), ensure_ascii=False), out_file)
         return 0
 
     if args.verify_shield_self_test:
         try:
             report = verify_windows_shield_self_test()
         except Exception as exc:  # noqa: BLE001
-            sys.stderr.write(f"SHIELD_SELF_TEST_FAILED: {exc}\n")
+            try:
+                if sys.stderr is not None:
+                    sys.stderr.write(f"SHIELD_SELF_TEST_FAILED: {exc}\n")
+            except OSError:
+                pass
             return 1
-        print(json.dumps(report, ensure_ascii=False))
+        _emit_output(json.dumps(report, ensure_ascii=False), out_file)
         return 0
 
     if args.render_ui_preview:
         files = render_windows_ui_previews(Path(args.render_ui_preview))
-        print(
+        _emit_output(
             json.dumps(
                 {
                     "status": "ok",
@@ -118,50 +170,55 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "files": [str(p) for p in files],
                 },
                 ensure_ascii=False,
-            )
+            ),
+            out_file,
         )
         return 0
 
     if args.register_protocol:
         icon_candidate = Path(__file__).resolve().parent / "build" / "AppIcon.ico"
         info = register_uri_protocol(icon_path=icon_candidate if icon_candidate.exists() else None)
-        print(json.dumps({"status": "registered", **info}, ensure_ascii=False))
+        _emit_output(json.dumps({"status": "registered", **info}, ensure_ascii=False), out_file)
         return 0
 
     if args.unregister_protocol:
         removed = unregister_uri_protocol()
-        print(json.dumps({"status": "unregistered", "removed": removed}, ensure_ascii=False))
+        _emit_output(json.dumps({"status": "unregistered", "removed": removed}, ensure_ascii=False), out_file)
         return 0
 
     if args.enable_autostart:
         cfg = WindowsAppConfig()
         info = enable_autostart()
         cfg.update(autostart_enabled=True)
-        print(json.dumps(info, ensure_ascii=False))
+        _emit_output(json.dumps(info, ensure_ascii=False), out_file)
         return 0
 
     if args.disable_autostart:
         cfg = WindowsAppConfig()
         info = disable_autostart()
         cfg.update(autostart_enabled=False)
-        print(json.dumps(info, ensure_ascii=False))
+        _emit_output(json.dumps(info, ensure_ascii=False), out_file)
         return 0
 
     if args.print_task_xml:
-        print(build_scheduled_task_xml(), end="")
+        _emit_output(build_scheduled_task_xml(), out_file, trailing_newline=False)
         return 0
 
     if args.pair_url:
         cfg = WindowsAppConfig()
         delivered = send_deep_link_to_running_instance(args.pair_url, config_dir=cfg.config_dir)
         if delivered:
-            print(json.dumps({"status": "forwarded_to_running_instance"}, ensure_ascii=False))
+            _emit_output(json.dumps({"status": "forwarded_to_running_instance"}, ensure_ascii=False), out_file)
             return 0
         applied = apply_deep_link_to_config(args.pair_url, cfg)
         if not applied.get("ok"):
-            sys.stderr.write(f"Invalid lifeanalytics:// URL: {applied.get('reason')}\n")
+            try:
+                if sys.stderr is not None:
+                    sys.stderr.write(f"Invalid lifeanalytics:// URL: {applied.get('reason')}\n")
+            except OSError:
+                pass
             return 1
-        print(json.dumps({"status": "persisted_offline", **applied}, ensure_ascii=False))
+        _emit_output(json.dumps({"status": "persisted_offline", **applied}, ensure_ascii=False), out_file)
         return 0
 
     cfg = WindowsAppConfig()

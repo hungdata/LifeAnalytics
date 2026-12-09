@@ -97,17 +97,19 @@ jobs:
             throw "LifeAnalytics.exe was not found under windows_app/ after build_windows.ps1"
           }
           Write-Host "Running smoke tests against $($exe.FullName)"
-          $headJson = & $exe.FullName --headless-once | Out-String
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $headParsed = $headJson | ConvertFrom-Json
+          $headOut = Join-Path $env:RUNNER_TEMP "ci_headless.json"
+          $shieldOut = Join-Path $env:RUNNER_TEMP "ci_shield.json"
+          $p1 = Start-Process -FilePath $exe.FullName -ArgumentList @("--headless-once", "--out", $headOut) -Wait -PassThru -NoNewWindow
+          if ($p1.ExitCode -ne 0) { exit $p1.ExitCode }
+          $headParsed = Get-Content -LiteralPath $headOut -Raw -Encoding UTF8 | ConvertFrom-Json
           if ($headParsed.source -ne "windows_native_app" -or $headParsed.supported_browsers_count -ne 24) {
-            throw "Unexpected --headless-once payload: $headJson"
+            throw "Unexpected --headless-once payload"
           }
-          $shieldJson = & $exe.FullName --verify-shield-self-test | Out-String
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $shieldParsed = $shieldJson | ConvertFrom-Json
+          $p2 = Start-Process -FilePath $exe.FullName -ArgumentList @("--verify-shield-self-test", "--out", $shieldOut) -Wait -PassThru -NoNewWindow
+          if ($p2.ExitCode -ne 0) { exit $p2.ExitCode }
+          $shieldParsed = Get-Content -LiteralPath $shieldOut -Raw -Encoding UTF8 | ConvertFrom-Json
           if ($shieldParsed.status -ne "ok" -or $shieldParsed.window_width -ne 560 -or $shieldParsed.window_height -ne 390) {
-            throw "Unexpected --verify-shield-self-test payload: $shieldJson"
+            throw "Unexpected --verify-shield-self-test payload"
           }
 
       - name: Upload LifeAnalytics-Windows.zip artifact
@@ -117,5 +119,107 @@ jobs:
           if-no-files-found: error
           path: |
             windows_app/dist/LifeAnalytics-Windows.zip
+            windows_app/dist/LifeAnalytics-Windows.zip.sha256
             windows_app/build/LifeAnalytics-Windows.zip
             LifeAnalytics-Windows.zip
+
+  macos-native-build:
+    name: Native macOS .app Build & Smoke Test (Swift/SwiftUI)
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: macos-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11 on macOS
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run macOS native app pytest suite
+        env:
+          PYTHONPATH: ${{ github.workspace }}
+          TIMEZONE: Asia/Ho_Chi_Minh
+        run: |
+          pytest -v macos_app/tests
+
+      - name: Build LifeAnalytics.app & LifeAnalytics-macOS.zip
+        run: |
+          bash ./macos_app/build_app.sh
+          cd macos_app/dist
+          shasum -a 256 LifeAnalytics-macOS.zip > LifeAnalytics-macOS.zip.sha256
+
+      - name: Upload LifeAnalytics-macOS.zip artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LifeAnalytics-macOS
+          if-no-files-found: error
+          path: |
+            macos_app/dist/LifeAnalytics-macOS.zip
+            macos_app/dist/LifeAnalytics-macOS.zip.sha256
+
+  publish-release:
+    name: Publish Multi-OS GitHub Release (Latest)
+    needs: [lint-and-test, windows-native-build, macos-native-build]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download built Windows & macOS release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release_artifacts
+
+      - name: Assemble assets & publish Latest GitHub Release via gh CLI
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          mkdir -p release_bundle
+          find release_artifacts -type f \( -name "*.zip" -o -name "*.sha256" \) -exec cp -f {} release_bundle/ \;
+
+          if [ ! -f release_bundle/LifeAnalytics-Chrome-Extension.zip ]; then
+            gh release download --pattern "LifeAnalytics-Chrome-Extension.zip" --dir release_bundle --clobber \
+              || gh release download v2.1 --pattern "LifeAnalytics-Chrome-Extension.zip" --dir release_bundle --clobber \
+              || echo "Note: No prior LifeAnalytics-Chrome-Extension.zip found to carry forward."
+          fi
+
+          test -s release_bundle/LifeAnalytics-Windows.zip
+          test -s release_bundle/LifeAnalytics-macOS.zip
+          ls -lh release_bundle/
+
+          TAG="v2.2"
+          TITLE="LifeAnalytics v2.2 (Multi-OS Native macOS & Windows 10/11 + Google Auto-Pair)"
+          NOTES=$(cat <<EOF
+          Automated multi-OS native release built from commit ${GITHUB_SHA::7}:
+          - **LifeAnalytics-Windows.zip**: Native Windows 10/11 System Tray App (\`LifeAnalytics.exe\`, 24-browser UI Automation, WASAPI audio peak meter, 64-bit idle + \`Win+L\` lock detection, 560x390 non-locking Hyper-Focus Shield, Zero-UAC \`HKCU\` \`lifeanalytics://\` Google PKCE pairing).
+          - **LifeAnalytics-macOS.zip**: Native Swift/SwiftUI macOS Menu Bar App (\`LifeAnalytics.app\`, 22-browser AppleEvents, CoreAudio, 2-layer FocusTime Shield).
+          - **LifeAnalytics-Chrome-Extension.zip**: Companion Chromium Browser Extension.
+          EOF
+          )
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release_bundle/* --clobber
+            gh release edit "$TAG" --title "$TITLE" --notes "$NOTES" --latest
+          else
+            gh release create "$TAG" release_bundle/* \
+              --target "$GITHUB_SHA" \
+              --title "$TITLE" \
+              --notes "$NOTES" \
+              --latest
+          fi
