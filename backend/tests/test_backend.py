@@ -19,6 +19,9 @@ def test_schema_sql_defines_all_6_unified_la_tables() -> None:
 
     schema_path = Path(__file__).resolve().parents[1] / "sql" / "schema.sql"
     sql_text = schema_path.read_text(encoding="utf-8")
+    assert not any(
+        line.lstrip().startswith("#") for line in sql_text.splitlines()
+    ), "PostgreSQL DDL must use '--' comments, never '#'"
     expected_tables = {
         "la_users",
         "la_device_tokens",
@@ -31,6 +34,7 @@ def test_schema_sql_defines_all_6_unified_la_tables() -> None:
         re.findall(r"CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+([a-zA-Z0-9_]+)", sql_text, re.IGNORECASE)
     )
     assert expected_tables == found
+    assert len(found) == 6
     assert "macOS / Windows / Browser" in sql_text
     assert persistence.SCHEMA_SQL.strip() == sql_text.strip()
 

@@ -34,8 +34,10 @@ def test_deepwork_portal_uses_bright_palette() -> None:
     assert "#1D63ED" in portal
     assert "/health" in portal
     assert "http://127.0.0.1:8501" in portal
+    assert "macOS, Windows" in portal
     assert "Mở bảng điều khiển chính" in portal
     assert "Kiểm tra trạng thái" in portal
+    assert " — " not in portal
 
 
 def test_validate_focus_session_payload_enforces_non_negative_metrics() -> None:

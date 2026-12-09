@@ -1,7 +1,7 @@
-# =============================================================================
-# LifeAnalytics — Unified PostgreSQL 16 Schema (Active Multi-User Runtime)
-# Matches `backend/app/persistence.py` (`la_*` per-user isolated tables).
-# =============================================================================
+-- =============================================================================
+-- LifeAnalytics — Unified PostgreSQL 16 Schema (Active Multi-User Runtime)
+-- Matches `backend/app/persistence.py` (`la_*` per-user isolated tables).
+-- =============================================================================
 
 -- 1. Users directory
 CREATE TABLE IF NOT EXISTS la_users (
