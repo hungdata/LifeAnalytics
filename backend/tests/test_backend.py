@@ -14,29 +14,25 @@ from backend.app.privacy import sanitize_text, sanitize_url
 client = TestClient(app)
 
 
-def test_schema_sql_defines_all_12_tables_with_productivity_level() -> None:
+def test_schema_sql_defines_all_6_unified_la_tables() -> None:
+    from backend.app import persistence
+
     schema_path = Path(__file__).resolve().parents[1] / "sql" / "schema.sql"
     sql_text = schema_path.read_text(encoding="utf-8")
     expected_tables = {
-        "users",
-        "web_sessions_auth",
-        "activity_categories",
-        "raw_events",
-        "activity_events",
-        "classification_feedback",
-        "focus_sessions",
-        "tab_switch_logs",
-        "daily_metrics",
-        "weekly_metrics",
-        "user_goals",
-        "insights",
+        "la_users",
+        "la_device_tokens",
+        "la_user_state",
+        "la_events",
+        "la_pair_sessions",
+        "la_state",
     }
     found = set(
         re.findall(r"CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+([a-zA-Z0-9_]+)", sql_text, re.IGNORECASE)
     )
-    assert expected_tables.issubset(found)
-    assert len(found) == 12
-    assert "macos_native_app" in sql_text
+    assert expected_tables == found
+    assert "macOS / Windows / Browser" in sql_text
+    assert persistence.SCHEMA_SQL.strip() == sql_text.strip()
 
 
 def test_live_heartbeat_2_level_focustime_and_daily_review_shifts() -> None:
@@ -238,7 +234,9 @@ def test_root_deepwork_portal_renders_bright_html() -> None:
     assert "text/html" in resp.headers.get("content-type", "")
     assert "LifeAnalytics" in resp.text
     assert "#F7FBFF" in resp.text
-    assert "/api/v1/live/status" in resp.text
+    assert "/health" in resp.text
+    assert "Mở bảng điều khiển chính" in resp.text
+    assert "macOS, Windows" in resp.text
 
 
 def test_api_key_guard_only_when_configured(monkeypatch) -> None:
@@ -780,3 +778,319 @@ def test_focustime_exempts_safe_search_and_deep_work_time_shield_without_env(mon
     assert fb_body["focustime"]["blocked_attempts"] == 1
 
     client.post("/api/v1/focustime/stop", json={"user_id": "fp_tester"})
+
+
+def test_windows_native_app_heartbeat_permissions_focustime_and_live_nudge() -> None:
+    repo.reset()
+    t0 = datetime.now(timezone.utc) - timedelta(seconds=12)
+
+    ft = client.post(
+        "/api/v1/focustime/start",
+        json={"user_id": "win_tester", "target_minutes": 45, "block_level": 2},
+    ).json()
+    assert ft["is_active"] is True
+    assert ft["block_level"] == 2
+
+    # 1. Visual Studio (`devenv.exe`) with Windows user path in title -> +2 Coding, PII path redacted, not blocked
+    r_vs = client.post(
+        "/api/v1/live/heartbeat",
+        json={
+            "user_id": "win_tester",
+            "source": "windows_native_app",
+            "os_platform": "windows",
+            "app_name": "devenv.exe",
+            "app_category": "windows.category.developer",
+            "window_title": r"C:\Users\nguyen_van\source\repos\LifeAnalytics\Program.cs - Microsoft Visual Studio",
+            "idle_seconds": 0.3,
+            "uia_available": True,
+            "ax_trusted": True,
+            "automation_status": "uia_ready",
+            "timestamp": t0.isoformat(),
+        },
+    )
+    assert r_vs.status_code == 200
+    vs_body = r_vs.json()
+    assert vs_body["productivity_level"] == 2
+    assert vs_body["category"] == "Coding"
+    assert vs_body["focustime"]["should_block"] is False
+
+    status = client.get("/api/v1/live/status", params={"user_id": "win_tester"}).json()
+    assert status["current_activity"]["source"] == "windows_native_app"
+    assert status["current_activity"]["os_platform"] == "windows"
+    assert "nguyen_van" not in status["current_activity"]["title"]
+    assert "C:\\Users\\[REDACTED_USER]\\" in status["current_activity"]["title"]
+    assert status["permissions"]["os_platform"] == "windows"
+    assert status["permissions"]["uia_available"] is True
+    assert status["permissions"]["ax_trusted"] is True
+    assert status["permissions"]["automation_status"] == "uia_ready"
+    assert status["permissions"]["pending_prompt"] is False
+    assert status["live_ai_suggestion"]["os_label"] == "Windows"
+
+    # 2. Windows game (`Valorant.exe` / `windows.category.games`) -> -2 Entertainment, blocked under FocusTime
+    r_game = client.post(
+        "/api/v1/live/heartbeat",
+        json={
+            "user_id": "win_tester",
+            "source": "windows_native_app",
+            "os_platform": "windows",
+            "app_name": "VALORANT-Win64-Shipping.exe",
+            "app_category": "windows.category.games",
+            "window_title": "VALORANT",
+            "idle_seconds": 0.1,
+            "uia_available": True,
+            "timestamp": (t0 + timedelta(seconds=4)).isoformat(),
+        },
+    ).json()
+    assert r_game["productivity_level"] == -2
+    assert r_game["category"] == "Entertainment"
+    assert r_game["focustime"]["should_block"] is True
+
+    # 3. Microsoft Teams (`ms-teams.exe`) -> +1 Productivity, blocked as comm under Strict Level 2
+    r_teams = client.post(
+        "/api/v1/live/heartbeat",
+        json={
+            "user_id": "win_tester",
+            "source": "windows_native_app",
+            "os_platform": "windows",
+            "app_name": "ms-teams.exe",
+            "app_category": "windows.category.communication",
+            "window_title": "Sprint Planning | Microsoft Teams",
+            "idle_seconds": 0.2,
+            "timestamp": (t0 + timedelta(seconds=8)).isoformat(),
+        },
+    ).json()
+    assert r_teams["productivity_level"] == 1
+    assert r_teams["category"] == "Productivity"
+    assert r_teams["focustime"]["should_block"] is True
+
+    client.post("/api/v1/focustime/stop", json={"user_id": "win_tester"})
+
+
+def test_cross_platform_desktop_request_permissions_endpoint(monkeypatch) -> None:
+    import subprocess
+    import sys
+
+    repo.reset()
+    now_utc = datetime.now(timezone.utc)
+
+    # 1. Active Windows native app polling -> resolves "windows" from heartbeat, queues prompt, skips fallback launch
+    client.post(
+        "/api/v1/live/heartbeat",
+        json={
+            "user_id": "perm_win_live",
+            "source": "windows_native_app",
+            "os_platform": "windows",
+            "app_name": "WindowsTerminal.exe",
+            "window_title": "PowerShell 7",
+            "uia_available": False,
+            "automation_status": "degraded",
+            "timestamp": now_utc.isoformat(),
+        },
+    )
+    trig_live = client.post(
+        "/api/v1/desktop/request-permissions",
+        json={"user_id": "perm_win_live", "os_platform": "auto", "open_settings_immediately": True},
+    )
+    assert trig_live.status_code == 200
+    assert trig_live.json() == {
+        "status": "queued",
+        "user_id": "perm_win_live",
+        "os_platform": "windows",
+        "native_app_polling": True,
+        "opened_settings_fallback": False,
+    }
+    st_queued = client.get("/api/v1/live/status", params={"user_id": "perm_win_live"}).json()
+    assert st_queued["permissions"]["pending_prompt"] is True
+
+    next_hb = client.post(
+        "/api/v1/live/heartbeat",
+        json={
+            "user_id": "perm_win_live",
+            "source": "windows_native_app",
+            "os_platform": "windows",
+            "app_name": "WindowsTerminal.exe",
+            "window_title": "PowerShell 7",
+            "uia_available": True,
+            "automation_status": "uia_ready",
+            "timestamp": (now_utc + timedelta(seconds=2)).isoformat(),
+        },
+    ).json()
+    assert next_hb["trigger_permission_prompt"] is True
+    st_cleared = client.get("/api/v1/live/status", params={"user_id": "perm_win_live"}).json()
+    assert st_cleared["permissions"]["pending_prompt"] is False
+    assert st_cleared["permissions"]["uia_available"] is True
+
+    # 2. No native app polling on win32 host -> opens `ms-settings:privacy` fallback
+    launched_cmds: list[list[str]] = []
+
+    def fake_popen(cmd, **_kwargs):
+        launched_cmds.append(list(cmd))
+
+        class _DummyProc:
+            pid = 4321
+
+        return _DummyProc()
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
+
+    trig_cold_win = client.post(
+        "/api/v1/desktop/request-permissions",
+        json={"user_id": "perm_win_cold", "os_platform": "auto", "open_settings_immediately": True},
+    ).json()
+    assert trig_cold_win == {
+        "status": "queued",
+        "user_id": "perm_win_cold",
+        "os_platform": "windows",
+        "native_app_polling": False,
+        "opened_settings_fallback": True,
+    }
+    assert any("ms-settings:privacy" in arg for arg in launched_cmds[-1])
+
+    # 3. Explicit macos fallback on darwin host -> opens Privacy_Automation System Settings
+    monkeypatch.setattr(sys, "platform", "darwin")
+    trig_cold_mac = client.post(
+        "/api/v1/desktop/request-permissions",
+        json={"user_id": "perm_mac_cold", "os_platform": "macos", "open_settings_immediately": True},
+    ).json()
+    assert trig_cold_mac["os_platform"] == "macos"
+    assert trig_cold_mac["opened_settings_fallback"] is True
+    assert any("Privacy_Automation" in arg for arg in launched_cmds[-1])
+
+
+def test_windows_pii_path_redaction_and_credential_manager_exclusion() -> None:
+    from backend.app.privacy import is_excluded_web_source
+
+    repo.reset()
+    samples = [
+        (r"Editing C:\Users\alice\Documents\notes.md - Notepad++", "alice"),
+        (r"D:\Users\bob_dev\AppData\Roaming\LifeAnalytics\config.json", "bob_dev"),
+        ("VS Code - C:/Users/carol99/workspace/api_server.py", "carol99"),
+        (r"\\?\C:\Users\dave_admin\secrets\token.txt", "dave_admin"),
+        (r"\\FILESRV01\c$\Users\eve_ops\finance.xlsx", "eve_ops"),
+        (r"\Device\HarddiskVolume3\Users\frank_sec\audit.log", "frank_sec"),
+    ]
+    for raw, secret_user in samples:
+        cleaned = sanitize_text(raw)
+        assert secret_user not in cleaned, f"Leaked {secret_user} in {cleaned}"
+        assert "C:\\Users\\[REDACTED_USER]\\" in cleaned
+
+    clean_file_url = sanitize_url("file:///C:/Users/alice/Documents/algorithm.pdf")
+    assert "alice" not in clean_file_url
+    assert "[REDACTED_USER]" in clean_file_url
+
+    for app_name, win_title in (
+        ("CredentialUIBroker.exe", "Windows Security"),
+        ("explorer.exe", "Credential Manager"),
+        ("KeePass.exe", "Database.kdbx - KeePass"),
+        ("ApplicationFrameHost.exe", "Microsoft Authenticator"),
+        ("control.exe", "Quản lý thông tin xác thực"),
+    ):
+        assert is_excluded_web_source(win_title, "", app_name) is True
+        hb = client.post(
+            "/api/v1/live/heartbeat",
+            json={
+                "user_id": "win_priv_user",
+                "source": "windows_native_app",
+                "os_platform": "windows",
+                "app_name": app_name,
+                "window_title": win_title,
+                "idle_seconds": 0.0,
+            },
+        )
+        assert hb.status_code == 200
+        assert hb.json()["status"] == "ignored_privacy_blacklist"
+
+
+def test_focustime_youtube_per_link_study_allowed_and_gaming_blocked() -> None:
+    repo.reset()
+    t0 = datetime(2026, 12, 8, 2, 0, 0, tzinfo=timezone.utc)
+
+    client.post(
+        "/api/v1/focustime/start",
+        json={"user_id": "yt_student", "target_minutes": 30, "block_level": 1},
+    )
+
+    # Even if user previously submitted bare 'youtube.com' to custom blocklist, study videos must remain accessible
+    blk_res = client.post(
+        "/api/v1/focustime/blocklist",
+        json={"user_id": "yt_student", "target_app_or_domain": "youtube.com"},
+    ).json()
+    assert blk_res["target"] == "youtube.com/shorts"
+
+    # 1. Opening YouTube Home to search for lessons -> NOT blocked
+    hb_home = client.post(
+        "/api/v1/live/heartbeat",
+        json={
+            "user_id": "yt_student",
+            "source": "macos_native_app",
+            "app_name": "Google Chrome",
+            "domain": "youtube.com",
+            "window_title": "YouTube",
+            "url": "https://www.youtube.com/",
+            "idle_seconds": 0.2,
+            "timestamp": t0.isoformat(),
+        },
+    ).json()
+    assert hb_home["focustime"]["should_block"] is False
+
+    # 2. Watching a Gaming YouTube link -> BLOCKED with video-scoped dynamic_block_key
+    hb_game = client.post(
+        "/api/v1/live/heartbeat",
+        json={
+            "user_id": "yt_student",
+            "source": "macos_native_app",
+            "app_name": "Google Chrome",
+            "domain": "youtube.com",
+            "window_title": "Valorant Highlight Thách Đấu - YouTube",
+            "url": "https://www.youtube.com/watch?v=GAME9998887",
+            "idle_seconds": 0.2,
+            "timestamp": (t0 + timedelta(seconds=3)).isoformat(),
+        },
+    ).json()
+    assert hb_game["productivity_level"] == -2
+    assert hb_game["focustime"]["should_block"] is True
+    assert hb_game["focustime"]["blocked_target"] == "youtube.com/watch?v=GAME9998887"
+    assert hb_game["focustime"]["dynamic_block_key"] == "yt:v:game9998887"
+
+    # 3. Switching right afterward to a Study YouTube link -> ALLOWED (+2 Education)
+    hb_study = client.post(
+        "/api/v1/live/heartbeat",
+        json={
+            "user_id": "yt_student",
+            "source": "macos_native_app",
+            "app_name": "Google Chrome",
+            "domain": "youtube.com",
+            "window_title": "Bài giảng Giải tích 1: Giới hạn và Liên tục - YouTube",
+            "url": "https://www.youtube.com/watch?v=STUDY111222",
+            "idle_seconds": 0.2,
+            "timestamp": (t0 + timedelta(seconds=6)).isoformat(),
+        },
+    ).json()
+    assert hb_study["productivity_level"] == 2
+    assert hb_study["focustime"]["should_block"] is False
+
+    # 4. Direct `/api/v1/ai/classify-youtube` endpoint
+    cls_study = client.post(
+        "/api/v1/ai/classify-youtube",
+        json={
+            "user_id": "yt_student",
+            "url": "https://www.youtube.com/watch?v=STUDY111222",
+            "window_title": "Full Course Python & FastAPI cho người mới",
+        },
+    )
+    assert cls_study.status_code == 200
+    assert cls_study.json()["should_block_in_focustime"] is False
+    assert cls_study.json()["verdict"] == "allow_study"
+
+    cls_game = client.post(
+        "/api/v1/ai/classify-youtube",
+        json={
+            "user_id": "yt_student",
+            "url": "https://www.youtube.com/watch?v=GAME9998887",
+            "window_title": "Liên Quân Mobile Leo Rank Cao Thủ Gameplay",
+        },
+    )
+    assert cls_game.status_code == 200
+    assert cls_game.json()["should_block_in_focustime"] is True
+    assert cls_game.json()["verdict"] == "block_distraction"

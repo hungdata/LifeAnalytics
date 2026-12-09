@@ -1,4 +1,4 @@
-name: LifeAnalytics RescueTime AI & Native macOS CI
+name: LifeAnalytics RescueTime AI · Native macOS & Windows CI
 
 on:
   push:
@@ -11,9 +11,9 @@ permissions:
 
 jobs:
   lint-and-test:
-    name: Ruff Lint & 6-Suite Pytest Gate (Python 3.11)
+    name: Ruff Lint & 7-Suite Pytest Gate (Python 3.11)
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 10
 
     steps:
       - name: Checkout repository
@@ -30,17 +30,92 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Run Ruff syntax & undefined-name checks
+      - name: Run Ruff syntax & undefined-name checks across all 8 packages
         run: |
-          ruff check --select E9,F63,F7,F82 data_pipeline ml_engine backend web_workspace desktop_agent macos_app dashboard
+          ruff check --select E9,F63,F7,F82 data_pipeline ml_engine backend web_workspace desktop_agent macos_app windows_app dashboard
 
-      - name: Compile Streamlit RescueTime AI dashboard
+      - name: Compile Streamlit dashboard & web Focus Room portal
         run: |
-          python -m py_compile dashboard/streamlit_app.py
+          python -m py_compile dashboard/streamlit_app.py web_workspace/focus_room.py
 
-      - name: Run full pytest suite across all 6 modules
+      - name: Run full pytest suite across all 7 modules
         env:
           PYTHONPATH: ${{ github.workspace }}
           TIMEZONE: Asia/Ho_Chi_Minh
         run: |
-          pytest -v data_pipeline/tests ml_engine/tests backend/tests web_workspace/tests desktop_agent/tests macos_app/tests
+          pytest -v data_pipeline/tests ml_engine/tests backend/tests web_workspace/tests desktop_agent/tests macos_app/tests windows_app/tests
+
+      - name: Smoke-test Windows native app headless & Hyper-Focus Shield contracts
+        env:
+          PYTHONPATH: ${{ github.workspace }}
+          TIMEZONE: Asia/Ho_Chi_Minh
+        run: |
+          python -m windows_app --headless-once
+          python -m windows_app --verify-shield-self-test
+
+  windows-native-build:
+    name: Native Windows 10/11 .exe Build & Smoke Test (Python 3.11)
+    runs-on: windows-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11 on Windows
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install dependencies and PyInstaller
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Run Windows telemetry & native app pytest suites
+        shell: pwsh
+        env:
+          PYTHONPATH: ${{ github.workspace }}
+          TIMEZONE: Asia/Ho_Chi_Minh
+        run: |
+          pytest -v desktop_agent/tests windows_app/tests
+
+      - name: Build LifeAnalytics.exe & LifeAnalytics-Windows.zip via PowerShell
+        shell: pwsh
+        env:
+          PYTHONPATH: ${{ github.workspace }}
+        run: |
+          pwsh -File windows_app/build_windows.ps1
+
+      - name: Execute LifeAnalytics.exe CLI smoke tests on real Windows
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem -Path windows_app -Recurse -Filter "LifeAnalytics.exe" | Select-Object -First 1
+          if (-not $exe) {
+            throw "LifeAnalytics.exe was not found under windows_app/ after build_windows.ps1"
+          }
+          Write-Host "Running smoke tests against $($exe.FullName)"
+          $headJson = & $exe.FullName --headless-once | Out-String
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $headParsed = $headJson | ConvertFrom-Json
+          if ($headParsed.source -ne "windows_native_app" -or $headParsed.supported_browsers_count -ne 24) {
+            throw "Unexpected --headless-once payload: $headJson"
+          }
+          $shieldJson = & $exe.FullName --verify-shield-self-test | Out-String
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $shieldParsed = $shieldJson | ConvertFrom-Json
+          if ($shieldParsed.status -ne "ok" -or $shieldParsed.window_width -ne 560 -or $shieldParsed.window_height -ne 390) {
+            throw "Unexpected --verify-shield-self-test payload: $shieldJson"
+          }
+
+      - name: Upload LifeAnalytics-Windows.zip artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LifeAnalytics-Windows
+          if-no-files-found: error
+          path: |
+            windows_app/dist/LifeAnalytics-Windows.zip
+            windows_app/build/LifeAnalytics-Windows.zip
+            LifeAnalytics-Windows.zip

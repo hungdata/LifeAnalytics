@@ -1,19 +1,142 @@
-"""Unit tests for the macOS / Cross-Platform RescueTime Desktop Collector & 22-Browser Registry."""
+"""Unit tests for the macOS & Windows 10/11 RescueTime Desktop Collector (22 macOS + 24 Windows Browsers)."""
 
 from __future__ import annotations
 
 import subprocess
+import sys
+from typing import Any
 
 import pytest
+import requests
 
+import desktop_agent
 from desktop_agent.rescuetime_agent import (
     ALL_SUPPORTED_BROWSER_BUNDLE_IDS,
+    DesktopSnapshot,
     collect_desktop_snapshot,
     parse_ioreg_idle_seconds,
     parse_lsappinfo_bundle_id,
     parse_lsappinfo_name,
     redirect_macos_browser_tab,
+    run_agent_loop,
 )
+from desktop_agent.win32_telemetry import (
+    ALL_WINDOWS_BROWSER_EXES,
+    WINDOWS_CHROMIUM_BROWSERS,
+    WINDOWS_GECKO_AND_OTHER_BROWSERS,
+    classify_windows_exe_category,
+    clear_uia_address_cache,
+    collect_windows_observation,
+    compute_idle_seconds_from_ticks,
+    infer_windows_browser_context_from_title,
+    minimize_windows_window,
+    normalize_omnibox_url,
+    redirect_windows_browser_tab,
+)
+
+
+class _MockWin32Adapter:
+    """Deterministic Win32/UIA/WASAPI/LockScreen test double for cross-OS verification."""
+
+    def __init__(
+        self,
+        *,
+        hwnd: int = 10100,
+        window_title: str = "Visual Studio Code",
+        pid: int = 4200,
+        child_pids: list[int] | None = None,
+        process_paths: dict[int, str] | None = None,
+        version_meta: dict[str, tuple[str, str]] | None = None,
+        registry_publishers: dict[str, str] | None = None,
+        last_input_tick_ms: int = 100_000,
+        tick_count64_ms: int = 104_500,
+        locked: bool = False,
+        audio_peak: float = 0.0,
+        uia_available: bool = True,
+        omnibox_url: str = "",
+    ) -> None:
+        self.hwnd = hwnd
+        self.window_title = window_title
+        self.pid = pid
+        self.child_pids = list(child_pids or [])
+        self.process_paths = dict(
+            process_paths
+            or {
+                pid: r"C:\Users\dev\AppData\Local\Programs\Microsoft VS Code\Code.exe",
+            }
+        )
+        self.version_meta = dict(version_meta or {})
+        self.registry_publishers = dict(registry_publishers or {})
+        self.last_input_tick_ms = last_input_tick_ms
+        self.tick_count64_ms = tick_count64_ms
+        self.locked = locked
+        self.audio_peak = audio_peak
+        self.uia_available = uia_available
+        self.omnibox_url = omnibox_url
+        self.address_bar_reads = 0
+        self.redirect_calls: list[tuple[int, str, str]] = []
+        self.minimized_hwnds: list[int] = []
+
+    def get_foreground_window(self) -> int:
+        return self.hwnd
+
+    def get_window_text(self, hwnd: int) -> str:
+        return self.window_title if hwnd == self.hwnd else ""
+
+    def get_window_pid(self, hwnd: int) -> int:
+        return self.pid if hwnd == self.hwnd else 0
+
+    def enum_child_window_pids(self, _hwnd: int) -> list[int]:
+        return list(self.child_pids)
+
+    def get_process_image_path(self, pid: int) -> str:
+        return self.process_paths.get(pid, "")
+
+    def get_file_version_metadata(self, exe_path: str) -> tuple[str, str]:
+        return self.version_meta.get(exe_path, ("", ""))
+
+    def query_registry_publisher(self, exe_name: str, _exe_path: str = "") -> str:
+        return self.registry_publishers.get(exe_name.lower(), "")
+
+    def get_last_input_tick_ms(self) -> int:
+        return self.last_input_tick_ms
+
+    def get_tick_count64_ms(self) -> int:
+        return self.tick_count64_ms
+
+    def is_workstation_locked(self) -> bool:
+        return self.locked
+
+    def get_audio_peak_value(self) -> float:
+        return self.audio_peak
+
+    def is_uia_available(self) -> bool:
+        return self.uia_available
+
+    def read_browser_address_bar(
+        self,
+        _hwnd: int,
+        _exe_name: str = "",
+        _window_title: str = "",
+    ) -> tuple[str, bool]:
+        self.address_bar_reads += 1
+        return self.omnibox_url, self.uia_available
+
+    def redirect_browser_tab(self, hwnd: int, exe_name: str, shield_url: str) -> bool:
+        self.redirect_calls.append((hwnd, exe_name, shield_url))
+        self.omnibox_url = shield_url
+        return True
+
+    def minimize_window(self, hwnd: int) -> bool:
+        if hwnd <= 0:
+            return False
+        self.minimized_hwnds.append(hwnd)
+        return True
+
+
+# =============================================================================
+# macOS Regression Tests
+# =============================================================================
 
 
 def test_parse_ioreg_hid_idle_nanoseconds() -> None:
@@ -34,6 +157,24 @@ def test_collect_desktop_snapshot_returns_valid_real_structure() -> None:
     assert snap.source == "desktop_agent"
     assert isinstance(snap.app_name, str) and len(snap.app_name) > 0
     assert snap.idle_seconds >= 0.0
+    assert isinstance(snap.os_platform, str) and len(snap.os_platform) > 0
+
+
+def test_desktop_snapshot_positional_backwards_compatibility() -> None:
+    snap = DesktopSnapshot(
+        "desktop_agent",
+        "Arc",
+        "company.thebrowser.Browser",
+        "github.com",
+        "LifeAnalytics",
+        "https://github.com/hungdata/LifeAnalytics",
+        1.25,
+        False,
+        "2026-12-07T00:00:00+00:00",
+    )
+    assert snap.app_category == ""
+    assert snap.os_platform == ""
+    assert hasattr(desktop_agent, "collect_windows_observation")
 
 
 def test_redirect_macos_browser_tab_url_and_guard(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -77,3 +218,386 @@ def test_redirect_macos_browser_tab_url_and_guard(monkeypatch: pytest.MonkeyPatc
     )
     escaped_script = recorded_cmds[2][-1]
     assert r'\"test\"' in escaped_script
+
+
+# =============================================================================
+# Windows 10/11 Scale-Up Telemetry Tests (Contract A)
+# =============================================================================
+
+
+def test_windows_24_browsers_registry_and_uia_enrichment_with_cache() -> None:
+    clear_uia_address_cache()
+    assert len(WINDOWS_CHROMIUM_BROWSERS) == 16
+    assert len(WINDOWS_GECKO_AND_OTHER_BROWSERS) == 8
+    assert len(ALL_WINDOWS_BROWSER_EXES) == 24
+    assert WINDOWS_CHROMIUM_BROWSERS.isdisjoint(WINDOWS_GECKO_AND_OTHER_BROWSERS)
+
+    for idx, exe_name in enumerate(sorted(ALL_WINDOWS_BROWSER_EXES), start=1):
+        pid = 5000 + idx
+        exe_path = rf"C:\Program Files\Browsers\{exe_name}"
+        adapter = _MockWin32Adapter(
+            hwnd=20000 + idx,
+            window_title="hungdata/LifeAnalytics - Pull Requests",
+            pid=pid,
+            process_paths={pid: exe_path},
+            omnibox_url="www.github.com/hungdata/LifeAnalytics/pulls",
+            uia_available=True,
+        )
+        obs1 = collect_windows_observation(enrich_browser=True, adapter=adapter)
+        assert obs1.exe_name == exe_name
+        assert obs1.domain == "github.com"
+        assert obs1.url == "https://www.github.com/hungdata/LifeAnalytics/pulls"
+        assert obs1.uia_available is True
+        assert obs1.automation_status == "granted"
+        assert obs1.app_category == ""
+        assert adapter.address_bar_reads == 1
+
+        # Second observation on same (hwnd, window_title) hits the cache without re-walking UIA
+        obs2 = collect_windows_observation(enrich_browser=True, adapter=adapter)
+        assert obs2.domain == "github.com"
+        assert adapter.address_bar_reads == 1
+
+        # Tab title change invalidates cache key and reads fresh omnibox URL
+        adapter.window_title = "Docs · Python 3.12"
+        adapter.omnibox_url = "https://docs.python.org/3/"
+        obs3 = collect_windows_observation(enrich_browser=True, adapter=adapter)
+        assert obs3.domain == "docs.python.org"
+        assert obs3.url == "https://docs.python.org/3/"
+        assert adapter.address_bar_reads == 2
+
+
+def test_normalize_omnibox_url_cases() -> None:
+    assert normalize_omnibox_url("github.com/hungdata/LifeAnalytics") == (
+        "github.com",
+        "https://github.com/hungdata/LifeAnalytics",
+    )
+    assert normalize_omnibox_url("www.wikipedia.org/wiki/Algorithms") == (
+        "wikipedia.org",
+        "https://www.wikipedia.org/wiki/Algorithms",
+    )
+    assert normalize_omnibox_url("localhost:8501/?focustime_blocked=1") == (
+        "localhost",
+        "http://localhost:8501/?focustime_blocked=1",
+    )
+    # Search phrases with spaces, single words, and browser internal schemes must be ignored
+    assert normalize_omnibox_url("distributed consensus raft paper") == ("", "")
+    assert normalize_omnibox_url("python") == ("", "")
+    assert normalize_omnibox_url("chrome://settings/privacy") == ("", "")
+    assert normalize_omnibox_url("edge://newtab") == ("", "")
+    assert normalize_omnibox_url("about:blank") == ("", "")
+
+
+def test_windows_browser_title_inference_edge_zwsp_and_exemptions() -> None:
+    # Microsoft Edge zero-width space (\u200b) + multi-tab suffix + profile name
+    edge_title = "Pull Request #42 · LifeAnalytics and 5 more pages - Personal - Microsoft\u200b Edge"
+    clean_t, dom = infer_windows_browser_context_from_title(edge_title)
+    assert clean_t == "Pull Request #42 · LifeAnalytics"
+    assert dom == "github.com"
+
+    # Vietnamese Edge multi-tab suffix
+    vi_edge = "Tài liệu Cấu trúc dữ liệu và 3 trang khác - Cá nhân - Microsoft\u200b Edge"
+    clean_vi, dom_vi = infer_windows_browser_context_from_title(vi_edge)
+    assert clean_vi == "Tài liệu Cấu trúc dữ liệu"
+    assert dom_vi == ""
+
+    # Firefox em-dash suffix
+    ff_title = "AsyncIO Event Loop — Stack Overflow — Mozilla Firefox"
+    clean_ff, dom_ff = infer_windows_browser_context_from_title(ff_title)
+    assert clean_ff == "AsyncIO Event Loop — Stack Overflow"
+    assert dom_ff == "stackoverflow.com"
+
+    # Safe-search exemptions: searching about social/video topics must NOT trigger distractor domains
+    _, g_dom = infer_windows_browser_context_from_title(
+        "facebook oauth2 pkce specification - Google Search - Google Chrome"
+    )
+    assert g_dom == "google.com"
+
+    _, bing_dom = infer_windows_browser_context_from_title(
+        "youtube data api quota - Search - Bing - Microsoft\u200b Edge"
+    )
+    assert bing_dom == "bing.com"
+
+    _, ddg_dom = infer_windows_browser_context_from_title(
+        "reddit distributed databases at DuckDuckGo — Zen Browser"
+    )
+    assert ddg_dom == "duckduckgo.com"
+
+    # FocusTime Shield exemption: even when blocked domain name appears in shield banner title
+    _, shield_dom = infer_windows_browser_context_from_title(
+        "Đã giữ nhịp tập trung · chặn facebook.com · deep-work-time - Brave",
+        dashboard_host="deep-work-time.streamlit.app",
+    )
+    assert shield_dom == "deep-work-time.streamlit.app"
+
+    # Title fallback when UIA is unavailable in collect_windows_observation
+    fallback_adapter = _MockWin32Adapter(
+        hwnd=3333,
+        window_title="LeetCode 75 Study Plan and 2 more pages - Work - Microsoft\u200b Edge",
+        pid=6100,
+        process_paths={6100: r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"},
+        uia_available=False,
+        omnibox_url="",
+    )
+    obs = collect_windows_observation(enrich_browser=True, adapter=fallback_adapter)
+    assert obs.window_title == "LeetCode 75 Study Plan"
+    assert obs.domain == "leetcode.com"
+    assert obs.uia_available is False
+    assert obs.automation_status == "title_fallback"
+
+
+def test_uwp_application_frame_host_unwrapping() -> None:
+    host_pid = 1200
+    uwp_child_pid = 7840
+    uwp_path = r"C:\Program Files\WindowsApps\4DF9E0F8.Netflix_7.0.0_x64\Netflix.exe"
+    adapter = _MockWin32Adapter(
+        hwnd=55000,
+        window_title="Netflix",
+        pid=host_pid,
+        child_pids=[host_pid, uwp_child_pid],
+        process_paths={
+            host_pid: r"C:\Windows\System32\ApplicationFrameHost.exe",
+            uwp_child_pid: uwp_path,
+        },
+        version_meta={uwp_path: ("Netflix", "Netflix, Inc.")},
+    )
+    obs = collect_windows_observation(enrich_browser=False, adapter=adapter)
+    assert obs.pid == uwp_child_pid
+    assert obs.exe_name == "netflix.exe"
+    assert obs.exe_path == uwp_path
+    assert obs.app_name == "Netflix"
+
+
+def test_64bit_idle_rollover_and_lock_screen_afk_enforcement() -> None:
+    # 32-bit LASTINPUTINFO.dwTime wraparound across 64-bit GetTickCount64 49.7-day boundary
+    idle_rollover = compute_idle_seconds_from_ticks(
+        last_input_tick_ms=0xFFFF_F0C0,
+        current_tick64_ms=0x1_0000_1000,
+    )
+    assert idle_rollover == 8.0
+
+    # 1. OpenInputDesktop workstation lock forces idle_seconds >= 120.0 even right after Win+L
+    locked_adapter = _MockWin32Adapter(
+        last_input_tick_ms=500_000,
+        tick_count64_ms=502_000,  # 2.0s since Win+L keypress
+        locked=True,
+    )
+    obs_locked = collect_windows_observation(enrich_browser=False, adapter=locked_adapter)
+    assert obs_locked.is_locked is True
+    assert obs_locked.idle_seconds == 120.0
+
+    # 2. Foreground LockApp.exe / LogonUI.exe also enforces is_locked=True and preserves >120s idle
+    for lock_exe, tick_now, expected_idle in (
+        ("LockApp.exe", 510_000, 120.0),
+        ("LogonUI.exe", 685_000, 185.0),
+    ):
+        lock_app_adapter = _MockWin32Adapter(
+            pid=900,
+            process_paths={900: rf"C:\Windows\SystemApps\{lock_exe}"},
+            last_input_tick_ms=500_000,
+            tick_count64_ms=tick_now,
+            locked=False,
+        )
+        obs_la = collect_windows_observation(enrich_browser=False, adapter=lock_app_adapter)
+        assert obs_la.is_locked is True
+        assert obs_la.idle_seconds == expected_idle
+
+
+def test_wasapi_audio_peak_threshold_and_headless_fallback() -> None:
+    silent_obs = collect_windows_observation(
+        enrich_browser=False,
+        adapter=_MockWin32Adapter(audio_peak=0.0),
+    )
+    assert silent_obs.is_audible is False
+
+    floor_obs = collect_windows_observation(
+        enrich_browser=False,
+        adapter=_MockWin32Adapter(audio_peak=0.0005),
+    )
+    assert floor_obs.is_audible is False
+
+    playing_obs = collect_windows_observation(
+        enrich_browser=False,
+        adapter=_MockWin32Adapter(audio_peak=0.032),
+    )
+    assert playing_obs.is_audible is True
+
+
+def test_classify_windows_exe_category_matrix() -> None:
+    # Games: Steam, Epic, Riot, Battle.net, XboxGames, GOG, UE Win64-Shipping, and publisher hint
+    assert (
+        classify_windows_exe_category(
+            "cs2.exe",
+            r"C:\Program Files (x86)\Steam\steamapps\common\Counter-Strike\cs2.exe",
+        )
+        == "windows.category.games"
+    )
+    assert classify_windows_exe_category("valorant-win64-shipping.exe") == "windows.category.games"
+    assert classify_windows_exe_category("epicgameslauncher.exe") == "windows.category.games"
+    assert classify_windows_exe_category("battle.net.exe") == "windows.category.games"
+    assert (
+        classify_windows_exe_category("forza.exe", r"D:\XboxGames\ForzaHorizon5\Content\forza.exe")
+        == "windows.category.games"
+    )
+    assert (
+        classify_windows_exe_category("witcher3.exe", r"C:\GOG Galaxy\Games\Witcher 3\witcher3.exe")
+        == "windows.category.games"
+    )
+    assert (
+        classify_windows_exe_category("customgame.exe", publisher="Riot Games, Inc.")
+        == "windows.category.games"
+    )
+
+    # Developer tools: IDEs, terminals, shells, Docker, Postman, SSMS
+    for dev_exe in (
+        "Code.exe",
+        "cursor.exe",
+        "windsurf.exe",
+        "devenv.exe",
+        "pycharm64.exe",
+        "idea64.exe",
+        "WindowsTerminal.exe",
+        "pwsh.exe",
+        "powershell.exe",
+        "wsl.exe",
+        "Docker Desktop.exe",
+        "Postman.exe",
+        "Ssms.exe",
+    ):
+        assert classify_windows_exe_category(dev_exe) == "windows.category.developer"
+
+    # Communication: Teams, Slack, Discord, Zalo, Telegram, Zoom
+    for comm_exe in (
+        "ms-teams.exe",
+        "slack.exe",
+        "discord.exe",
+        "Zalo.exe",
+        "Telegram.exe",
+        "Zoom.exe",
+    ):
+        assert classify_windows_exe_category(comm_exe) == "windows.category.communication"
+
+    # Productivity & Office: Word, Excel, PowerPoint, OneNote, Outlook, Notion, Obsidian
+    for prod_exe in (
+        "WINWORD.EXE",
+        "EXCEL.EXE",
+        "POWERPNT.EXE",
+        "ONENOTE.EXE",
+        "OUTLOOK.EXE",
+        "Notion.exe",
+        "Obsidian.exe",
+    ):
+        assert classify_windows_exe_category(prod_exe) == "windows.category.productivity"
+
+    # Browsers stay uncategorized ("") so domain-level rules govern productivity scoring
+    assert classify_windows_exe_category("msedge.exe", publisher="Microsoft Corporation") == ""
+    assert classify_windows_exe_category("firefox.exe", publisher="Mozilla Corporation") == ""
+
+
+def test_windows_browser_redirect_and_window_minimize(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("LIFE_ANALYTICS_DASHBOARD_URL", raising=False)
+    monkeypatch.delenv("STREAMLIT_DASHBOARD_URL", raising=False)
+
+    adapter = _MockWin32Adapter(
+        hwnd=7788,
+        window_title="Facebook - Mozilla Firefox",
+        pid=4411,
+        process_paths={4411: r"C:\Program Files\Mozilla Firefox\firefox.exe"},
+        omnibox_url="https://www.facebook.com/reel/123",
+    )
+
+    # Non-browser executable returns False without touching browser tabs
+    assert redirect_windows_browser_tab("notepad.exe", "notepad", adapter=adapter) is False
+    assert adapter.redirect_calls == []
+
+    # First redirect navigates active Firefox tab to FocusTime Shield
+    assert (
+        redirect_windows_browser_tab("firefox.exe", "facebook.com", hwnd=7788, adapter=adapter)
+        is True
+    )
+    assert len(adapter.redirect_calls) == 1
+    assert adapter.redirect_calls[0] == (
+        7788,
+        "firefox.exe",
+        "https://deep-work-time.streamlit.app/?focustime_blocked=1&domain=facebook.com",
+    )
+
+    # Second redirect sees focustime_blocked=1 already active and avoids infinite loop
+    assert (
+        redirect_windows_browser_tab("firefox.exe", "facebook.com", hwnd=7788, adapter=adapter)
+        is True
+    )
+    assert len(adapter.redirect_calls) == 1
+
+    # Window minimization validates positive HWND
+    assert minimize_windows_window(0, adapter=adapter) is False
+    assert minimize_windows_window(7788, adapter=adapter) is True
+    assert adapter.minimized_hwnds == [7788]
+
+
+def test_collect_desktop_snapshot_and_agent_loop_on_win32(monkeypatch: pytest.MonkeyPatch) -> None:
+    clear_uia_address_cache()
+    monkeypatch.setattr(sys, "platform", "win32")
+
+    browser_adapter = _MockWin32Adapter(
+        hwnd=8801,
+        window_title="TikTok - Make Your Day - Brave",
+        pid=5120,
+        process_paths={5120: r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe"},
+        omnibox_url="https://www.tiktok.com/@ trending".replace(" ", ""),
+        audio_peak=0.08,
+        last_input_tick_ms=200_000,
+        tick_count64_ms=203_500,
+    )
+    snap = collect_desktop_snapshot(enrich_browser=True, win32_adapter=browser_adapter)
+    assert snap.os_platform == "windows"
+    assert snap.bundle_id == "brave.exe"
+    assert snap.app_name == "Brave"
+    assert snap.domain == "tiktok.com"
+    assert snap.is_audible is True
+    assert snap.idle_seconds == 3.5
+
+    class _FakeResp:
+        ok = True
+
+        @staticmethod
+        def json() -> dict[str, Any]:
+            return {"status": "ok", "focustime": {"is_active": True, "should_block": True}}
+
+    posted_payloads: list[dict[str, Any]] = []
+
+    def _fake_post(self_session: Any, url: str, json: dict[str, Any], timeout: float) -> _FakeResp:
+        posted_payloads.append(json)
+        return _FakeResp()
+
+    monkeypatch.setattr(requests.Session, "post", _fake_post)
+
+    # 1. FocusTime block on Windows browser triggers redirect_windows_browser_tab
+    res_browser = run_agent_loop(
+        backend_url="http://127.0.0.1:8000",
+        user_id="win_test_user",
+        once=True,
+        api_key="la_dev_token123",
+        win32_adapter=browser_adapter,
+    )
+    assert res_browser["backend_delivered"] is True
+    assert posted_payloads[-1]["os_platform"] == "windows"
+    assert len(browser_adapter.redirect_calls) == 1
+
+    # 2. FocusTime block on native Windows game triggers minimize_windows_window
+    game_adapter = _MockWin32Adapter(
+        hwnd=9902,
+        window_title="Counter-Strike 2",
+        pid=6400,
+        process_paths={
+            6400: r"C:\Program Files (x86)\Steam\steamapps\common\Counter-Strike\cs2.exe"
+        },
+    )
+    res_game = run_agent_loop(
+        backend_url="http://127.0.0.1:8000",
+        user_id="win_test_user",
+        once=True,
+        win32_adapter=game_adapter,
+    )
+    assert res_game["backend_delivered"] is True
+    assert posted_payloads[-1]["app_category"] == "windows.category.games"
+    assert game_adapter.minimized_hwnds == [9902]

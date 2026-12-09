@@ -216,3 +216,12 @@ def test_compiled_macos_shield_self_test_runtime() -> None:
     assert payload["can_become_main"] is True
     assert payload["non_background_pixels"] > 2000
     assert payload["cobalt_bottom_pixels"] > 300
+
+
+def test_swift_youtube_per_video_isolation_invariants() -> None:
+    swift_src = (MACOS_DIR / "Sources" / "main.swift").read_text(encoding="utf-8")
+    assert "static func isMixedYouTubeHost(" in swift_src
+    assert "static func extractYouTubeVideoID(" in swift_src
+    assert "subtracting(mixedYouTubeHosts)" in swift_src
+    assert "onlyIfURLContains: ytVid" in swift_src
+    assert '"yt:v:\\(vid.lowercased())"' in swift_src

@@ -1,5 +1,5 @@
 # =============================================================================
-# LifeAnalytics — Pure-Web + OpenAI Edition Dependencies (Cloud-Lean)
+# LifeAnalytics — Pure-Web, Native macOS/Windows & OpenAI Dependencies
 # Deploys in <35s on Streamlit Community Cloud, Render, Railway & Docker
 # =============================================================================
 
@@ -12,9 +12,9 @@ fastapi>=0.110.0
 uvicorn[standard]>=0.29.0
 pydantic>=2.6.0
 psycopg2-binary>=2.9.9
-redis>=5.0.0
 streamlit>=1.42.0
 Authlib>=1.3.2
 plotly>=5.20.0
+Pillow>=10.2.0
 pytest>=8.0.0
 ruff>=0.4.0

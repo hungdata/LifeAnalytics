@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field, model_validator
 class LiveHeartbeatRequest(BaseModel):
     user_id: str = Field(default="local_user", max_length=64)
     source: str = Field(default="desktop_agent", max_length=40)
+    os_platform: str = Field(default="", max_length=32)
     app_name: str = Field(default="", max_length=120)
     app_category: str = Field(default="", max_length=120)
     domain: str = Field(default="", max_length=180)
@@ -19,12 +20,19 @@ class LiveHeartbeatRequest(BaseModel):
     idle_seconds: float = Field(default=0.0, ge=0.0)
     is_audible: bool = False
     ax_trusted: bool | None = None
+    uia_available: bool | None = None
     automation_status: str | None = Field(default=None, max_length=40)
     timestamp: datetime | None = None
 
 
 class MacOSPermissionTriggerRequest(BaseModel):
     user_id: str = Field(default="local_user", max_length=64)
+    open_settings_immediately: bool = True
+
+
+class DesktopPermissionTriggerRequest(BaseModel):
+    user_id: str = Field(default="local_user", max_length=64)
+    os_platform: str = Field(default="auto", max_length=32)
     open_settings_immediately: bool = True
 
 
@@ -46,19 +54,42 @@ class FocusTimeStopRequest(BaseModel):
 
 class FocusTimeRecordBlockRequest(BaseModel):
     user_id: str = Field(default="local_user", max_length=64)
-    blocked_target: str = Field(default="facebook.com", max_length=180)
+    blocked_target: str = Field(default="facebook.com", max_length=512)
 
 
 class FocusTimeBlocklistAddRequest(BaseModel):
     user_id: str = Field(default="local_user", max_length=64)
-    target_app_or_domain: str = Field(..., min_length=1, max_length=180)
+    target_app_or_domain: str = Field(..., min_length=1, max_length=512)
+
+
+class FocusTimeBlocklistRemoveRequest(BaseModel):
+    user_id: str = Field(default="local_user", max_length=64)
+    target_app_or_domain: str = Field(..., min_length=1, max_length=512)
+
+
+class FocusTimeSnoozeRequest(BaseModel):
+    user_id: str = Field(default="local_user", max_length=64)
+    target: str = Field(..., min_length=1, max_length=512)
+    duration_sec: int = Field(default=120, ge=15, le=600)
 
 
 class RuleOverrideRequest(BaseModel):
     user_id: str = Field(default="local_user", max_length=64)
-    pattern: str = Field(..., min_length=1, max_length=180)
+    pattern: str = Field(..., min_length=1, max_length=512)
     productivity_level: int = Field(..., ge=-2, le=2)
     category: str = Field(default="Productivity", max_length=50)
+
+
+class RuleOverrideRemoveRequest(BaseModel):
+    user_id: str = Field(default="local_user", max_length=64)
+    pattern: str = Field(..., min_length=1, max_length=512)
+
+
+class YouTubeClassifyRequest(BaseModel):
+    user_id: str = Field(default="local_user", max_length=64)
+    url: str = Field(..., min_length=1, max_length=1024)
+    window_title: str = Field(default="", max_length=300)
+    prefer_ai: bool = True
 
 
 class WebEventItem(BaseModel):

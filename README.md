@@ -1,9 +1,10 @@
-# ⚡ LifeAnalytics — Native macOS Menu Bar App (`LifeAnalytics.app`) & RescueTime AI Platform
+# ⚡ LifeAnalytics — Native macOS (`LifeAnalytics.app`), Native Windows 10/11 (`LifeAnalytics.exe`) & RescueTime AI Platform
 
-> **Understand Your Life Through Data — Native Swift/SwiftUI macOS Menu Bar Agent (22-Browser Extension-Free Tracking) · 2s Real-Time Sync (Zero 5-Minute Lag!) · 2-Level FocusTime Shield · OpenAI `gpt-4o-mini` Smart Context**
+> **Understand Your Life Through Data — Native macOS Menu Bar Agent (22 Browsers) & Native Windows 10/11 System Tray Agent (24 Browsers via UI Automation) · 2s Real-Time Sync (Zero 5-Minute Lag!) · 2-Layer Non-Locking Hyper-Focus Shield · OpenAI `gpt-4o-mini` Smart Context**
 
-[![CI Status](https://img.shields.io/badge/CI-6%2F6%20Pytest%20Suites%20Passing-10B981)](./.github/workflows/ci.yml)
+[![CI Status](https://img.shields.io/badge/CI-7%2F7%20Pytest%20Suites%20%2B%20Windows%20.exe-10B981)](./.github/workflows/ci.yml)
 [![macOS Native](https://img.shields.io/badge/macOS%20App-Swift%20%2B%20SwiftUI%20Menu%20Bar-0EA5E9)](./macos_app/Sources/main.swift)
+[![Windows Native](https://img.shields.io/badge/Windows%2010%2F11-High--DPI%20Tray%20%2B%20UIA%20%2B%20WASAPI-2563EB)](./windows_app/)
 [![REA Analysis](https://img.shields.io/badge/Architecture-Clean--Room%20REA%20Verified-F59E0B)](./docs/REA_RESCUETIME_ANALYSIS.md)
 [![AI Engine](https://img.shields.io/badge/OpenAI-gpt--4o--mini%20Smart%20Context-8B5CF6)](./ml_engine/openai_service.py)
 
@@ -12,31 +13,32 @@
 
 ---
 
-## 1. So Sánh Kiến Trúc `RescueTime.app` vs. `LifeAnalytics.app` (Clean-Room v4.0)
+## 1. So Sánh Kiến Trúc `RescueTime.app` vs. `LifeAnalytics` (macOS & Windows 10/11 Clean-Room)
 
-| Tiêu chí Kỹ thuật | `RescueTime.app` (`v3.4.2.6`) | ⚡ `LifeAnalytics.app` (Clean-Room v4.0) |
+| Tiêu chí Kỹ thuật | `RescueTime.app` (`v3.4.2.6`) | ⚡ `LifeAnalytics.app` & `LifeAnalytics.exe` (Multi-OS Clean-Room) |
 | :--- | :--- | :--- |
-| **Giao diện Menu Bar macOS** | `LSUIElement=1` + `NSPopover` nhúng `WKWebView` | **Native Swift + SwiftUI `NSPopover` (`macos_app/`)** — siêu nhẹ, hiển thị trực tiếp `🔴 MM:SS` trên Menu Bar! |
+| **Giao diện Khay Hệ thống Gốc** | `LSUIElement=1` + `NSPopover` nhúng `WKWebView` | **macOS:** Native Swift/SwiftUI `NSPopover` (`388pt`) · **Windows 10/11:** High-DPI Win32 `Shell_NotifyIconW` System Tray + `388px` Daylight Porcelain Popover (`SPI_GETWORKAREA`). |
 | **Độ trễ cập nhật số liệu** | Khoá cứng React Query `staleTime: 300*1e3` (**trễ 5 phút**, hiện `0m`) | **Cập nhật thời gian thực mỗi 2.0 giây** (`POST /api/v1/live/heartbeat` Continuous Merger + `@st.fragment(run_every=2)`). |
-| **Theo dõi URL Trình duyệt** | 22 trình duyệt WebKit & Chromium qua AppleEvents + WS cho Firefox | **Tái kiến thiết Clean-Room đủ 22 Bundle IDs** (`AEDeterminePermissionToAutomateTarget` + `AXTitle` smart fallback + **Nút 1-Click Cấp Quyền Tự Động** ngay trên Menu Bar & Web UI!). |
-| **Khiên Chặn FocusTime** | 2 cấp độ (`personal=1`, `personal_comm=2`) — tính năng trả phí | **Miễn phí 100% cả 2 cấp độ**: Level 1 chặn MXH (`-2`), Level 2 chặn cả Chat/Tin nhắn (`-1 & -2`) bằng AppleScript & `NSWindow` Shield (không cần Extension)! |
-| **Chỉ số Daily Review & AI** | `Distraction shifts/hr`, `Comm shifts/hr`, `Goal Pace` | Đầy đủ bộ chỉ số Daily Review **+** **Cố vấn OpenAI `gpt-4o-mini`** hiểu ngữ cảnh học thuật vs giải trí (lọc sạch PII). |
+| **Theo dõi URL Không Cần Extension** | 22 trình duyệt WebKit & Chromium qua AppleEvents + WS cho Firefox | **macOS:** 22 Bundle IDs qua AppleEvents + `AXTitle` · **Windows 10/11:** **Mở rộng lên 24 trình duyệt** (16 Chromium + 8 Gecko/Firefox) qua **Windows UI Automation (`IUIAutomation`)** + suy luận tiêu đề thông minh! |
+| **Khiên Chặn Hyper Focus 2 Lớp** | 2 cấp độ (`personal=1`, `personal_comm=2`) — tính năng trả phí | **Miễn phí 100% cả 2 cấp độ trên cả macOS & Windows**: Lớp 1 chuyển hướng tab + thu nhỏ app/game (`SW_MINIMIZE`); Lớp 2 bật **Khiên nổi không khóa máy `560x390`** (`Esc` / `"Quay về"` + 5s grace cooldown). |
+| **Chỉ số Daily Review & AI** | `Distraction shifts/hr`, `Comm shifts/hr`, `Goal Pace` | Đầy đủ bộ chỉ số Daily Review **+** **Cố vấn OpenAI `gpt-4o-mini`** hiểu ngữ cảnh học thuật vs giải trí (lọc sạch PII đường dẫn macOS & `C:\Users\<user>\` trên Windows). |
 
 ---
 
-## 2. Kiến Trúc Hệ Thống 5 Tầng (Native macOS + Live API + OpenAI + Neon DB + Web UI)
+## 2. Kiến Trúc Hệ Thống 5 Tầng (Native macOS & Windows + Live API + OpenAI + Neon DB + Web UI)
 
 ```mermaid
 flowchart LR
     subgraph NativeAndWeb["1. Bộ Thu Thập Thời Gian Thực (2.0s)"]
-        APP["Native macOS LifeAnalytics.app (SwiftUI + 22 Browsers + CoreAudio)"]
+        MAC["Native macOS LifeAnalytics.app (SwiftUI + 22 Browsers + CoreAudio)"]
+        WIN["Native Windows 10/11 LifeAnalytics.exe (Win32 Tray + 24 Browsers UIA + WASAPI)"]
         CLI["Cross-Platform CLI Agent (desktop_agent/)"]
     end
 
     subgraph LiveBackend["2. FastAPI Continuous Heartbeat Merger"]
-        PRIV["PII & Vault Blacklist (privacy.py)"]
+        PRIV["Multi-OS PII & Vault Redactor (privacy.py)"]
         HB["POST /api/v1/live/heartbeat (Zero 300s Lag)"]
-        FT["2-Level FocusTime (/api/v1/focustime/*)"]
+        FT["2-Level FocusTime & Permissions (/api/v1/desktop/*)"]
     end
 
     subgraph Intelligence["3. RescueTime 5-Level & OpenAI Coach"]
@@ -48,12 +50,13 @@ flowchart LR
         DB["Local / Supabase / Neon SQL (schema.sql)"]
     end
 
-    subgraph UI["5. Menu Bar Popover & Live Web UI"]
-        POP["SwiftUI Menu Bar Popover (360x500)"]
+    subgraph UI["5. Native Tray Popovers & Live Web UI"]
+        POP["macOS Menu Bar & Windows Tray Popover (388px)"]
         WEB["Streamlit Live 2s Dashboard (port 8501)"]
     end
 
-    APP --> PRIV
+    MAC --> PRIV
+    WIN --> PRIV
     CLI --> PRIV
     PRIV --> HB --> PULSE --> OAI --> DB
     HB <--> FT
@@ -63,7 +66,54 @@ flowchart LR
 
 ---
 
-## 3. Khởi Chạy Trọn Bộ Trên macOS Trong 60 Giây
+## 3. Windows 10/11 Native System Tray App (`windows_app/`)
+
+Gói [`windows_app/`](./windows_app/) cùng mô-đun thu thập [`desktop_agent/win32_telemetry.py`](./desktop_agent/win32_telemetry.py) mở rộng toàn bộ trải nghiệm gốc của `LifeAnalytics.app` sang **Windows 10 & Windows 11** mà không cần quyền Administrator (Zero-UAC) và không cần cài Browser Extension:
+
+### 3.1. Ma Trận Mở Rộng Kỹ Thuật macOS vs. Windows 10/11
+
+| Thành phần Kiến trúc | Bản gốc macOS (`macos_app/`) | Bản mở rộng Windows 10/11 (`windows_app/` & `win32_telemetry.py`) |
+| :--- | :--- | :--- |
+| **System Tray & Popover UI** | Swift/SwiftUI `NSStatusItem` + `388pt` `NSPopover` | Per-Monitor-V2 High-DPI Win32 `Shell_NotifyIconW` System Tray + **`388px` Daylight Porcelain Popover** neo chuẩn vào khay tác vụ qua `SPI_GETWORKAREA`. |
+| **Cửa sổ tiền cảnh & UWP Unwrap** | `NSWorkspace.frontmostApplication` + `LSApplicationCategoryType` | Win32 `GetForegroundWindow` + `GetWindowTextW` + **`EnumChildWindows` bóc lớp UWP `CoreWindow`** phía sau `ApplicationFrameHost.exe` + đọc `version.dll` `FileDescription` & Registry `Uninstall` nhận diện IDE/Office/Game. |
+| **Theo dõi URL Trình duyệt (Không Extension)** | 22 trình duyệt WebKit/Chromium qua AppleEvents (`AXTitle` cho Firefox) | **24 trình duyệt Windows**: 16 Chromium (`chrome.exe`, `msedge.exe`, `brave.exe`, `vivaldi.exe`, `opera.exe`, `opera_gx.exe`, `arc.exe`, `chromium.exe`, `browser.exe`, `whale.exe`, `thorium.exe`, `centbrowser.exe`, `iridium.exe`, `maxthon.exe`, `sidekick.exe`, `comet.exe`) **+ 8 Gecko/Độc lập** (`firefox.exe`, `zen.exe`, `waterfox.exe`, `librewolf.exe`, `floorp.exe`, `palemoon.exe`, `seamonkey.exe`, `duckduckgo.exe`) qua **UI Automation** có cache `(hwnd, title)` & xử lý ký tự ẩn `\u200b` của Edge. |
+| **Âm thanh hệ thống (`is_audible`)** | CoreAudio `kAudioDevicePropertyDeviceIsRunningSomewhere` | **Windows Core Audio (`WASAPI` / `mmdevapi.dll`)** COM `IMMDeviceEnumerator` -> `IAudioMeterInformation::GetPeakValue > 0.0005` bảo toàn phiên nghe giảng/họp thực tế. |
+| **Nghỉ phần cứng & Khóa máy (`Win+L`)** | `CGEventSource` + `ioreg -c IOHIDSystem` | `GetLastInputInfo` + 64-bit `GetTickCount64` (chống tràn 49.7 ngày) **+ phát hiện khóa máy `Win+L`** (`OpenInputDesktop` / `LockApp.exe` / `LogonUI.exe` ép `idle >= 120s`, không bao giờ ghi nhầm Deep Work khi khóa màn hình). |
+| **Khiên Hyper Focus 2 Lớp (`0.6s`)** | AppleScript redirect + `560x390` `.floating` `ShieldPanelWindow` | **Lớp 1:** Chuyển hướng tab trình duyệt về `?focustime_blocked=1&domain=...` + `ShowWindow(hwnd, SW_MINIMIZE)` với game/chat; **Lớp 2:** Khiên nổi `TopMost` **`560x390`** không khóa máy (`Esc` hoặc nút **"Quay về"** kích hoạt 5.0s grace cooldown & khôi phục cửa sổ làm việc gần nhất; tuyệt đối không dùng `BlockInput` hay `TerminateProcess`). |
+| **Ghép nối Google PKCE & Autostart** | `UserDefaults` + `Info.plist` `lifeanalytics://` | `%APPDATA%\LifeAnalytics\config.json` + đăng ký giao thức **`HKCU\Software\Classes\lifeanalytics`** (`lifeanalytics://pair?...`) + IPC đơn tiến trình + tự khởi động `HKCU\...\CurrentVersion\Run` (100% Zero-UAC). |
+
+### 3.2. Đóng Gói `.exe` & Cài Đặt Nhanh Trên Windows 10/11 (PowerShell)
+
+```powershell
+# 1. Cài đặt thư viện & PyInstaller trên Windows 10/11
+python -m pip install --upgrade pip
+pip install -r requirements.txt pyinstaller
+
+# 2. Sinh biểu tượng đa kích thước AppIcon.ico (16px..256px) & đóng gói LifeAnalytics.exe + LifeAnalytics-Windows.zip
+pwsh -File windows_app/build_windows.ps1
+
+# 3. Cài đặt Zero-UAC vào %LOCALAPPDATA%\Programs\LifeAnalytics (đăng ký lifeanalytics:// & Autostart)
+powershell -ExecutionPolicy Bypass -File windows_app/install_windows.ps1
+
+# (Mẹo SmartScreen khi tải file .zip từ GitHub Releases):
+Unblock-File .\LifeAnalytics-Windows.zip
+```
+
+### 3.3. Tham Số Dòng Lệnh (`python -m windows_app` / `LifeAnalytics.exe`)
+
+| Cờ CLI | Chức năng |
+| :--- | :--- |
+| *(không truyền cờ)* | Khởi chạy ứng dụng khay hệ thống Windows (`Shell_NotifyIconW`), Popover `388px`, đồng bộ nhịp tim `2s/5s` và Khiên Hyper Focus `0.6s`. |
+| `--headless-once` | Thu thập 1 ảnh chụp telemetry thực tế (`source="windows_native_app"`, `supported_browsers_count=24`, `uia_available`, `is_audible`, `idle_seconds`), in JSON chuẩn và thoát `0`. |
+| `--verify-shield-self-test` | Tự kiểm tra luật chặn 24 trình duyệt, xử lý tiêu đề Edge `\u200b`, hình học Khiên nổi `560x390`, phím thoát `Esc` và kiểm định mật độ điểm ảnh Daylight Porcelain/Cobalt. |
+| `--render-ui-preview <dir>` | Kết xuất 5 ảnh PNG giao diện Popover & Khiên `560x390` chuẩn Daylight Porcelain bằng Pillow (chạy headless trên cả Windows, macOS và Linux CI). |
+| `--register-protocol` | Đăng ký URL scheme `lifeanalytics://` vào `HKCU\Software\Classes\lifeanalytics` (không cần quyền Admin). |
+| `--enable-autostart` / `--disable-autostart` | Bật hoặc tắt tự khởi động cùng Windows trong `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`. |
+| `--pair-url "lifeanalytics://pair?..."` | Chuyển tiếp liên kết ghép nối Google PKCE / Device Token vào tiến trình đang chạy hoặc lưu trực tiếp vào `%APPDATA%\LifeAnalytics\config.json`. |
+
+---
+
+## 4. Khởi Chạy Trọn Bộ Trên macOS Trong 60 Giây
 
 ```bash
 pip install -r requirements.txt
@@ -81,14 +131,14 @@ open macos_app/dist/LifeAnalytics.app
 streamlit run dashboard/streamlit_app.py
 ```
 
-### Chạy Toàn Bộ 6 Bộ Kiểm Thử Tự Động (`pytest`)
+### Chạy Toàn Bộ 7 Bộ Kiểm Thử Tự Động (`pytest`)
 ```bash
-PYTHONPATH=. pytest -v data_pipeline/tests ml_engine/tests backend/tests web_workspace/tests desktop_agent/tests macos_app/tests
+PYTHONPATH=. TIMEZONE=Asia/Ho_Chi_Minh pytest -v data_pipeline/tests ml_engine/tests backend/tests web_workspace/tests desktop_agent/tests macos_app/tests windows_app/tests
 ```
 
 ---
 
-## 4. Phân Chia 5 Giai Đoạn Nghiên Cứu & Cải Tiến Cho 5 Thành Viên
+## 5. Phân Chia 5 Giai Đoạn Nghiên Cứu & Cải Tiến Cho 5 Thành Viên
 
 Dự án được chia thành **5 giai đoạn nghiên cứu và cải tiến chuyên sâu** nối tiếp theo luồng dữ liệu của hệ thống, mỗi thành viên phụ trách chính 1 giai đoạn gắn với module mình sở hữu:
 
@@ -99,7 +149,7 @@ flowchart LR
 
 | Giai đoạn | Thành viên | Trọng tâm Nghiên cứu & Cải tiến | Module sở hữu |
 | :---: | :--- | :--- | :--- |
-| **GĐ 1** | **Hưng** *(Team Lead)* | Thu thập tín hiệu thời gian thực, Adaptive Passive Reading & Sweep-Line Attribution | [`macos_app/`](./macos_app/), [`desktop_agent/`](./desktop_agent/), [`data_pipeline/`](./data_pipeline/) |
+| **GĐ 1** | **Hưng** | Thu thập tín hiệu thời gian thực, Adaptive Passive Reading & Sweep-Line Attribution | [`macos_app/`](./macos_app/), [`desktop_agent/`](./desktop_agent/), [`data_pipeline/`](./data_pipeline/) |
 | **GĐ 2** | **Khánh** | Task-Level Session Hysteresis, Time-Series Aggregation & PII/Secret Redaction | [`backend/`](./backend/) |
 | **GĐ 3** | **Ming** | Bộ phân loại lai 3 tầng, Cá nhân hoá Focus Score & AI Coach theo chuỗi thời gian | [`ml_engine/`](./ml_engine/) |
 | **GĐ 4** | **Quốc Việt** | Đo lường chú ý đa tín hiệu trên Web & Can thiệp chống xao nhãng thích ứng (JITAI) | [`web_workspace/`](./web_workspace/) |

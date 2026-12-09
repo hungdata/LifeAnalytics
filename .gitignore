@@ -1,5 +1,5 @@
 # =============================================================================
-# LifeAnalytics — Git Ignore (Web, Cloud, Python & Native macOS Build Outputs)
+# LifeAnalytics — Git Ignore (Web, Cloud, Python, macOS & Windows Build Outputs)
 # =============================================================================
 
 # --- Server Secrets & API Keys (NEVER COMMIT) ---
@@ -11,9 +11,16 @@
 *.key
 secrets/
 
-# --- Compiled Native macOS Bundle & Icon Intermediates ---
+# --- Compiled Native macOS & Windows Bundles / Build Intermediates ---
 macos_app/dist/
 macos_app/build/
+windows_app/dist/
+windows_app/build/*
+windows_app/build/pyinstaller/
+windows_app/build/*.zip
+windows_app/build/*.sha256
+!windows_app/build/AppIcon.ico
+*.spec
 
 # --- Python Bytecode, Virtual Environments & Test/Lint Caches ---
 __pycache__/
@@ -35,10 +42,7 @@ htmlcov/
 *.db
 *.sqlite
 *.sqlite3
-*.parquet
-minio_data/
 postgres_data/
-airflow_logs/
 logs/
 
 # --- OS & Editor Metadata ---
@@ -47,5 +51,3 @@ Thumbs.db
 .idea/
 .vscode/*
 !.vscode/extensions.json
-.neon
-node_modules/

@@ -1,12 +1,10 @@
 """
 LifeAnalytics — Daylight Chronometer Deep Work Studio (`@st.fragment(run_every=2)`).
 
-1. Real-Time 2s Live Tracking fed by Native macOS `LifeAnalytics.app` (`macos_app/`)
-   and CLI `desktop_agent` (extension-free 22-browser + CoreAudio tracking).
-2. Daylight Shield Gate when redirected via `?focustime_blocked=1&domain=...`.
-3. 2-Level Hyper Focus Controller (`Level 1: -2 MXH` vs `Level 2: -2 MXH & -1 Chat/Comms`)
-   + Daily Review shift metrics (`Distraction shifts/hr`, `Comm shifts/hr`, `Goal Pace`).
-4. Official OpenAI `gpt-4o-mini` Context Advisor + 35/30/20/15 Simulator.
+1. 3 intuitive daily-use tabs: Hôm nay · Phân tích & Cố vấn AI · Thiết bị & Quy tắc chặn.
+2. Silent backend auto-wake for cold-start cloud deployments + zero-jargon copy.
+3. Visible & removable blocklist chips (`✕`), inline 1-click activity scoring, and 2-minute snooze.
+4. Optional Research / Demo toggle in Sidebar for Focus Score Simulator & PII Inspector.
 """
 
 from __future__ import annotations
@@ -33,6 +31,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from backend.app.persistence import load_local_env_files  # noqa: E402
 from backend.app.privacy import sanitize_text  # noqa: E402
 from data_pipeline.cleaning.afk_cleaner import clean_web_events  # noqa: E402
 from data_pipeline.collector.web_sources_client import (  # noqa: E402
@@ -46,12 +45,16 @@ from ml_engine.analytics.web_stats import (  # noqa: E402
     summarize_web_behavior,
 )
 from ml_engine.insights.insight_generator import generate_non_causal_insights  # noqa: E402
-from ml_engine.openai_service import DEFAULT_BLOCKED_DOMAINS, VALID_CATEGORIES  # noqa: E402
+from ml_engine.openai_service import DEFAULT_BLOCKED_DOMAINS, VALID_CATEGORIES, OpenAIStudyCoach  # noqa: E402
 from ml_engine.scoring.focus_score import (  # noqa: E402
     calculate_focus_score,
     calculate_productivity_pulse,
 )
 from web_workspace.focus_room import build_focus_room_html  # noqa: E402
+
+if "pytest" not in sys.modules:
+    load_local_env_files()
+
 
 def resolve_config_value(key: str, default: str = "") -> str:
     """Resolve configuration from process env first, then Streamlit Secrets."""
@@ -70,7 +73,6 @@ def resolve_config_value(key: str, default: str = "") -> str:
 DEFAULT_BACKEND_URL = resolve_config_value("BACKEND_URL", "http://127.0.0.1:8000").rstrip("/")
 LIFE_API_KEY = resolve_config_value("LIFE_API_KEY", "")
 
-# One pooled HTTP session that always carries the X-API-Key header when configured.
 _http = requests.Session()
 if LIFE_API_KEY:
     _http.headers["X-API-Key"] = LIFE_API_KEY
@@ -80,374 +82,15 @@ MACOS_DOWNLOAD_URL = resolve_config_value(
     "MACOS_DOWNLOAD_URL",
     "https://github.com/hungdata/LifeAnalytics/releases/latest/download/LifeAnalytics-macOS.zip",
 )
+WINDOWS_DOWNLOAD_URL = resolve_config_value(
+    "WINDOWS_DOWNLOAD_URL",
+    "https://github.com/hungdata/LifeAnalytics/releases/latest/download/LifeAnalytics-Windows.zip",
+)
 EXTENSION_DOWNLOAD_URL = resolve_config_value(
     "EXTENSION_DOWNLOAD_URL",
     "https://github.com/hungdata/LifeAnalytics/releases/latest/download/LifeAnalytics-Chrome-Extension.zip",
 )
-
-
-def extract_pair_request() -> dict[str, str] | None:
-    """Read pending PKCE pairing info (`pair`, `ch`, `device`) from query params or fallback cookies."""
-    pair_code = ""
-    challenge = ""
-    device_name = ""
-    try:
-        qp = st.query_params
-        pair_code = str(qp.get("pair") or "").strip().upper().replace("-", "")
-        challenge = str(qp.get("ch") or "").strip().lower()
-        device_name = str(qp.get("device") or "").strip()
-    except Exception:
-        pass
-
-    if not pair_code:
-        try:
-            ck = st.context.cookies
-            pair_code = str(ck.get("la_pair_code") or "").strip().upper().replace("-", "")
-            challenge = str(ck.get("la_pair_ch") or "").strip().lower()
-            device_name = str(ck.get("la_pair_dev") or "").strip()
-        except Exception:
-            pass
-
-    if not pair_code:
-        return None
-    return {
-        "pair_code": pair_code,
-        "claim_challenge": challenge,
-        "device_name": device_name or "LifeAnalytics Device",
-    }
-
-
-def persist_pair_request_in_browser(pair_req: dict[str, str]) -> None:
-    """Persist pending pair params in cookie + localStorage so they survive `st.login('google')` redirect."""
-    payload_json = json.dumps(
-        {
-            "pair": pair_req["pair_code"],
-            "ch": pair_req.get("claim_challenge", ""),
-            "device": pair_req.get("device_name", "LifeAnalytics Device"),
-            "ts": int(time.time()),
-        },
-        ensure_ascii=False,
-    )
-    code_js = json.dumps(pair_req["pair_code"])
-    ch_js = json.dumps(pair_req.get("claim_challenge", ""))
-    dev_js = json.dumps(pair_req.get("device_name", "LifeAnalytics Device"))
-    components.html(
-        f"""
-        <script>
-        (function() {{
-          try {{
-            var sec = window.location.protocol === "https:" ? "; Secure" : "";
-            var opts = "; path=/; max-age=600; SameSite=Lax" + sec;
-            document.cookie = "la_pair_code=" + encodeURIComponent({code_js}) + opts;
-            document.cookie = "la_pair_ch=" + encodeURIComponent({ch_js}) + opts;
-            document.cookie = "la_pair_dev=" + encodeURIComponent({dev_js}) + opts;
-            var raw = {json.dumps(payload_json)};
-            localStorage.setItem("la_pair_req", raw);
-            if (window.parent && window.parent !== window && window.parent.localStorage) {{
-              window.parent.localStorage.setItem("la_pair_req", raw);
-            }}
-          }} catch (e) {{}}
-        }})();
-        </script>
-        """,
-        height=0,
-    )
-
-
-def restore_pair_request_if_needed() -> None:
-    """After Google OAuth redirects to `/` cleanly, replay pending pair params from `localStorage` once."""
-    components.html(
-        """
-        <script>
-        (function() {
-          try {
-            var raw = localStorage.getItem("la_pair_req")
-              || (window.parent && window.parent !== window && window.parent.localStorage ? window.parent.localStorage.getItem("la_pair_req") : "");
-            if (!raw) return;
-            var obj = JSON.parse(raw);
-            if (!obj || !obj.pair || (obj.ts && (Date.now() / 1000 - obj.ts > 600))) {
-              localStorage.removeItem("la_pair_req");
-              return;
-            }
-            var guardKey = "la_pair_restored_" + obj.pair;
-            if (sessionStorage.getItem(guardKey)) return;
-            sessionStorage.setItem(guardKey, "1");
-            var tgtWin = (window.parent && window.parent !== window) ? window.parent : window;
-            var u = new URL(tgtWin.location.href);
-            if (!u.searchParams.get("pair")) {
-              u.searchParams.set("pair", obj.pair);
-              if (obj.ch) u.searchParams.set("ch", obj.ch);
-              if (obj.device) u.searchParams.set("device", obj.device);
-              localStorage.removeItem("la_pair_req");
-              try { tgtWin.localStorage.removeItem("la_pair_req"); } catch (_) {}
-              tgtWin.location.replace(u.toString());
-            }
-          } catch (e) {}
-        })();
-        </script>
-        """,
-        height=0,
-    )
-
-
-def clear_browser_pair_storage() -> None:
-    components.html(
-        """
-        <script>
-        (function() {
-          try {
-            var exp = "; path=/; max-age=0; SameSite=Lax";
-            document.cookie = "la_pair_code=" + exp;
-            document.cookie = "la_pair_ch=" + exp;
-            document.cookie = "la_pair_dev=" + exp;
-            localStorage.removeItem("la_pair_req");
-            if (window.parent && window.parent !== window && window.parent.localStorage) {
-              window.parent.localStorage.removeItem("la_pair_req");
-            }
-          } catch (e) {}
-        })();
-        </script>
-        """,
-        height=0,
-    )
-
-
-def format_pair_code_pretty(code: str) -> str:
-    clean = code.strip().upper().replace("-", "")
-    if len(clean) == 8:
-        return f"{clean[:4]}-{clean[4:]}"
-    return clean
-
-
-def _sync_http_api_key(api_key: str, *, bearer_token: str = "") -> None:
-    clean_bearer = bearer_token.strip()
-    clean_admin = api_key.strip()
-    if clean_bearer:
-        _http.headers["Authorization"] = f"Bearer {clean_bearer}"
-        _http.headers.pop("X-API-Key", None)
-    else:
-        _http.headers.pop("Authorization", None)
-        if clean_admin:
-            _http.headers["X-API-Key"] = clean_admin
-        else:
-            _http.headers.pop("X-API-Key", None)
-
-
-def get_google_oidc_provider() -> str | None:
-    """Return configured Streamlit OIDC provider name ('google' or 'default'), else None."""
-    try:
-        auth_cfg = st.secrets.get("auth")
-        if not isinstance(auth_cfg, Mapping):
-            return None
-        if not auth_cfg.get("redirect_uri") or not auth_cfg.get("cookie_secret"):
-            return None
-        google_cfg = auth_cfg.get("google")
-        if isinstance(google_cfg, Mapping) and google_cfg.get("client_id"):
-            return "google"
-        if auth_cfg.get("client_id"):
-            return "default"
-    except Exception:
-        pass
-    return None
-
-
-def is_google_logged_in() -> bool:
-    try:
-        return bool(getattr(st, "user", None) and getattr(st.user, "is_logged_in", False))
-    except Exception:
-        return False
-
-
-def exchange_google_session(backend_url: str, admin_key: str) -> dict[str, Any] | None:
-    """Exchange Streamlit Google OIDC identity for a per-user scoped backend session token."""
-    try:
-        u = st.user
-        sub = str(u.get("sub") or u.get("email") or "").strip()
-        email = str(u.get("email") or "").strip()
-        name = str(u.get("name") or "").strip()
-        picture = str(u.get("picture") or "").strip()
-    except Exception:
-        return None
-    if not sub:
-        return None
-
-    cached = st.session_state.get("auth_session")
-    if isinstance(cached, dict) and cached.get("google_sub") == sub and cached.get("session_token"):
-        return cached
-
-    headers: dict[str, str] = {}
-    if admin_key.strip():
-        headers["X-API-Key"] = admin_key.strip()
-    try:
-        resp = requests.post(
-            f"{backend_url}/api/v1/auth/session",
-            json={
-                "provider": "google",
-                "subject": sub,
-                "email": email,
-                "display_name": name,
-                "avatar_url": picture,
-                "timezone": DEFAULT_TIMEZONE,
-            },
-            headers=headers,
-            timeout=15.0,
-        )
-        if resp.ok:
-            data = resp.json()
-            data["google_sub"] = sub
-            st.session_state["auth_session"] = data
-            st.session_state.pop("auth_error", None)
-            return data
-        st.session_state["auth_error"] = f"HTTP {resp.status_code}"
-    except requests.RequestException:
-        st.session_state["auth_error"] = "unreachable"
-    return None
-
-
-def verify_device_token_session(backend_url: str, raw_token: str) -> dict[str, Any] | None:
-    clean = raw_token.strip()
-    if not clean:
-        return None
-    try:
-        resp = requests.get(
-            f"{backend_url}/api/v1/auth/me",
-            headers={"Authorization": f"Bearer {clean}"},
-            timeout=10.0,
-        )
-        if resp.ok:
-            data = resp.json()
-            data["session_token"] = clean
-            return data
-    except requests.RequestException:
-        pass
-    return None
-
-
-def resolve_active_auth(backend_url: str, admin_key: str) -> dict[str, Any] | None:
-    """Resolve current signed-in user session (`Google OIDC`, `Device Token`, or explicit local workspace)."""
-    if is_google_logged_in():
-        return exchange_google_session(backend_url, admin_key)
-
-    dev_tok = str(st.session_state.get("device_auth_token") or "").strip()
-    if dev_tok:
-        cached = st.session_state.get("device_auth_profile")
-        if isinstance(cached, dict) and cached.get("session_token") == dev_tok:
-            return cached
-        profile = verify_device_token_session(backend_url, dev_tok)
-        if profile is not None:
-            st.session_state["device_auth_profile"] = profile
-            return profile
-        st.session_state.pop("device_auth_token", None)
-        st.session_state.pop("device_auth_profile", None)
-
-    is_local_host = ("127.0.0.1" in backend_url) or ("localhost" in backend_url)
-    if st.session_state.get("local_dev_signed_in") or (is_local_host and not admin_key.strip() and not get_google_oidc_provider()):
-        return {
-            "user_id": "local_user",
-            "display_name": "Local Workspace",
-            "email": "",
-            "avatar_url": "",
-            "session_token": "",
-            "auth_kind": "local",
-        }
-    return None
-
-
-def render_login_gate(backend_url: str, admin_key: str) -> None:
-    """Render Daylight Chronometer Sign-In Gate with Google OAuth, Auto-Pairing & Device Token login."""
-    provider = get_google_oidc_provider()
-    is_local_host = ("127.0.0.1" in backend_url) or ("localhost" in backend_url)
-    auth_err = str(st.session_state.get("auth_error") or "")
-    pair_req = extract_pair_request()
-    if pair_req is not None:
-        persist_pair_request_in_browser(pair_req)
-
-    render_html(
-        """
-        <div class="dw-topbar">
-          <div class="dw-brand-cluster">
-            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-              <circle cx="12" cy="12" r="9.5" stroke="#0E1E2E" stroke-width="1.8" />
-              <circle cx="12" cy="12" r="3.5" fill="#1D63ED" />
-            </svg>
-            <h1 class="dw-title">LifeAnalytics</h1>
-          </div>
-          <div class="dw-meta-pills">
-            <span class="dw-pill">Đa người dùng · <strong>Google &amp; Neon</strong></span>
-          </div>
-        </div>
-        """
-    )
-
-    _, center_col, _ = st.columns([1.0, 1.5, 1.0])
-    with center_col:
-        with st.container(border=True):
-            st.markdown("### Đăng nhập vào không gian tập trung của bạn")
-            st.caption("Mỗi tài khoản có dữ liệu thời gian, Khiên Hyper Focus, Device Token và hạn mức OpenAI tách biệt hoàn toàn.")
-
-            if pair_req is not None:
-                pretty_code = format_pair_code_pretty(pair_req["pair_code"])
-                safe_dev = html.escape(pair_req["device_name"])
-                st.success(
-                    f"Đang chờ kết nối tự động với **{safe_dev}** (mã `{pretty_code}`). "
-                    "Hãy đăng nhập Google ngay bên dưới — ứng dụng sẽ tự chạy ngay sau bước này!"
-                )
-
-            if is_google_logged_in() and auth_err:
-                if auth_err == "unreachable":
-                    st.warning("Đã xác thực Google, đang chờ máy chủ Render thức dậy (~30–50 giây). Bấm thử lại ngay bên dưới.")
-                else:
-                    st.error(f"Không tạo được phiên người dùng trên Backend ({auth_err}). Kiểm tra `LIFE_API_KEY` giữa Streamlit và Render.")
-                c_retry, c_out = st.columns(2)
-                if c_retry.button("Kết nối lại Backend", type="primary", use_container_width=True):
-                    st.session_state.pop("auth_session", None)
-                    st.rerun()
-                if c_out.button("Đăng xuất Google", use_container_width=True):
-                    st.session_state.pop("auth_session", None)
-                    st.logout()
-                return
-
-            if provider is not None:
-                btn_label = "Đăng nhập Google & Kích hoạt thiết bị" if pair_req else "Đăng nhập bằng Google"
-                if st.button(btn_label, type="primary", use_container_width=True):
-                    st.login("google" if provider == "google" else None)
-            else:
-                st.info(
-                    "Chưa cấu hình Google OAuth (`[auth.google]`) trong Streamlit Secrets. "
-                    "Bạn có thể đăng nhập bằng **Device Token** bên dưới hoặc thêm cấu hình Google OIDC vào Secrets."
-                )
-                with st.expander("Hướng dẫn bật nút Đăng nhập Google trong Streamlit Secrets"):
-                    st.code(
-                        '[auth]\n'
-                        'redirect_uri = "https://deep-work-time.streamlit.app/oauth2callback"\n'
-                        'cookie_secret = "chuoi-ngau-nhien-32-ky-tu-tro-len"\n\n'
-                        '[auth.google]\n'
-                        'client_id = "GOOGLE_CLIENT_ID.apps.googleusercontent.com"\n'
-                        'client_secret = "GOOGLE_CLIENT_SECRET"\n'
-                        'server_metadata_url = "https://accounts.google.com/.well-known/openid-configuration"',
-                        language="toml",
-                    )
-                if is_local_host and not admin_key.strip():
-                    if st.button("Mở không gian cục bộ (local_user)", type="primary", use_container_width=True):
-                        st.session_state["local_dev_signed_in"] = True
-                        st.rerun()
-
-            with st.expander("Hoặc đăng nhập bằng Device Token (la_dev_...)", expanded=False):
-                tok_in = st.text_input("Dán Device Token cá nhân", value="", type="password", placeholder="la_dev_...").strip()
-                if st.button("Vào bằng Device Token", use_container_width=True) and tok_in:
-                    prof = verify_device_token_session(backend_url, tok_in)
-                    if prof is not None:
-                        st.session_state["device_auth_token"] = tok_in
-                        st.session_state["device_auth_profile"] = prof
-                        st.rerun()
-                    else:
-                        st.error("Device Token không hợp lệ, đã bị thu hồi hoặc máy chủ Render đang ngủ.")
-
-            with st.expander("Tải ứng dụng cài trên máy (kiểu RescueTime)", expanded=(pair_req is None)):
-                st.caption("Tải `LifeAnalytics.app` cho macOS hoặc Extension Chrome — mở lên là tự bật trang đăng nhập Google để đồng bộ ngay.")
-                dl1, dl2 = st.columns(2)
-                dl1.link_button("Tải cho macOS (.zip)", MACOS_DOWNLOAD_URL, use_container_width=True)
-                dl2.link_button("Tải Extension Chrome (.zip)", EXTENSION_DOWNLOAD_URL, use_container_width=True)
+DEFAULT_SAFE_RETURN_URL = "https://www.google.com"
 
 LEVEL_ACCENT: dict[int, tuple[str, str, str]] = {
     2: ("#1D63ED", "#EDF4FF", "#1549B8"),
@@ -484,6 +127,7 @@ PACE_VI: dict[str, str] = {
 
 SOURCE_VI: dict[str, str] = {
     "macos_native_app": "Menu Bar macOS",
+    "windows_native_app": "Windows Native App",
     "desktop_agent": "Desktop Agent",
     "browser_extension": "Tiện ích trình duyệt",
     "web_focus_room": "Phòng tập trung Web",
@@ -533,9 +177,7 @@ def vi_source(raw: Any) -> str:
 
 def vi_provider(raw: Any) -> str:
     s = str(raw or "")
-    if s.startswith("openai"):
-        return "Gợi ý trực tiếp từ OpenAI"
-    return "Ghi chú nhịp làm việc"
+    return "Gợi ý từ Trợ lý AI" if s.startswith("openai") else "Ghi chú nhịp làm việc"
 
 
 def render_html(markup: str) -> None:
@@ -584,7 +226,7 @@ def inject_deepwork_studio_css() -> None:
           }
           .block-container {
             max-width: 1140px !important;
-            padding-top: 1.6rem !important;
+            padding-top: 1.4rem !important;
             padding-bottom: 3.5rem !important;
           }
           section[data-testid="stSidebar"] {
@@ -599,7 +241,7 @@ def inject_deepwork_studio_css() -> None:
             font-size: 13.5px !important;
             font-weight: 500 !important;
             color: var(--dw-muted) !important;
-            padding: 10px 14px !important;
+            padding: 10px 16px !important;
           }
           div[data-testid="stTabs"] button[data-baseweb="tab"][aria-selected="true"] {
             color: var(--dw-ink) !important;
@@ -711,7 +353,7 @@ def inject_deepwork_studio_css() -> None:
             margin-bottom: 14px;
           }
           .dw-hero-body {
-            padding: 24px 28px 22px;
+            padding: 22px 26px 20px;
           }
           .dw-stream-head {
             display: flex;
@@ -719,7 +361,7 @@ def inject_deepwork_studio_css() -> None:
             align-items: center;
             gap: 12px;
             flex-wrap: wrap;
-            margin-bottom: 16px;
+            margin-bottom: 14px;
           }
           .dw-live-status {
             display: inline-flex;
@@ -758,7 +400,7 @@ def inject_deepwork_studio_css() -> None:
             background: var(--dw-hairline);
           }
           .dw-streak {
-            font-size: 44px;
+            font-size: 42px;
             font-weight: 600;
             font-variant-numeric: tabular-nums;
             letter-spacing: -0.035em;
@@ -773,7 +415,7 @@ def inject_deepwork_studio_css() -> None:
           .stApp [data-testid="stMarkdownContainer"] .dw-horizon-app,
           .dw-horizon-app {
             font-family: var(--dw-sans) !important;
-            font-size: 22px !important;
+            font-size: 21px !important;
             font-weight: 600 !important;
             letter-spacing: -0.02em !important;
             color: var(--dw-ink) !important;
@@ -789,8 +431,8 @@ def inject_deepwork_studio_css() -> None:
             line-height: 1.5;
           }
           .dw-blocks-strip {
-            margin-top: 20px;
-            padding-top: 16px;
+            margin-top: 18px;
+            padding-top: 15px;
             border-top: 1px solid var(--dw-hairline);
           }
           .dw-goal-head {
@@ -832,12 +474,12 @@ def inject_deepwork_studio_css() -> None:
             grid-template-columns: repeat(5, minmax(0, 1fr));
           }
           .dw-ledger-cell {
-            padding: 15px 20px;
+            padding: 15px 18px;
             border-left: 1px solid var(--dw-hairline);
           }
           .dw-ledger-cell:first-child {
             border-left: none;
-            padding-left: 28px;
+            padding-left: 26px;
           }
           .dw-ledger-label {
             font-size: 12px;
@@ -846,7 +488,7 @@ def inject_deepwork_studio_css() -> None:
             margin-bottom: 4px;
           }
           .dw-ledger-value {
-            font-size: 21px;
+            font-size: 20px;
             font-weight: 600;
             color: var(--dw-ink);
             font-variant-numeric: tabular-nums;
@@ -871,6 +513,7 @@ def inject_deepwork_studio_css() -> None:
             border: 1px solid var(--dw-line);
             border-radius: 11px;
             padding: 15px 18px;
+            margin-bottom: 12px;
           }
           .dw-note-meta {
             font-size: 11.5px;
@@ -893,7 +536,7 @@ def inject_deepwork_studio_css() -> None:
             color: var(--dw-muted);
             margin: 0;
             line-height: 1.5;
-            max-width: 70ch;
+            max-width: 72ch;
           }
           .dw-analytics-sheet {
             background: var(--dw-surface);
@@ -902,13 +545,13 @@ def inject_deepwork_studio_css() -> None:
             display: grid;
             grid-template-columns: 1.38fr 1fr;
             overflow: hidden;
-            margin: 14px 0 18px;
+            margin: 12px 0 18px;
           }
           .dw-panel-left {
-            padding: 22px 26px;
+            padding: 20px 24px;
           }
           .dw-panel-right {
-            padding: 22px 26px;
+            padding: 20px 24px;
             border-left: 1px solid var(--dw-line);
             background: var(--dw-well);
           }
@@ -918,7 +561,7 @@ def inject_deepwork_studio_css() -> None:
             align-items: center;
             gap: 10px;
             flex-wrap: wrap;
-            margin-bottom: 16px;
+            margin-bottom: 14px;
           }
           .stApp [data-testid="stMarkdownContainer"] .dw-panel-title,
           .dw-panel-title {
@@ -988,7 +631,7 @@ def inject_deepwork_studio_css() -> None:
           .dw-spec-list {
             display: flex;
             flex-direction: column;
-            gap: 12px;
+            gap: 11px;
           }
           .dw-spec-head {
             display: flex;
@@ -1020,7 +663,7 @@ def inject_deepwork_studio_css() -> None:
           .stApp [data-testid="stMarkdownContainer"] .dw-calm-notice h3,
           .dw-calm-notice h3 {
             font-family: var(--dw-sans) !important;
-            font-size: 17px !important;
+            font-size: 16.5px !important;
             font-weight: 600 !important;
             color: var(--dw-ink) !important;
             margin: 0 0 6px !important;
@@ -1112,10 +755,6 @@ def inject_deepwork_studio_css() -> None:
           a.dw-sanctuary-cta:hover {
             background: #1752C9;
           }
-          a.dw-sanctuary-cta:focus-visible {
-            outline: 2px solid var(--dw-cobalt);
-            outline-offset: 2px;
-          }
           .stApp [data-testid="stMarkdownContainer"] a.dw-sanctuary-secondary,
           a.dw-sanctuary-secondary {
             display: inline-flex;
@@ -1130,52 +769,6 @@ def inject_deepwork_studio_css() -> None:
             font-weight: 500;
             font-size: 13.5px;
             text-decoration: none !important;
-            transition: background-color 0.15s ease;
-          }
-          a.dw-sanctuary-secondary:hover {
-            background: var(--dw-stone);
-          }
-          a.dw-sanctuary-secondary:focus-visible {
-            outline: 2px solid var(--dw-cobalt);
-            outline-offset: 2px;
-          }
-          .dw-deploy-grid {
-            display: grid;
-            grid-template-columns: repeat(3, minmax(0, 1fr));
-          }
-          .dw-deploy-cell {
-            padding: 22px 24px;
-            border-left: 1px solid var(--dw-line);
-          }
-          .dw-deploy-cell:first-child {
-            border-left: none;
-          }
-          .stApp [data-testid="stMarkdownContainer"] .dw-deploy-title,
-          .dw-deploy-title {
-            font-family: var(--dw-sans) !important;
-            font-size: 14.5px !important;
-            font-weight: 600 !important;
-            color: var(--dw-ink) !important;
-            margin: 0 0 8px !important;
-            padding: 0 !important;
-            line-height: 1.35 !important;
-          }
-          .dw-deploy-copy {
-            font-size: 13px;
-            color: var(--dw-muted);
-            margin: 0 0 10px;
-            line-height: 1.55;
-          }
-          .dw-deploy-cmd {
-            background: var(--dw-well);
-            border: 1px solid var(--dw-hairline);
-            border-radius: 7px;
-            padding: 8px 11px;
-            font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-            font-size: 12px;
-            color: var(--dw-ink);
-            line-height: 1.5;
-            overflow-x: auto;
           }
           .stApp [data-testid="stMarkdownContainer"] .dw-section-heading,
           .dw-section-heading {
@@ -1190,7 +783,7 @@ def inject_deepwork_studio_css() -> None:
           .dw-section-lead {
             font-size: 13.5px;
             color: var(--dw-muted);
-            margin: 0 0 16px;
+            margin: 0 0 14px;
             max-width: 66ch;
             line-height: 1.55;
           }
@@ -1219,17 +812,12 @@ def inject_deepwork_studio_css() -> None:
               border-left: none;
               border-bottom: none;
             }
-            .dw-analytics-sheet,
-            .dw-deploy-grid {
+            .dw-analytics-sheet {
               grid-template-columns: 1fr;
             }
-            .dw-panel-right,
-            .dw-deploy-cell {
+            .dw-panel-right {
               border-left: none;
               border-top: 1px solid var(--dw-line);
-            }
-            .dw-deploy-cell:first-child {
-              border-top: none;
             }
             .dw-chrono-grid {
               grid-template-columns: 1fr;
@@ -1270,7 +858,6 @@ def style_daylight_figure(
     title_text: str | None = None,
     margin_right: int = 18,
 ) -> go.Figure:
-    """Apply clean Be Vietnam Pro typography and matte porcelain planes to Plotly figures."""
     layout_kwargs: dict[str, Any] = dict(
         height=height,
         paper_bgcolor="rgba(255,255,255,1)",
@@ -1405,7 +992,7 @@ def build_24h_rhythm_and_spectrum_html(today: dict[str, Any]) -> str:
       </div>
       <div class="dw-panel-right">
         <div class="dw-panel-head">
-          <h3 class="dw-panel-title">Phân bổ 5 mức nhận thức</h3>
+          <h3 class="dw-panel-title">Phân bổ 5 mức tập trung</h3>
         </div>
         <div class="dw-spec-list">{"".join(spec_rows)}</div>
       </div>
@@ -1427,6 +1014,394 @@ def _set_backend_error(kind: str) -> None:
         pass
 
 
+def _is_remote_backend(backend_url: str) -> bool:
+    return ("127.0.0.1" not in backend_url) and ("localhost" not in backend_url)
+
+
+def auto_wake_remote_backend(backend_url: str) -> bool:
+    """Silently wake a sleeping remote backend via `/health` without forcing manual clicks."""
+    if not _is_remote_backend(backend_url):
+        return False
+    for attempt_timeout in (15.0, 25.0):
+        try:
+            r = _http.get(f"{backend_url}/health", timeout=attempt_timeout)
+            if r.ok:
+                _set_backend_error("")
+                return True
+        except requests.RequestException:
+            time.sleep(1.0)
+    return False
+
+
+def detect_client_os() -> str:
+    """Detect the visitor's OS ('windows' or 'macos') from browser headers or host platform."""
+    try:
+        hdrs = getattr(st, "context", None)
+        ua = str((hdrs.headers if hdrs else {}).get("User-Agent") or "").lower()
+        if "windows" in ua or "win64" in ua or "win32" in ua:
+            return "windows"
+        if "macintosh" in ua or "mac os x" in ua or "darwin" in ua:
+            return "macos"
+    except Exception:
+        pass
+    return "windows" if sys.platform == "win32" else "macos"
+
+
+# ---------------------------------------------------------------------- Auth & Pairing Helpers
+def extract_pair_request() -> dict[str, str] | None:
+    pair_code = ""
+    challenge = ""
+    device_name = ""
+    try:
+        qp = st.query_params
+        pair_code = str(qp.get("pair") or "").strip().upper().replace("-", "")
+        challenge = str(qp.get("ch") or "").strip().lower()
+        device_name = str(qp.get("device") or "").strip()
+    except Exception:
+        pass
+    if not pair_code:
+        try:
+            ck = st.context.cookies
+            pair_code = str(ck.get("la_pair_code") or "").strip().upper().replace("-", "")
+            challenge = str(ck.get("la_pair_ch") or "").strip().lower()
+            device_name = str(ck.get("la_pair_dev") or "").strip()
+        except Exception:
+            pass
+    if not pair_code:
+        return None
+    return {
+        "pair_code": pair_code,
+        "claim_challenge": challenge,
+        "device_name": device_name or "LifeAnalytics Device",
+    }
+
+
+def persist_pair_request_in_browser(pair_req: dict[str, str]) -> None:
+    payload_json = json.dumps(
+        {
+            "pair": pair_req["pair_code"],
+            "ch": pair_req.get("claim_challenge", ""),
+            "device": pair_req.get("device_name", "LifeAnalytics Device"),
+            "ts": int(time.time()),
+        },
+        ensure_ascii=False,
+    )
+    code_js = json.dumps(pair_req["pair_code"])
+    ch_js = json.dumps(pair_req.get("claim_challenge", ""))
+    dev_js = json.dumps(pair_req.get("device_name", "LifeAnalytics Device"))
+    components.html(
+        f"""
+        <script>
+        (function() {{
+          try {{
+            var sec = window.location.protocol === "https:" ? "; Secure" : "";
+            var opts = "; path=/; max-age=600; SameSite=Lax" + sec;
+            document.cookie = "la_pair_code=" + encodeURIComponent({code_js}) + opts;
+            document.cookie = "la_pair_ch=" + encodeURIComponent({ch_js}) + opts;
+            document.cookie = "la_pair_dev=" + encodeURIComponent({dev_js}) + opts;
+            var raw = {json.dumps(payload_json)};
+            localStorage.setItem("la_pair_req", raw);
+            if (window.parent && window.parent !== window && window.parent.localStorage) {{
+              window.parent.localStorage.setItem("la_pair_req", raw);
+            }}
+          }} catch (e) {{}}
+        }})();
+        </script>
+        """,
+        height=0,
+    )
+
+
+def restore_pair_request_if_needed() -> None:
+    components.html(
+        """
+        <script>
+        (function() {
+          try {
+            var raw = localStorage.getItem("la_pair_req")
+              || (window.parent && window.parent !== window && window.parent.localStorage ? window.parent.localStorage.getItem("la_pair_req") : "");
+            if (!raw) return;
+            var obj = JSON.parse(raw);
+            if (!obj || !obj.pair || (obj.ts && (Date.now() / 1000 - obj.ts > 600))) {
+              localStorage.removeItem("la_pair_req");
+              return;
+            }
+            var guardKey = "la_pair_restored_" + obj.pair;
+            if (sessionStorage.getItem(guardKey)) return;
+            sessionStorage.setItem(guardKey, "1");
+            var tgtWin = (window.parent && window.parent !== window) ? window.parent : window;
+            var u = new URL(tgtWin.location.href);
+            if (!u.searchParams.get("pair")) {
+              u.searchParams.set("pair", obj.pair);
+              if (obj.ch) u.searchParams.set("ch", obj.ch);
+              if (obj.device) u.searchParams.set("device", obj.device);
+              localStorage.removeItem("la_pair_req");
+              try { tgtWin.localStorage.removeItem("la_pair_req"); } catch (_) {}
+              tgtWin.location.replace(u.toString());
+            }
+          } catch (e) {}
+        })();
+        </script>
+        """,
+        height=0,
+    )
+
+
+def clear_browser_pair_storage() -> None:
+    components.html(
+        """
+        <script>
+        (function() {
+          try {
+            var exp = "; path=/; max-age=0; SameSite=Lax";
+            document.cookie = "la_pair_code=" + exp;
+            document.cookie = "la_pair_ch=" + exp;
+            document.cookie = "la_pair_dev=" + exp;
+            localStorage.removeItem("la_pair_req");
+            if (window.parent && window.parent !== window && window.parent.localStorage) {
+              window.parent.localStorage.removeItem("la_pair_req");
+            }
+          } catch (e) {}
+        })();
+        </script>
+        """,
+        height=0,
+    )
+
+
+def format_pair_code_pretty(code: str) -> str:
+    clean = code.strip().upper().replace("-", "")
+    if len(clean) == 8:
+        return f"{clean[:4]}-{clean[4:]}"
+    return clean
+
+
+def _sync_http_api_key(api_key: str, *, bearer_token: str = "") -> None:
+    clean_bearer = bearer_token.strip()
+    clean_admin = api_key.strip()
+    if clean_bearer:
+        _http.headers["Authorization"] = f"Bearer {clean_bearer}"
+        _http.headers.pop("X-API-Key", None)
+    else:
+        _http.headers.pop("Authorization", None)
+        if clean_admin:
+            _http.headers["X-API-Key"] = clean_admin
+        else:
+            _http.headers.pop("X-API-Key", None)
+
+
+def get_google_oidc_provider() -> str | None:
+    try:
+        auth_cfg = st.secrets.get("auth")
+        if not isinstance(auth_cfg, Mapping):
+            return None
+        if not auth_cfg.get("redirect_uri") or not auth_cfg.get("cookie_secret"):
+            return None
+        google_cfg = auth_cfg.get("google")
+        if isinstance(google_cfg, Mapping) and google_cfg.get("client_id"):
+            return "google"
+        if auth_cfg.get("client_id"):
+            return "default"
+    except Exception:
+        pass
+    return None
+
+
+def is_google_logged_in() -> bool:
+    try:
+        return bool(getattr(st, "user", None) and getattr(st.user, "is_logged_in", False))
+    except Exception:
+        return False
+
+
+def exchange_google_session(backend_url: str, admin_key: str) -> dict[str, Any] | None:
+    try:
+        u = st.user
+        sub = str(u.get("sub") or u.get("email") or "").strip()
+        email = str(u.get("email") or "").strip()
+        name = str(u.get("name") or "").strip()
+        picture = str(u.get("picture") or "").strip()
+    except Exception:
+        return None
+    if not sub:
+        return None
+
+    cached = st.session_state.get("auth_session")
+    if isinstance(cached, dict) and cached.get("google_sub") == sub and cached.get("session_token"):
+        return cached
+
+    headers: dict[str, str] = {}
+    if admin_key.strip():
+        headers["X-API-Key"] = admin_key.strip()
+    try:
+        resp = requests.post(
+            f"{backend_url}/api/v1/auth/session",
+            json={
+                "provider": "google",
+                "subject": sub,
+                "email": email,
+                "display_name": name,
+                "avatar_url": picture,
+                "timezone": DEFAULT_TIMEZONE,
+            },
+            headers=headers,
+            timeout=15.0,
+        )
+        if resp.ok:
+            data = resp.json()
+            data["google_sub"] = sub
+            st.session_state["auth_session"] = data
+            st.session_state.pop("auth_error", None)
+            return data
+        st.session_state["auth_error"] = f"HTTP {resp.status_code}"
+    except requests.RequestException:
+        st.session_state["auth_error"] = "unreachable"
+    return None
+
+
+def verify_device_token_session(backend_url: str, raw_token: str) -> dict[str, Any] | None:
+    clean = raw_token.strip()
+    if not clean:
+        return None
+    try:
+        resp = requests.get(
+            f"{backend_url}/api/v1/auth/me",
+            headers={"Authorization": f"Bearer {clean}"},
+            timeout=10.0,
+        )
+        if resp.ok:
+            data = resp.json()
+            data["session_token"] = clean
+            return data
+    except requests.RequestException:
+        pass
+    return None
+
+
+def resolve_active_auth(backend_url: str, admin_key: str) -> dict[str, Any] | None:
+    if is_google_logged_in():
+        sess = exchange_google_session(backend_url, admin_key)
+        if sess is None and st.session_state.get("auth_error") == "unreachable" and _is_remote_backend(backend_url):
+            if not st.session_state.get("auth_auto_woke"):
+                st.session_state["auth_auto_woke"] = True
+                with st.spinner("Đang khởi động không gian làm việc của bạn, vui lòng đợi vài giây..."):
+                    if auto_wake_remote_backend(backend_url):
+                        sess = exchange_google_session(backend_url, admin_key)
+        return sess
+
+    dev_tok = str(st.session_state.get("device_auth_token") or "").strip()
+    if dev_tok:
+        cached = st.session_state.get("device_auth_profile")
+        if isinstance(cached, dict) and cached.get("session_token") == dev_tok:
+            return cached
+        profile = verify_device_token_session(backend_url, dev_tok)
+        if profile is not None:
+            st.session_state["device_auth_profile"] = profile
+            return profile
+        st.session_state.pop("device_auth_token", None)
+        st.session_state.pop("device_auth_profile", None)
+
+    is_local_host = not _is_remote_backend(backend_url)
+    if st.session_state.get("local_dev_signed_in") or (is_local_host and not admin_key.strip() and not get_google_oidc_provider()):
+        return {
+            "user_id": "local_user",
+            "display_name": "Không gian cục bộ",
+            "email": "",
+            "avatar_url": "",
+            "session_token": "",
+            "auth_kind": "local",
+        }
+    return None
+
+
+def render_login_gate(backend_url: str, admin_key: str) -> None:
+    provider = get_google_oidc_provider()
+    is_local_host = not _is_remote_backend(backend_url)
+    auth_err = str(st.session_state.get("auth_error") or "")
+    pair_req = extract_pair_request()
+    if pair_req is not None:
+        persist_pair_request_in_browser(pair_req)
+
+    render_html(
+        """
+        <div class="dw-topbar">
+          <div class="dw-brand-cluster">
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <circle cx="12" cy="12" r="9.5" stroke="#0E1E2E" stroke-width="1.8" />
+              <circle cx="12" cy="12" r="3.5" fill="#1D63ED" />
+            </svg>
+            <h1 class="dw-title">LifeAnalytics</h1>
+          </div>
+          <div class="dw-meta-pills">
+            <span class="dw-pill">Không gian làm việc sâu</span>
+          </div>
+        </div>
+        """
+    )
+
+    client_os = detect_client_os()
+    _, center_col, _ = st.columns([1.0, 1.45, 1.0])
+    with center_col:
+        with st.container(border=True):
+            st.markdown("### Đăng nhập để bắt đầu")
+            st.caption("Dữ liệu tập trung, danh sách chặn và gợi ý AI được lưu riêng tư cho tài khoản của bạn.")
+
+            if pair_req is not None:
+                pretty_code = format_pair_code_pretty(pair_req["pair_code"])
+                safe_dev = html.escape(pair_req["device_name"])
+                st.success(
+                    f"Đang chờ kết nối với **{safe_dev}** (mã `{pretty_code}`). "
+                    "Đăng nhập ngay bên dưới — ứng dụng trên máy tính sẽ tự kích hoạt."
+                )
+
+            if is_google_logged_in() and auth_err:
+                if auth_err == "unreachable":
+                    st.warning("Không gian làm việc đang khởi động chậm. Vui lòng thử kết nối lại.")
+                else:
+                    st.error(f"Không thể khởi tạo phiên làm việc ({auth_err}). Hãy kiểm tra mã kết nối trong Cài đặt.")
+                c_retry, c_out = st.columns(2)
+                if c_retry.button("Kết nối lại", type="primary", use_container_width=True):
+                    st.session_state.pop("auth_session", None)
+                    st.session_state.pop("auth_auto_woke", None)
+                    st.rerun()
+                if c_out.button("Đăng xuất Google", use_container_width=True):
+                    st.session_state.pop("auth_session", None)
+                    st.logout()
+                return
+
+            if provider is not None:
+                btn_label = "Đăng nhập Google & Kết nối thiết bị" if pair_req else "Đăng nhập bằng Google"
+                if st.button(btn_label, type="primary", use_container_width=True):
+                    st.login("google" if provider == "google" else None)
+            else:
+                if is_local_host and not admin_key.strip():
+                    if st.button("Mở không gian làm việc ngay", type="primary", use_container_width=True):
+                        st.session_state["local_dev_signed_in"] = True
+                        st.rerun()
+                else:
+                    st.info("Chưa cấu hình đăng nhập Google. Bạn có thể đăng nhập bằng mã thiết bị bên dưới.")
+
+            with st.expander("Đăng nhập bằng mã thiết bị cá nhân", expanded=False):
+                tok_in = st.text_input("Dán mã thiết bị", value="", type="password", placeholder="la_dev_...").strip()
+                if st.button("Vào bằng mã thiết bị", use_container_width=True) and tok_in:
+                    prof = verify_device_token_session(backend_url, tok_in)
+                    if prof is not None:
+                        st.session_state["device_auth_token"] = tok_in
+                        st.session_state["device_auth_profile"] = prof
+                        st.rerun()
+                    else:
+                        st.error("Mã thiết bị không hợp lệ hoặc máy chủ chưa phản hồi.")
+
+            with st.expander("Tải ứng dụng trên máy tính", expanded=False):
+                primary_lbl = "Tải cho Windows 10/11 (.exe)" if client_os == "windows" else "Tải cho macOS (.app)"
+                primary_url = WINDOWS_DOWNLOAD_URL if client_os == "windows" else MACOS_DOWNLOAD_URL
+                alt_lbl = "Tải bản macOS (.app)" if client_os == "windows" else "Tải bản Windows 10/11 (.exe)"
+                alt_url = MACOS_DOWNLOAD_URL if client_os == "windows" else WINDOWS_DOWNLOAD_URL
+                st.link_button(primary_lbl, primary_url, use_container_width=True)
+                st.link_button(alt_lbl, alt_url, use_container_width=True)
+
+
+# ---------------------------------------------------------------------- Backend API Helpers
 def fetch_live_status(
     backend_url: str,
     goal_hours: float,
@@ -1466,20 +1441,186 @@ def trigger_focustime(
     try:
         resp = _http.post(f"{backend_url}{path}", json=payload, timeout=4.0)
         if resp.status_code == 401:
-            st.error("Phiên đăng nhập hết hạn hoặc thiếu mã truy cập để điều khiển Khiên Hyper Focus.")
+            st.error("Phiên đăng nhập hết hạn — vui lòng đăng nhập lại để điều khiển Hyper Focus.")
     except requests.RequestException:
-        st.error("Không kết nối được máy chủ FastAPI để cập nhật Khiên Hyper Focus.")
+        st.error("Không kết nối được máy chủ để cập nhật Hyper Focus.")
 
 
-def trigger_macos_permissions(backend_url: str, user_id: str = "local_user") -> bool:
-    """Trigger `LifeAnalytics.app` to pop official macOS Accessibility & Automation dialogs."""
+def add_blocklist_target(backend_url: str, user_id: str, target: str) -> bool:
+    try:
+        r = _http.post(
+            f"{backend_url}/api/v1/focustime/blocklist",
+            json={"user_id": user_id, "target_app_or_domain": target.strip()},
+            timeout=4.0,
+        )
+        return r.ok
+    except requests.RequestException:
+        return False
+
+
+def remove_blocklist_target(backend_url: str, user_id: str, target: str) -> bool:
+    try:
+        r = _http.post(
+            f"{backend_url}/api/v1/focustime/blocklist/remove",
+            json={"user_id": user_id, "target_app_or_domain": target.strip()},
+            timeout=4.0,
+        )
+        return r.ok
+    except requests.RequestException:
+        return False
+
+
+def set_rule_override_target(
+    backend_url: str,
+    user_id: str,
+    pattern: str,
+    productivity_level: int,
+    category: str,
+) -> bool:
+    try:
+        r = _http.post(
+            f"{backend_url}/api/v1/rules/override",
+            json={
+                "user_id": user_id,
+                "pattern": pattern.strip(),
+                "productivity_level": int(productivity_level),
+                "category": category,
+            },
+            timeout=4.0,
+        )
+        return r.ok
+    except requests.RequestException:
+        return False
+
+
+def remove_rule_override_target(backend_url: str, user_id: str, pattern: str) -> bool:
+    try:
+        r = _http.post(
+            f"{backend_url}/api/v1/rules/override/remove",
+            json={"user_id": user_id, "pattern": pattern.strip()},
+            timeout=4.0,
+        )
+        return r.ok
+    except requests.RequestException:
+        return False
+
+
+def request_snooze_2min(backend_url: str, user_id: str, target: str, duration_sec: int = 120) -> bool:
+    try:
+        r = _http.post(
+            f"{backend_url}/api/v1/focustime/snooze",
+            json={"user_id": user_id, "target": target.strip(), "duration_sec": int(duration_sec)},
+            timeout=4.0,
+        )
+        return r.ok
+    except requests.RequestException:
+        return False
+
+
+def detect_desktop_os_platform(
+    current_activity: Mapping[str, Any] | None = None,
+    permissions: Mapping[str, Any] | None = None,
+) -> str:
+    """Resolve active desktop OS ('windows' or 'macos') from live heartbeat or permission telemetry."""
+    cur = current_activity or {}
+    perms = permissions or {}
+    raw_os = str(perms.get("os_platform") or cur.get("os_platform") or "").strip().lower()
+    raw_src = str(cur.get("source") or "").strip().lower()
+    if raw_os.startswith("win") or raw_src == "windows_native_app":
+        return "windows"
+    if raw_os in {"macos", "darwin", "mac"} or raw_src == "macos_native_app":
+        return "macos"
+    if sys.platform == "win32":
+        return "windows"
+    return "macos"
+
+
+def build_desktop_permission_summary(
+    current_activity: Mapping[str, Any] | None = None,
+    permissions: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build OS-adaptive desktop permission card metadata for macOS (`LifeAnalytics.app`) or Windows (`LifeAnalytics.exe`)."""
+    perms = permissions or {}
+    os_plat = detect_desktop_os_platform(current_activity, perms)
+    auto_val = str(perms.get("automation_status") or "unknown")
+
+    if os_plat == "windows":
+        uia_val = perms.get("uia_available")
+        if uia_val is None:
+            uia_val = perms.get("ax_trusted")
+        uia_ok = (uia_val is True) or (auto_val in {"granted", "granted_or_idle", "uia_active", "ready"})
+        uia_badge = (
+            "Đã sẵn sàng (24 trình duyệt)"
+            if uia_ok
+            else ("Đang suy luận qua tiêu đề cửa sổ" if uia_val is False else "Đang kiểm tra")
+        )
+        wasapi_badge = "Hoạt động (WASAPI)"
+        needs_attention = (uia_val is False) or (auto_val == "denied")
+        return {
+            "os_platform": "windows",
+            "expander_title": f"Cấp quyền cho LifeAnalytics.exe (UI Automation: {uia_badge})",
+            "bullets_markdown": (
+                f"- **Đọc địa chỉ trình duyệt (`Windows UI Automation`):** {uia_badge}\n"
+                f"- **Nhận diện âm thanh bài giảng (`WASAPI`):** {wasapi_badge}\n"
+                "- Ứng dụng chạy trong không gian người dùng, không cần quyền quản trị."
+            ),
+            "button_label": "Mở cài đặt quyền Windows",
+            "toast_message": "Đã gửi yêu cầu kiểm tra quyền tới ứng dụng Windows.",
+            "needs_attention": needs_attention,
+        }
+
+    ax_val = perms.get("ax_trusted")
+    ax_badge = "Đã cấp quyền" if ax_val is True else ("Cần bật" if ax_val is False else "Đang kiểm tra")
+    auto_ok = auto_val in {"granted", "granted_or_idle"}
+    auto_badge = (
+        "Đã cấp quyền"
+        if auto_ok
+        else ("Đang tắt trong Cài đặt" if auto_val == "denied" else "Cần xác nhận Allow")
+    )
+    needs_attention = (ax_val is False) or (not auto_ok and auto_val != "unknown")
+    return {
+        "os_platform": "macos",
+        "expander_title": f"Cần cấp quyền cho ứng dụng macOS (Cửa sổ: {ax_badge}, Trình duyệt: {auto_badge})",
+        "bullets_markdown": (
+            f"- **Đọc tiêu đề cửa sổ (`Accessibility`):** {ax_badge}\n"
+            f"- **Đọc địa chỉ tab trình duyệt (`Automation`):** {auto_badge}\n"
+            "- Bấm nút bên phải để hệ thống hiện hộp thoại cấp quyền tự động."
+        ),
+        "button_label": "Cấp quyền trên macOS",
+        "toast_message": "Đã gửi yêu cầu tới LifeAnalytics.app. Chọn Allow hoặc bật công tắc trong System Settings.",
+        "needs_attention": needs_attention,
+    }
+
+
+def trigger_desktop_permissions(
+    backend_url: str,
+    user_id: str = "local_user",
+    os_platform: str = "auto",
+) -> bool:
     try:
         resp = _http.post(
+            f"{backend_url}/api/v1/desktop/request-permissions",
+            json={
+                "user_id": user_id,
+                "os_platform": os_platform,
+                "open_settings_immediately": True,
+            },
+            timeout=4.0,
+        )
+        if resp.ok:
+            return True
+        if resp.status_code not in {404, 405, 501}:
+            return False
+    except requests.RequestException:
+        return False
+
+    try:
+        fallback_resp = _http.post(
             f"{backend_url}/api/v1/macos/request-permissions",
             json={"user_id": user_id, "open_settings_immediately": True},
             timeout=4.0,
         )
-        return resp.ok
+        return fallback_resp.ok
     except requests.RequestException:
         return False
 
@@ -1490,7 +1631,6 @@ def refresh_live_ai_nudge(
     custom_openai_key: str = "",
     user_id: str = "local_user",
 ) -> dict[str, Any] | None:
-    """Force an immediate synchronous refresh of the live context note."""
     headers: dict[str, str] = {}
     if custom_openai_key.strip():
         headers["X-OpenAI-Api-Key"] = custom_openai_key.strip()
@@ -1508,11 +1648,7 @@ def refresh_live_ai_nudge(
     return None
 
 
-DEFAULT_SAFE_RETURN_URL = "https://www.google.com"
-
-
 def _resolve_safe_return_url(raw_url: str) -> str:
-    """Validate optional return URL: allow only http(s) URLs outside blocked distraction domains."""
     candidate = (raw_url or "").strip()
     if not candidate or any(ch in candidate for ch in ("\r", "\n", "\x00")):
         return DEFAULT_SAFE_RETURN_URL
@@ -1585,7 +1721,7 @@ def render_focustime_shield_banner_if_redirected(backend_url: str, goal_hours: f
                 </p>
                 <p class="dw-sanctuary-body" style="margin-bottom:0;">
                   Tiến độ hôm nay: <strong>{focus_done} / {goal_hours:.1f}h</strong>.
-                  Bấm <strong>Quay về</strong> để mở lại Google an toàn hoặc dùng <code>Cmd+Tab</code> để chuyển sang ứng dụng khác bình thường.
+                  Bấm <strong>Quay về</strong> để mở lại Google an toàn hoặc dùng <code>Cmd+Tab</code> / <code>Alt+Tab</code> để chuyển sang ứng dụng khác bình thường.
                 </p>
                 <div class="dw-sanctuary-actions">
                   <a class="dw-sanctuary-cta" href="{escaped_return_url}" target="_blank" rel="noopener noreferrer">Quay về</a>
@@ -1594,13 +1730,21 @@ def render_focustime_shield_banner_if_redirected(backend_url: str, goal_hours: f
             </div>
             """
         )
-        _, dash_col, _ = st.columns([1.2, 1.4, 1.2])
+        _, dash_col, snooze_col = st.columns([1.0, 1.4, 1.4])
         if dash_col.button("Mở bảng điều khiển", key="dw_shield_open_dash", use_container_width=True):
             try:
                 st.query_params.clear()
             except Exception:
                 pass
             st.rerun()
+        if snooze_col.button("Mở tạm 2 phút (chờ 5s)", key="dw_shield_snooze_2m", use_container_width=True):
+            snooze_target = sanitized_dom or "facebook.com"
+            with st.spinner("Đang xác nhận mở tạm 2 phút (vui lòng đợi 5 giây)..."):
+                time.sleep(5.0)
+            if request_snooze_2min(backend_url, "local_user", snooze_target, duration_sec=120):
+                st.success(f"Đã mở tạm `{snooze_target}` trong 2 phút. Bạn có thể mở lại tab ngay bây giờ.")
+            else:
+                st.warning("Chưa kết nối được máy chủ — hãy mở tạm trực tiếp từ ứng dụng trên thanh menu.")
         return True
     except Exception:
         return False
@@ -1631,77 +1775,145 @@ def render_studio_masthead(daily_goal_hours: float, ft_block_level: int) -> None
     )
 
 
-def render_rescuetime_live_tab(
+# ---------------------------------------------------------------------- Tab 1: Hôm nay
+def render_today_tab(
     backend_url: str,
     daily_goal_hours: float,
-    ft_block_level: int,
-    effective_api_key: str = "",
-    active_user_id: str = "local_user",
-    user_custom_openai_key: str = "",
+    active_user_id: str,
+    active_token: str,
+    user_custom_openai_key: str,
 ) -> None:
+    # Unified Session & Hyper Focus Controller (Single entry point for focus sessions)
+    with st.container(border=True):
+        fc1, fc2, fc3, fc4 = st.columns([2.0, 1.05, 1.25, 1.1])
+        task_title = fc1.text_input(
+            "Đầu việc đang làm",
+            value=st.session_state.get("dw_focus_task", ""),
+            placeholder="Ví dụ: Ôn tập Giải thuật, Thiết kế API...",
+            key="dw_focus_task_input",
+        )
+        st.session_state["dw_focus_task"] = task_title
+
+        dur_choice = fc2.selectbox(
+            "Thời lượng",
+            options=[25, 30, 50, 90],
+            format_func=lambda m: f"{m} phút",
+            index=1,
+            key="dw_focus_duration_sel",
+        )
+        lvl_choice = fc3.selectbox(
+            "Phạm vi chặn",
+            options=[1, 2],
+            format_func=lambda v: "Chặn mạng xã hội" if v == 1 else "Chặn cả tin nhắn",
+            index=int(st.session_state.get("dw_block_level", 1)) - 1,
+            key="dw_focus_level_sel",
+        )
+        st.session_state["dw_block_level"] = int(lvl_choice)
+
+        with fc4:
+            st.markdown("<div style='height:28px;'></div>", unsafe_allow_html=True)
+            if st.button("Bật Hyper Focus", type="primary", use_container_width=True, key="dw_top_start_ft"):
+                trigger_focustime(
+                    backend_url,
+                    start=True,
+                    minutes=int(dur_choice),
+                    block_level=int(lvl_choice),
+                    user_id=active_user_id,
+                )
+                st.rerun()
+
+        show_browser_timer = st.toggle(
+            "Mở đồng hồ đếm ngược trực tiếp trên trình duyệt",
+            value=False,
+            key="dw_show_focus_room",
+        )
+        if show_browser_timer:
+            cat_opts = ["Coding", "Education", "Productivity", "Personal", "Other"]
+            t_col1, t_col2 = st.columns([1.2, 2.8])
+            room_cat = t_col1.selectbox(
+                "Nhóm công việc",
+                options=cat_opts,
+                format_func=vi_category,
+                index=1,
+                key="dw_room_cat_sel",
+            )
+            with t_col2:
+                if st.button("Lưu phiên thủ công vào phân tích", key="dw_room_save_manual"):
+                    ev = normalize_web_focus_session(
+                        {
+                            "task_title": sanitize_text(task_title or "Phiên làm việc sâu"),
+                            "category": room_cat,
+                            "active_duration_sec": float(dur_choice) * 60.0,
+                        }
+                    )
+                    st.session_state["web_events"] = clean_web_events(st.session_state["web_events"] + [ev])
+                    st.success("Đã lưu phiên vào mục Phân tích.")
+            components.html(
+                build_focus_room_html(
+                    task_title=task_title or "Phiên làm việc sâu",
+                    category=room_cat,
+                    target_minutes=int(dur_choice),
+                    backend_url=backend_url,
+                    api_key=active_token,
+                    user_id=active_user_id,
+                    block_level=int(lvl_choice),
+                ),
+                height=224,
+            )
+
     @live_fragment(2)
     def _live_panel() -> None:
         status = fetch_live_status(backend_url, daily_goal_hours, user_id=active_user_id)
         if status is None:
             last_err = str(st.session_state.get("last_backend_error", ""))
-            safe_url = html.escape(backend_url)
-            is_local = ("127.0.0.1" in backend_url) or ("localhost" in backend_url)
+            is_remote = _is_remote_backend(backend_url)
+
             if last_err == "unauthorized":
                 render_html(
-                    f"""
+                    """
                     <div class="dw-calm-notice">
-                      <h3>Máy chủ từ chối kết nối (401 — Sai hoặc thiếu LIFE_API_KEY)</h3>
-                      <p>
-                        Backend tại <code>{safe_url}</code> yêu cầu mã <code>LIFE_API_KEY</code>.
-                        Hãy dán đúng mã từ Render vào mục <strong>Secrets</strong> của Streamlit Cloud hoặc ô
-                        <strong>Mã truy cập Backend</strong> ở thanh bên trái.
-                      </p>
+                      <h3>Phiên làm việc chưa được xác thực</h3>
+                      <p>Hãy kiểm tra mã kết nối máy chủ trong phần Cài đặt ở thanh bên trái hoặc đăng nhập lại.</p>
                     </div>
                     """
                 )
-            elif not is_local:
+                return
+
+            if is_remote and last_err in {"timeout", "unreachable"} and not st.session_state.get("auto_wake_tried"):
+                st.session_state["auto_wake_tried"] = True
+                with st.spinner("Đang khởi động không gian làm việc của bạn, vui lòng đợi vài giây..."):
+                    woke = auto_wake_remote_backend(backend_url)
+                if woke:
+                    st.session_state.pop("auto_wake_tried", None)
+                    st.rerun()
+
+            if is_remote:
                 render_html(
-                    f"""
+                    """
                     <div class="dw-calm-notice">
-                      <h3>Đang chờ máy chủ backend tại {safe_url}</h3>
-                      <p>
-                        Nếu bạn đang dùng gói <strong>Render Free</strong>, máy chủ tự ngủ sau ~15 phút không có truy cập
-                        và lần đánh thức đầu tiên mất khoảng <strong>30–50 giây</strong>.
-                      </p>
+                      <h3>Không gian làm việc đang khởi động</h3>
+                      <p>Máy chủ đám mây đang thức dậy sau thời gian nghỉ. Bấm thử lại sau vài giây để xem nhịp trực tiếp.</p>
                     </div>
                     """
                 )
-                if st.button("Đánh thức máy chủ Render ngay (chờ tối đa 55 giây)", use_container_width=False):
-                    with st.spinner("Đang đánh thức máy chủ Render..."):
-                        try:
-                            r_health = _http.get(f"{backend_url}/health", timeout=55.0)
-                            if r_health.ok:
-                                st.success("Máy chủ đã thức dậy! Đang tải lại số liệu...")
-                                st.rerun()
-                            else:
-                                st.warning(f"Máy chủ phản hồi mã HTTP {r_health.status_code}.")
-                        except requests.RequestException as exc:
-                            st.error(f"Chưa kết nối được tới {backend_url}: {exc}")
+                if st.button("Thử kết nối lại", type="primary"):
+                    st.session_state.pop("auto_wake_tried", None)
+                    st.rerun()
             else:
                 render_html(
-                    f"""
+                    """
                     <div class="dw-calm-notice">
-                      <h3>Chưa kết nối máy chủ nhịp tim ({safe_url})</h3>
+                      <h3>Đang chờ tín hiệu từ ứng dụng trên máy tính</h3>
                       <p>
-                        Nếu chạy trên máy Mac, hãy bật dịch vụ FastAPI và mở <strong>LifeAnalytics.app</strong>.
-                        Nếu đang xem bản web trên <strong>Streamlit Cloud</strong>, hãy cài biến <code>BACKEND_URL</code>
-                        trong Secrets (hoặc thanh bên trái) trỏ tới địa chỉ Backend trên Render.
+                        Hãy mở ứng dụng <strong>LifeAnalytics</strong> trên thanh menu macOS hoặc khay hệ thống Windows
+                        và đảm bảo dịch vụ đồng bộ cục bộ đang chạy.
                       </p>
                     </div>
                     """
-                )
-                st.code(
-                    "PYTHONPATH=. uvicorn backend.app.main:app --host 127.0.0.1 --port 8000\n"
-                    "open macos_app/dist/LifeAnalytics.app",
-                    language="bash",
                 )
             return
 
+        st.session_state.pop("auto_wake_tried", None)
         cur = status["current_activity"]
         today = status["today"]
         ft = status["focustime"]
@@ -1745,6 +1957,8 @@ def render_rescuetime_live_tab(
         dist_dur = fmt_duration(today["distracting_sec"])
         f_score = f"Điểm tập trung {today['focus_score']:.1f}"
 
+        detected_os = detect_desktop_os_platform(cur, perms)
+        default_desktop_app = "Màn hình chính Windows" if detected_os == "windows" else "Màn hình chính macOS"
         if cur["is_tracking"]:
             lvl = int(cur["productivity_level"])
             is_idle_now = bool(cur["is_idle"])
@@ -1758,21 +1972,21 @@ def render_rescuetime_live_tab(
             state_txt = (
                 f"Đang nghỉ ({cur['idle_seconds']}s không thao tác)"
                 if is_idle_now
-                else f"Trực tiếp 2s từ {src_label}"
+                else f"Đang theo dõi từ {src_label}"
             )
-            app_disp = html.escape(str(cur["app_name"] or "Màn hình chính macOS"))
-            raw_ctx = f"{cur['domain']} ({cur['title']})" if cur["domain"] else str(cur["title"] or "Đang mở cửa sổ làm việc")
+            app_disp = html.escape(str(cur["app_name"] or default_desktop_app))
+            raw_ctx = f"{cur['domain']} ({cur['title']})" if cur["domain"] else str(cur["title"] or "Đang làm việc")
             ctx_disp = html.escape(raw_ctx[:115])
             cat_vi = vi_category(cur.get("category"))
             badge_txt = "Đang nghỉ" if is_idle_now else html.escape(cat_vi)
             streak_hms = fmt_clock_hms(float(cur["streak_sec"]))
         else:
             dot_cls = "dw-live-dot idle"
-            state_txt = "Máy chủ sẵn sàng, đang chờ tín hiệu thiết bị"
+            state_txt = "Đang chờ tín hiệu từ ứng dụng trên máy tính"
             app_disp = "Sẵn sàng bắt đầu chu kỳ làm việc sâu"
-            ctx_disp = "Mở LifeAnalytics trên thanh Menu Bar macOS hoặc bật tiện ích trình duyệt để tự động ghi nhận."
+            ctx_disp = "Mở LifeAnalytics trên macOS hoặc Windows để tự động ghi nhận hoạt động của bạn."
             pill_bg, pill_fg = "#EEF4FA", "#334155"
-            badge_txt = "Chờ tín hiệu"
+            badge_txt = "Đang chờ"
             streak_hms = "00:00:00"
 
         render_html(
@@ -1836,24 +2050,17 @@ def render_rescuetime_live_tab(
             """
         )
 
-        # Quiet Context Note & Single Primary Action Row
-        act_left, act_right = st.columns([2.25, 1.0])
+        # Active Hyper Focus status strip + AI Note
+        act_left, act_right = st.columns([2.3, 1.0])
         with act_left:
             if nudge:
                 ai_prov = html.escape(vi_provider(nudge.get("provider")))
-                quota_suffix = ""
-                if ai_quota:
-                    q_rem = int(ai_quota.get("remaining", 0))
-                    q_lim = int(ai_quota.get("daily_limit", 40))
-                    quota_suffix = f" · Còn {q_rem}/{q_lim} lượt AI hôm nay"
-                ai_head = html.escape(
-                    sanitize_text(str(nudge.get("headline") or "Ghi chú nhịp làm việc hiện tại"))
-                )
+                ai_head = html.escape(sanitize_text(str(nudge.get("headline") or "Ghi chú nhịp làm việc hiện tại")))
                 ai_body = html.escape(sanitize_text(str(nudge.get("suggestion") or "")))
                 render_html(
                     f"""
                     <div class="dw-note">
-                      <div class="dw-note-meta">{ai_prov}{html.escape(quota_suffix)}</div>
+                      <div class="dw-note-meta">{ai_prov}</div>
                       <h3 class="dw-note-title">{ai_head}</h3>
                       <p class="dw-note-body">{ai_body}</p>
                     </div>
@@ -1866,86 +2073,49 @@ def render_rescuetime_live_tab(
                     f"Dừng Hyper Focus ({fmt_duration(ft['remaining_sec'])}"
                     + (f", giữ {blocked_cnt} lần)" if blocked_cnt > 0 else ")")
                 )
-                if st.button(stop_lbl, type="primary", use_container_width=True):
+                if st.button(stop_lbl, type="primary", use_container_width=True, key="dw_live_stop_ft"):
                     trigger_focustime(backend_url, start=False, user_id=active_user_id)
                     st.rerun()
             else:
-                if st.button(
-                    "Bật Hyper Focus 30 phút",
-                    type="primary",
-                    use_container_width=True,
-                ):
-                    trigger_focustime(backend_url, start=True, minutes=30, block_level=ft_block_level, user_id=active_user_id)
-                    st.rerun()
-
-            rec_act = str(nudge.get("recommended_action") or "keep_going")
-            if rec_act == "start_focustime" and not ft["is_active"]:
-                btn_c1, btn_c2 = st.columns(2)
-                with btn_c1:
-                    if st.button("Phiên 25 phút", use_container_width=True):
-                        trigger_focustime(backend_url, start=True, minutes=25, block_level=ft_block_level, user_id=active_user_id)
-                        st.rerun()
-                with btn_c2:
-                    if st.button("Làm mới gợi ý", use_container_width=True):
-                        res_n = refresh_live_ai_nudge(
-                            backend_url,
-                            daily_goal_hours,
-                            custom_openai_key=user_custom_openai_key,
-                            user_id=active_user_id,
-                        )
-                        if res_n and res_n.get("quota_exceeded"):
-                            st.toast("Đã hết lượt OpenAI miễn phí hôm nay — đang dùng gợi ý thống kê cục bộ.")
-                        st.rerun()
-            else:
-                if st.button("Làm mới gợi ý", use_container_width=True):
-                    res_n = refresh_live_ai_nudge(
+                if st.button("Bật nhanh 25 phút", type="secondary", use_container_width=True, key="dw_live_quick_25"):
+                    trigger_focustime(
                         backend_url,
-                        daily_goal_hours,
-                        custom_openai_key=user_custom_openai_key,
+                        start=True,
+                        minutes=25,
+                        block_level=int(st.session_state.get("dw_block_level", 1)),
                         user_id=active_user_id,
                     )
-                    if res_n and res_n.get("quota_exceeded"):
-                        st.toast("Đã hết lượt OpenAI miễn phí hôm nay — đang dùng gợi ý thống kê cục bộ.")
                     st.rerun()
-
-        # Architectural 24-Hour Daylight Rhythm & 5-Level Cognitive Spectrum (Zero-flicker HTML)
-        render_html(build_24h_rhythm_and_spectrum_html(today))
-
-        # macOS Permissions Bar (quietly collapsed when granted)
-        ax_val = perms.get("ax_trusted")
-        auto_val = str(perms.get("automation_status") or "unknown")
-        ax_badge = "Đã cấp quyền" if ax_val is True else ("Cần bật" if ax_val is False else "Đang kiểm tra")
-        auto_ok = auto_val in {"granted", "granted_or_idle"}
-        auto_badge = (
-            "Đã cấp quyền"
-            if auto_ok
-            else ("Đang tắt trong Cài đặt" if auto_val == "denied" else "Cần xác nhận Allow")
-        )
-        needs_perm_attention = (ax_val is False) or (not auto_ok and auto_val != "unknown")
-
-        with st.expander(
-            f"Quyền hệ thống macOS (Cửa sổ: {ax_badge}, Tab trình duyệt: {auto_badge})",
-            expanded=needs_perm_attention,
-        ):
-            p_col1, p_col2 = st.columns([1.85, 1.15])
-            with p_col1:
-                st.markdown(
-                    f"- **Đọc tiêu đề cửa sổ (`Accessibility`):** {ax_badge}\n"
-                    f"- **Đọc địa chỉ tab trình duyệt (`Automation`):** {auto_badge}\n"
-                    "- Khi chưa cấp quyền Automation, ứng dụng tự động suy luận ngữ cảnh qua tiêu đề cửa sổ `AXTitle`."
+            if st.button("Làm mới gợi ý", use_container_width=True, key="dw_live_refresh_nudge"):
+                res_n = refresh_live_ai_nudge(
+                    backend_url,
+                    daily_goal_hours,
+                    custom_openai_key=user_custom_openai_key,
+                    user_id=active_user_id,
                 )
-            with p_col2:
-                if st.button(
-                    "Mở hộp thoại cấp quyền macOS",
-                    type="secondary",
-                    use_container_width=True,
-                ):
-                    if trigger_macos_permissions(backend_url, user_id=active_user_id):
-                        st.toast(
-                            "Đã gửi yêu cầu tới LifeAnalytics.app. Chọn Allow hoặc bật công tắc trong System Settings.",
-                        )
-                    else:
-                        st.error("Không gửi được yêu cầu tới máy chủ Backend.")
+                if res_n and res_n.get("quota_exceeded"):
+                    st.toast("Đã hết lượt AI miễn phí hôm nay — đang dùng gợi ý thống kê.")
+                st.rerun()
+
+        # Only show OS permission banner when user action is actually needed!
+        perm_ui = build_desktop_permission_summary(cur, perms)
+        if perm_ui["needs_attention"]:
+            with st.expander(perm_ui["expander_title"], expanded=True):
+                p_col1, p_col2 = st.columns([1.85, 1.15])
+                with p_col1:
+                    st.markdown(perm_ui["bullets_markdown"])
+                with p_col2:
+                    if st.button(perm_ui["button_label"], type="secondary", use_container_width=True, key="dw_req_perm_btn"):
+                        if trigger_desktop_permissions(
+                            backend_url,
+                            user_id=active_user_id,
+                            os_platform=str(perm_ui["os_platform"]),
+                        ):
+                            st.toast(perm_ui["toast_message"])
+                        else:
+                            st.error("Không gửi được yêu cầu tới ứng dụng trên máy tính.")
+
+        render_html(build_24h_rhythm_and_spectrum_html(today))
 
         st.markdown('<h3 class="dw-section-heading">Nhật ký ứng dụng và trang web hôm nay</h3>', unsafe_allow_html=True)
         top_list = today["top_activities"]
@@ -1964,118 +2134,88 @@ def render_rescuetime_live_tab(
                 ]
             )
             st.dataframe(top_df, use_container_width=True, hide_index=True)
+
+            # Inline 1-Click Action Bar for Today's Tracked Activities (No manual typing!)
+            item_names = list(dict.fromkeys(str(item["name"]) for item in top_list if str(item["name"]).strip()))
+            if item_names:
+                with st.container(border=True):
+                    qa_sel, qb1, qb2, qb3, qb4 = st.columns([2.2, 0.9, 0.9, 0.9, 1.2])
+                    chosen_target = qa_sel.selectbox(
+                        "Chỉnh nhanh mức điểm hoặc chặn mục vừa dùng",
+                        options=item_names,
+                        key="dw_inline_act_select",
+                    )
+                    if qb1.button("+2 Học tập", use_container_width=True, key="dw_inline_plus2"):
+                        if set_rule_override_target(backend_url, active_user_id, chosen_target, 2, "Education"):
+                            st.toast(f"Đã gán `{chosen_target}` là Học tập (+2)")
+                            st.rerun()
+                    if qb2.button("0 Trung tính", use_container_width=True, key="dw_inline_zero"):
+                        if set_rule_override_target(backend_url, active_user_id, chosen_target, 0, "Neutral"):
+                            st.toast(f"Đã gán `{chosen_target}` là Trung tính (0)")
+                            st.rerun()
+                    if qb3.button("-2 Xao nhãng", use_container_width=True, key="dw_inline_minus2"):
+                        if set_rule_override_target(backend_url, active_user_id, chosen_target, -2, "Entertainment"):
+                            st.toast(f"Đã gán `{chosen_target}` là Xao nhãng (-2)")
+                            st.rerun()
+                    if qb4.button("Khóa khi tập trung", type="secondary", use_container_width=True, key="dw_inline_block"):
+                        if add_blocklist_target(backend_url, active_user_id, chosen_target):
+                            st.toast(f"Đã thêm `{chosen_target}` vào danh sách khóa Hyper Focus")
+                            st.rerun()
         else:
             st.caption("Chưa có hoạt động nào được ghi nhận trong hôm nay.")
 
     _live_panel()
 
-    with st.expander("Danh sách khóa Hyper Focus (Game macOS, mạng xã hội và mục tùy chỉnh)"):
-        st.markdown(
-            "- **Tự động nhận diện Game & Giải trí trên macOS (`LSApplicationCategoryType`):** Các ứng dụng thuộc nhóm `games`, `board-games`, `entertainment` (Chess, Steam, Roblox, Minecraft, Apple Arcade, TV) tự động được thu ẩn và bật màn hình bảo vệ dưới 0.6 giây.\n"
-            "- **Trang web khóa mặc định:** `facebook.com`, `tiktok.com`, `instagram.com`, `threads.net`, `youtube.com/shorts`, `chess.com`, `lichess.org`, `netflix.com`."
-        )
-        bc1, bc2 = st.columns([2.4, 1.0])
-        custom_blk = bc1.text_input(
-            "Thêm ứng dụng hoặc tên miền cần khóa khi bật Hyper Focus (ví dụ: Chess, Music, vnexpress.net)",
-            value="",
-        )
-        if bc2.button("Thêm vào danh sách khóa", use_container_width=True) and custom_blk.strip():
-            try:
-                rb = _http.post(
-                    f"{backend_url}/api/v1/focustime/blocklist",
-                    json={"user_id": active_user_id, "target_app_or_domain": custom_blk.strip()},
-                    timeout=4.0,
-                )
-                if rb.ok:
-                    st.success(f"Đã thêm `{custom_blk.strip()}` vào danh sách khóa Hyper Focus.")
-                else:
-                    st.error(f"Không lưu được danh sách khóa (HTTP {rb.status_code}).")
-            except requests.RequestException:
-                st.error("Máy chủ Backend hiện đang ngoại tuyến.")
 
-    with st.expander("Tùy chỉnh mức điểm cho ứng dụng hoặc trang web (-2 đến +2)"):
-        rc1, rc2, rc3, rc4 = st.columns([1.6, 1.2, 1.2, 0.9])
-        pat_in = rc1.text_input("Tên ứng dụng hoặc tên miền (ví dụ: reddit.com, Slack, Preview)", value="")
-        lvl_in = rc2.selectbox(
-            "Mức đánh giá",
-            options=[2, 1, 0, -1, -2],
-            format_func=lambda v: LEVEL_LABELS_VI[v],
-            index=1,
-        )
-        cat_in = rc3.selectbox(
-            "Danh mục",
-            options=list(VALID_CATEGORIES),
-            format_func=vi_category,
-            index=2,
-        )
-        if rc4.button("Lưu quy tắc", use_container_width=True) and pat_in.strip():
-            try:
-                r = _http.post(
-                    f"{backend_url}/api/v1/rules/override",
-                    json={
-                        "user_id": active_user_id,
-                        "pattern": pat_in.strip(),
-                        "productivity_level": int(lvl_in),
-                        "category": cat_in,
-                    },
-                    timeout=4.0,
-                )
-                if r.ok:
-                    st.success(f"Đã cập nhật `{pat_in.strip()}` thành **{LEVEL_LABELS_VI[int(lvl_in)]}**.")
-                else:
-                    st.error(f"Không cập nhật được quy tắc (HTTP {r.status_code}).")
-            except requests.RequestException:
-                st.error("Máy chủ Backend hiện đang ngoại tuyến.")
-
-
-def render_openai_coach_tab(
+# ---------------------------------------------------------------------- Tab 2: Phân tích & Cố vấn AI
+def render_analytics_and_coach_tab(
     effective_api_key: str,
     openai_model: str,
     backend_url: str,
     daily_goal_hours: float,
-    active_user_id: str = "local_user",
-    user_custom_openai_key: str = "",
+    active_user_id: str,
+    user_custom_openai_key: str,
+    research_mode: bool = False,
 ) -> None:
     st.markdown(
-        '<h2 class="dw-section-heading">Bản đồ nhiệt 7 ngày &amp; Phân tích từ OpenAI</h2>'
-        '<p class="dw-section-lead">Kết hợp hoạt động trực tiếp với sự kiện GitHub công khai hoặc tệp lịch học (.ics, .csv) sau khi đã ẩn danh thông tin nhạy cảm.</p>',
+        '<h2 class="dw-section-heading">Bản đồ nhiệt 7 ngày &amp; Nhận xét từ Trợ lý AI</h2>'
+        '<p class="dw-section-lead">Theo dõi khung giờ tập trung hiệu quả nhất trong tuần và nhận gợi ý cải thiện thói quen học tập.</p>',
         unsafe_allow_html=True,
     )
 
     live_status = fetch_live_status(backend_url, daily_goal_hours, user_id=active_user_id)
     live_top = live_status["today"]["top_activities"] if live_status else []
 
-    col_gh, col_up = st.columns(2)
-    with col_gh:
-        gh_user = st.text_input("Đồng bộ sự kiện lập trình từ GitHub Username", placeholder="hungdata")
-        if st.button("Nạp sự kiện GitHub", use_container_width=True) and gh_user.strip():
-            gh_evs = fetch_github_coding_events(gh_user.strip())
-            if gh_evs:
-                st.session_state["web_events"] = clean_web_events(
-                    st.session_state["web_events"] + gh_evs, tz_name=DEFAULT_TIMEZONE
-                )
-                st.success(f"Đã nạp {len(gh_evs)} sự kiện lập trình từ GitHub.")
-            else:
-                st.info("Không tìm thấy sự kiện Push hoặc Pull Request công khai mới.")
+    with st.expander("Đồng bộ thêm lịch học & hoạt động GitHub (.ics, .csv, GitHub)", expanded=False):
+        col_gh, col_up = st.columns(2)
+        with col_gh:
+            gh_user = st.text_input("Tên tài khoản GitHub", placeholder="hungdata", key="dw_gh_user_in")
+            if st.button("Nạp sự kiện GitHub", use_container_width=True, key="dw_gh_btn") and gh_user.strip():
+                gh_evs = fetch_github_coding_events(gh_user.strip())
+                if gh_evs:
+                    st.session_state["web_events"] = clean_web_events(
+                        st.session_state["web_events"] + gh_evs, tz_name=DEFAULT_TIMEZONE
+                    )
+                    st.success(f"Đã nạp {len(gh_evs)} sự kiện lập trình từ GitHub.")
+                else:
+                    st.info("Không tìm thấy sự kiện công khai mới.")
 
-    with col_up:
-        uploaded = st.file_uploader("Tải lên tệp lịch học (.ics / .csv)", type=["ics", "csv"])
-        if uploaded is not None:
-            raw_txt = uploaded.getvalue().decode("utf-8", errors="ignore")
-            parsed = (
-                parse_calendar_ics(raw_txt)
-                if uploaded.name.lower().endswith(".ics")
-                else parse_study_csv(raw_txt)
-            )
-            if parsed:
-                st.session_state["web_events"] = clean_web_events(
-                    st.session_state["web_events"] + parsed, tz_name=DEFAULT_TIMEZONE
+        with col_up:
+            uploaded = st.file_uploader("Tải lên tệp lịch học (.ics / .csv)", type=["ics", "csv"], key="dw_cal_upload")
+            if uploaded is not None:
+                raw_txt = uploaded.getvalue().decode("utf-8", errors="ignore")
+                parsed = (
+                    parse_calendar_ics(raw_txt)
+                    if uploaded.name.lower().endswith(".ics")
+                    else parse_study_csv(raw_txt)
                 )
-                st.success(f"Đã nạp {len(parsed)} phiên học từ tệp `{uploaded.name}`.")
-            else:
-                st.warning(
-                    "Chưa đọc được phiên hợp lệ từ tệp tải lên. Với tệp `.csv`, cần có cột `title`, `start_ts` và `duration_min`."
-                )
+                if parsed:
+                    st.session_state["web_events"] = clean_web_events(
+                        st.session_state["web_events"] + parsed, tz_name=DEFAULT_TIMEZONE
+                    )
+                    st.success(f"Đã nạp {len(parsed)} phiên học từ tệp `{uploaded.name}`.")
+                else:
+                    st.warning("Tệp `.csv` cần có cột `title`, `start_ts` và `duration_min`.")
 
     combined_sessions: list[dict[str, Any]] = list(st.session_state["web_events"])
     for item in live_top:
@@ -2091,279 +2231,279 @@ def render_openai_coach_tab(
             }
         )
 
-    if not combined_sessions:
+    if combined_sessions:
+        heatmap_sessions: list[dict[str, Any]] = list(st.session_state["web_events"])
+        hourly_buckets = live_status["today"].get("hourly_buckets", []) if live_status else []
+        local_tz = ZoneInfo(DEFAULT_TIMEZONE)
+        today_local = datetime.now(local_tz).date()
+        added_hourly = False
+        for hb in hourly_buckets:
+            f_min = float(hb.get("focus_min") or 0.0)
+            if f_min > 0:
+                hr = max(0, min(23, int(hb.get("hour", 0))))
+                slot_dt = datetime(today_local.year, today_local.month, today_local.day, hr, 0, tzinfo=local_tz)
+                heatmap_sessions.append(
+                    {
+                        "title": "Live Focus",
+                        "category": "Coding",
+                        "duration_sec": f_min * 60.0,
+                        "start_ts": slot_dt.isoformat(),
+                        "tab_switches": 0,
+                    }
+                )
+                added_hourly = True
+        if not added_hourly:
+            heatmap_sessions = combined_sessions
+
+        pulse_res = calculate_productivity_pulse(combined_sessions)
+        summary = summarize_web_behavior(heatmap_sessions, tz_name=DEFAULT_TIMEZONE)
+        prod_durs = [
+            float(s.get("duration_sec") or 0.0)
+            for s in combined_sessions
+            if int(s.get("productivity_level") or (2 if s.get("category") in {"Coding", "Education"} else 0)) > 0
+            and float(s.get("duration_sec") or 0.0) > 0
+        ]
+        real_avg_sess_min = round((sum(prod_durs) / len(prod_durs)) / 60.0, 1) if prod_durs else 0.0
+        score_res = calculate_focus_score(
+            study_hours=pulse_res["focus_work_sec"] / 3600.0,
+            study_goal_hours=daily_goal_hours,
+            avg_session_min=real_avg_sess_min,
+            social_media_hours=pulse_res["distracting_sec"] / 3600.0,
+            tab_switches=int(live_status["today"].get("context_switches", 0)) if live_status else summary["tab_switches"],
+        )
+
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("Điểm tập trung", f"{score_res.total_score:.1f} / 100", score_res.band_label)
+        m2.metric("Tổng giờ hiệu quả", f"{pulse_res['focus_work_sec'] / 3600.0:.1f}h")
+        m3.metric("Độ dài phiên TB", f"{real_avg_sess_min:.0f} phút")
+        m4.metric("Khung giờ vàng", summary["peak_window"])
+
+        heatmap = build_7x24_study_heatmap(heatmap_sessions, tz_name=DEFAULT_TIMEZONE)
+        daylight_scale = [
+            [0.0, "#F4F8FC"],
+            [0.25, "#DBEAFE"],
+            [0.6, "#60A5FA"],
+            [1.0, "#1D63ED"],
+        ]
+        fig_heat = go.Figure(
+            go.Heatmap(
+                z=heatmap,
+                x=[f"{h:02d}h" for h in range(24)],
+                y=["Thứ 2", "Thứ 3", "Thứ 4", "Thứ 5", "Thứ 6", "Thứ 7", "CN"],
+                colorscale=daylight_scale,
+                xgap=2,
+                ygap=2,
+                colorbar=dict(
+                    title=dict(text="Phút", side="top"),
+                    thickness=10,
+                    len=0.86,
+                    x=0.915,
+                    xanchor="left",
+                    xpad=2,
+                ),
+            )
+        )
+        style_daylight_figure(
+            fig_heat,
+            height=300,
+            title_text="Mật độ tập trung sâu theo khung giờ (7 ngày × 24 giờ)",
+            margin_right=24,
+        )
+        fig_heat.update_layout(
+            xaxis=dict(domain=[0.0, 0.89]),
+            yaxis=dict(autorange="reversed"),
+        )
+        st.plotly_chart(fig_heat, use_container_width=True)
+
+        if st.session_state["web_events"]:
+            with st.expander(f"Các phiên lịch học & GitHub đã đồng bộ ({len(st.session_state['web_events'])})"):
+                ev_df = pd.DataFrame(
+                    [
+                        {
+                            "Đầu việc / Sự kiện": sanitize_text(str(e.get("title") or "")),
+                            "Nguồn": vi_source(e.get("source")),
+                            "Danh mục": vi_category(e.get("category")),
+                            "Thời lượng": fmt_duration(float(e.get("duration_sec") or 0.0)),
+                        }
+                        for e in st.session_state["web_events"]
+                    ]
+                )
+                st.dataframe(ev_df, use_container_width=True, hide_index=True)
+
+        ai_cta_col, ai_quota_col = st.columns([1.2, 1.8])
+        with ai_cta_col:
+            run_ai_btn = st.button("Tạo nhận xét cá nhân hóa từ AI", type="primary", use_container_width=True)
+        with ai_quota_col:
+            q_info = (live_status or {}).get("ai_quota") or st.session_state.get("last_ai_quota")
+            if isinstance(q_info, dict) and q_info:
+                st.caption(f"Hạn mức AI hôm nay: còn **{q_info.get('remaining', 0)}/{q_info.get('daily_limit', 40)}** lượt.")
+        if run_ai_btn:
+            with st.spinner("Đang tổng hợp nhận xét cá nhân hóa..."):
+                headers_ai: dict[str, str] = {}
+                if user_custom_openai_key.strip():
+                    headers_ai["X-OpenAI-Api-Key"] = user_custom_openai_key.strip()
+                payload_ai = {
+                    "user_id": active_user_id,
+                    "study_hours": round(pulse_res["focus_work_sec"] / 3600.0, 2),
+                    "study_goal_hours": daily_goal_hours,
+                    "productivity_pulse": pulse_res["pulse_score"],
+                    "avg_session_min": real_avg_sess_min,
+                    "tab_switches": summary["tab_switches"],
+                    "peak_window": summary["peak_window"],
+                    "sessions": combined_sessions[:30],
+                }
+                api_ins = None
+                try:
+                    r_ai = _http.post(
+                        f"{backend_url}/api/v1/ai/insights",
+                        json=payload_ai,
+                        headers=headers_ai,
+                        timeout=20.0,
+                    )
+                    if r_ai.ok:
+                        body_ai = r_ai.json()
+                        api_ins = body_ai.get("insight")
+                        if body_ai.get("ai_quota"):
+                            st.session_state["last_ai_quota"] = body_ai["ai_quota"]
+                        if body_ai.get("quota_exceeded"):
+                            st.info("Đã hết lượt AI dùng chung hôm nay — đang hiển thị phân tích thống kê.")
+                except requests.RequestException:
+                    api_ins = None
+
+                if api_ins is None:
+                    api_ins = generate_non_causal_insights(
+                        metrics_summary={
+                            "study_hours": round(pulse_res["focus_work_sec"] / 3600.0, 2),
+                            "study_goal_hours": daily_goal_hours,
+                            "productivity_pulse": pulse_res["pulse_score"],
+                            "tab_switches": summary["tab_switches"],
+                            "peak_window": summary["peak_window"],
+                        },
+                        focus_breakdown=score_res.to_dict(),
+                        sessions=combined_sessions,
+                        api_key=user_custom_openai_key or (effective_api_key if not _is_remote_backend(backend_url) else ""),
+                        model=openai_model,
+                    )
+                st.session_state["last_ai_insight"] = api_ins
+
+        if st.session_state["last_ai_insight"]:
+            ins = st.session_state["last_ai_insight"]
+            prov_lbl = vi_provider(ins.get("provider"))
+            st.caption(f"{prov_lbl} ({ins['model']})")
+            with st.container(border=True):
+                st.markdown(ins["insight_markdown"])
+    else:
         render_html(
             """
             <div class="dw-calm-notice">
-              <h3>Chưa có dữ liệu phiên để lập bản đồ nhiệt</h3>
-              <p>
-                Mở <strong>LifeAnalytics.app</strong> để ghi nhận hoạt động thực tế, đồng bộ GitHub ở trên,
-                hoặc lưu một phiên tại tab <strong>Phòng tập trung</strong>.
-              </p>
+              <h3>Chưa có dữ liệu để vẽ bản đồ nhiệt</h3>
+              <p>Hãy mở ứng dụng LifeAnalytics trên máy tính hoặc đồng bộ lịch học / GitHub ở hộp bên trên để bắt đầu.</p>
             </div>
             """
         )
-        return
 
-    heatmap_sessions: list[dict[str, Any]] = list(st.session_state["web_events"])
-    hourly_buckets = live_status["today"].get("hourly_buckets", []) if live_status else []
-    local_tz = ZoneInfo(DEFAULT_TIMEZONE)
-    today_local = datetime.now(local_tz).date()
-    added_hourly = False
-    for hb in hourly_buckets:
-        f_min = float(hb.get("focus_min") or 0.0)
-        if f_min > 0:
-            hr = max(0, min(23, int(hb.get("hour", 0))))
-            slot_dt = datetime(today_local.year, today_local.month, today_local.day, hr, 0, tzinfo=local_tz)
-            heatmap_sessions.append(
-                {
-                    "title": "Live Focus",
-                    "category": "Coding",
-                    "duration_sec": f_min * 60.0,
-                    "start_ts": slot_dt.isoformat(),
-                    "tab_switches": 0,
-                }
-            )
-            added_hourly = True
-    if not added_hourly:
-        heatmap_sessions = combined_sessions
-
-    pulse_res = calculate_productivity_pulse(combined_sessions)
-    summary = summarize_web_behavior(heatmap_sessions, tz_name=DEFAULT_TIMEZONE)
-    score_res = calculate_focus_score(
-        study_hours=pulse_res["focus_work_sec"] / 3600.0,
-        study_goal_hours=daily_goal_hours,
-        avg_session_min=45.0,
-        social_media_hours=pulse_res["distracting_sec"] / 3600.0,
-        tab_switches=int(live_status["today"].get("context_switches", 0)) if live_status else summary["tab_switches"],
-    )
-
-    heatmap = build_7x24_study_heatmap(heatmap_sessions, tz_name=DEFAULT_TIMEZONE)
-    daylight_scale = [
-        [0.0, "#F4F8FC"],
-        [0.25, "#DBEAFE"],
-        [0.6, "#60A5FA"],
-        [1.0, "#1D63ED"],
-    ]
-    fig_heat = go.Figure(
-        go.Heatmap(
-            z=heatmap,
-            x=[f"{h:02d}h" for h in range(24)],
-            y=["Thứ 2", "Thứ 3", "Thứ 4", "Thứ 5", "Thứ 6", "Thứ 7", "CN"],
-            colorscale=daylight_scale,
-            xgap=2,
-            ygap=2,
-            colorbar=dict(
-                title=dict(text="Phút", side="top"),
-                thickness=10,
-                len=0.86,
-                x=0.915,
-                xanchor="left",
-                xpad=2,
-            ),
+    if research_mode:
+        st.divider()
+        st.markdown(
+            '<h2 class="dw-section-heading">Mô phỏng công thức Focus Score (Chế độ Nghiên cứu)</h2>'
+            '<p class="dw-section-lead">Khảo sát tác động của độ dài phiên liền mạch, số lần chuyển ngữ cảnh và trọng số 4 trụ cột.</p>',
+            unsafe_allow_html=True,
         )
-    )
-    style_daylight_figure(
-        fig_heat,
-        height=300,
-        title_text="Mật độ tập trung sâu theo khung giờ (7 ngày × 24 giờ)",
-        margin_right=24,
-    )
-    fig_heat.update_layout(
-        xaxis=dict(domain=[0.0, 0.89]),
-        yaxis=dict(autorange="reversed"),
-    )
-    st.plotly_chart(fig_heat, use_container_width=True)
+        s1, s2 = st.columns(2)
+        with s1:
+            sim_study = st.slider("Giờ làm việc sâu thực tế (giờ)", 0.0, 12.0, 4.5, 0.25)
+            sim_goal = st.slider("Mục tiêu ngày (giờ)", 0.5, 12.0, 5.0, 0.5)
+            sim_sess = st.slider("Độ dài phiên liền mạch trung bình (phút)", 5, 120, 45, 5)
+            sim_switches = st.slider("Số lần rời mạch sang mạng xã hội", 0, 40, 4, 1)
+        with s2:
+            w1 = st.slider("Trọng số đạt mục tiêu thời lượng (%)", 0, 100, 35, 5)
+            w2 = st.slider("Trọng số độ liền mạch Deep Work (%)", 0, 100, 30, 5)
+            w3 = st.slider("Trọng số hạn chế xao nhãng (%)", 0, 100, 20, 5)
+            w4 = st.slider("Trọng số hoàn thành đầu việc (%)", 0, 100, 15, 5)
 
-    if st.session_state["web_events"]:
-        with st.expander(f"Phiên học đã đồng bộ ({len(st.session_state['web_events'])} phiên)"):
-            ev_df = pd.DataFrame(
-                [
-                    {
-                        "Đầu việc / Sự kiện": sanitize_text(str(e.get("title") or "")),
-                        "Nguồn": vi_source(e.get("source")),
-                        "Danh mục": vi_category(e.get("category")),
-                        "Thời lượng": fmt_duration(float(e.get("duration_sec") or 0.0)),
-                    }
-                    for e in st.session_state["web_events"]
-                ]
-            )
-            st.dataframe(ev_df, use_container_width=True, hide_index=True)
-
-    ai_cta_col, ai_quota_col = st.columns([1.2, 1.8])
-    with ai_cta_col:
-        run_ai_btn = st.button("Tạo nhận xét cá nhân hóa từ OpenAI", type="primary", use_container_width=True)
-    with ai_quota_col:
-        q_info = (live_status or {}).get("ai_quota") or st.session_state.get("last_ai_quota")
-        if isinstance(q_info, dict) and q_info:
-            st.caption(
-                f"Hạn mức AI hôm nay: còn **{q_info.get('remaining', 0)}/{q_info.get('daily_limit', 40)}** lượt "
-                "(hoặc dùng khóa OpenAI riêng ở thanh bên để không giới hạn)."
-            )
-    if run_ai_btn:
-        with st.spinner("Đang ẩn danh dữ liệu nhạy cảm và tổng hợp gợi ý..."):
-            headers_ai: dict[str, str] = {}
-            if user_custom_openai_key.strip():
-                headers_ai["X-OpenAI-Api-Key"] = user_custom_openai_key.strip()
-            payload_ai = {
-                "user_id": active_user_id,
-                "study_hours": round(pulse_res["focus_work_sec"] / 3600.0, 2),
-                "study_goal_hours": daily_goal_hours,
-                "productivity_pulse": pulse_res["pulse_score"],
-                "avg_session_min": 45.0,
-                "tab_switches": summary["tab_switches"],
-                "peak_window": summary["peak_window"],
-                "sessions": combined_sessions[:30],
-            }
-            api_ins = None
-            try:
-                r_ai = _http.post(
-                    f"{backend_url}/api/v1/ai/insights",
-                    json=payload_ai,
-                    headers=headers_ai,
-                    timeout=20.0,
-                )
-                if r_ai.ok:
-                    body_ai = r_ai.json()
-                    api_ins = body_ai.get("insight")
-                    if body_ai.get("ai_quota"):
-                        st.session_state["last_ai_quota"] = body_ai["ai_quota"]
-                    if body_ai.get("quota_exceeded"):
-                        st.info("Bạn đã dùng hết hạn mức OpenAI dùng chung hôm nay — đang hiển thị phân tích thống kê cục bộ.")
-            except requests.RequestException:
-                api_ins = None
-
-            if api_ins is None:
-                api_ins = generate_non_causal_insights(
-                    metrics_summary={
-                        "study_hours": round(pulse_res["focus_work_sec"] / 3600.0, 2),
-                        "study_goal_hours": daily_goal_hours,
-                        "productivity_pulse": pulse_res["pulse_score"],
-                        "tab_switches": summary["tab_switches"],
-                        "peak_window": summary["peak_window"],
-                    },
-                    focus_breakdown=score_res.to_dict(),
-                    sessions=combined_sessions,
-                    api_key=user_custom_openai_key or (effective_api_key if ("127.0.0.1" in backend_url or "localhost" in backend_url) else ""),
-                    model=openai_model,
-                )
-            st.session_state["last_ai_insight"] = api_ins
-
-    if st.session_state["last_ai_insight"]:
-        ins = st.session_state["last_ai_insight"]
-        prov_lbl = vi_provider(ins.get("provider"))
-        st.caption(f"{prov_lbl} ({ins['model']})")
-        with st.container(border=True):
-            st.markdown(ins["insight_markdown"])
-
-
-def render_focus_room_and_simulator_tab(backend_url: str, api_key: str = "") -> None:
-    st.markdown(
-        '<h2 class="dw-section-heading">Phòng tập trung trực tuyến</h2>'
-        '<p class="dw-section-lead">Đếm ngược phiên làm việc kết hợp W3C Page Visibility API để ghi nhận thời gian tập trung thực tế ngay trên trình duyệt.</p>',
-        unsafe_allow_html=True,
-    )
-    c1, c2, c3 = st.columns([1.95, 1.05, 0.9])
-    task_name = c1.text_input("Đầu việc cần hoàn thành", value="Giải thuật & Thiết kế Hệ thống")
-    focus_cat = c2.selectbox(
-        "Danh mục phiên",
-        options=["Coding", "Education", "Productivity", "Personal", "Other"],
-        format_func=vi_category,
-        index=0,
-    )
-    target_m = c3.number_input("Thời lượng chu kỳ (phút)", min_value=5, max_value=180, value=25, step=5)
-    components.html(
-        build_focus_room_html(
-            task_title=task_name,
-            category=focus_cat,
-            target_minutes=int(target_m),
-            backend_url=backend_url,
-            api_key=api_key,
-        ),
-        height=218,
-    )
-    if st.button("Lưu nhanh phiên hiện tại vào danh sách phân tích"):
-        ev = normalize_web_focus_session(
-            {
-                "task_title": sanitize_text(task_name),
-                "category": focus_cat,
-                "active_duration_sec": float(target_m) * 60.0,
-            }
+        sim = calculate_focus_score(
+            study_hours=sim_study,
+            study_goal_hours=sim_goal,
+            avg_session_min=float(sim_sess),
+            social_media_hours=0.5,
+            tab_switches=sim_switches,
+            weights=(w1 / 100.0, w2 / 100.0, w3 / 100.0, w4 / 100.0),
         )
-        st.session_state["web_events"] = clean_web_events(st.session_state["web_events"] + [ev])
-        st.success("Đã lưu phiên tập trung vào bộ phân tích.")
+        band_txt = html.escape(str(sim.band_label))
+        if sim.total_score >= 85.0:
+            sim_bg, sim_fg = "#EDF4FF", "#1549B8"
+        elif sim.total_score >= 70.0:
+            sim_bg, sim_fg = "#E8F7F1", "#0B6B4C"
+        elif sim.total_score >= 50.0:
+            sim_bg, sim_fg = "#FEF3C7", "#92400E"
+        else:
+            sim_bg, sim_fg = "#FFF0F3", "#A61B38"
 
-    st.divider()
-    st.markdown(
-        '<h2 class="dw-section-heading">Mô phỏng công thức Focus Score (35% / 30% / 20% / 15%)</h2>'
-        '<p class="dw-section-lead">Kiểm tra tác động của độ dài phiên liền mạch và số lần chuyển ngữ cảnh lên điểm tập trung tổng hợp.</p>',
-        unsafe_allow_html=True,
-    )
-    s1, s2 = st.columns(2)
-    with s1:
-        sim_study = st.slider("Giờ làm việc sâu thực tế (giờ)", 0.0, 12.0, 4.5, 0.25)
-        sim_goal = st.slider("Mục tiêu ngày (giờ)", 0.5, 12.0, 5.0, 0.5)
-        sim_sess = st.slider("Độ dài phiên liền mạch trung bình (phút)", 5, 120, 45, 5)
-        sim_switches = st.slider("Số lần rời mạch sang mạng xã hội", 0, 40, 4, 1)
-    with s2:
-        w1 = st.slider("Trọng số đạt mục tiêu thời lượng (%)", 0, 100, 35, 5)
-        w2 = st.slider("Trọng số độ liền mạch Deep Work (%)", 0, 100, 30, 5)
-        w3 = st.slider("Trọng số hạn chế xao nhãng (%)", 0, 100, 20, 5)
-        w4 = st.slider("Trọng số hoàn thành đầu việc (%)", 0, 100, 15, 5)
-
-    sim = calculate_focus_score(
-        study_hours=sim_study,
-        study_goal_hours=sim_goal,
-        avg_session_min=float(sim_sess),
-        social_media_hours=0.5,
-        tab_switches=sim_switches,
-        weights=(w1 / 100.0, w2 / 100.0, w3 / 100.0, w4 / 100.0),
-    )
-    band_txt = html.escape(str(sim.band_label))
-    if sim.total_score >= 85.0:
-        sim_bg, sim_fg = "#EDF4FF", "#1549B8"
-    elif sim.total_score >= 70.0:
-        sim_bg, sim_fg = "#E8F7F1", "#0B6B4C"
-    elif sim.total_score >= 50.0:
-        sim_bg, sim_fg = "#FEF3C7", "#92400E"
-    else:
-        sim_bg, sim_fg = "#FFF0F3", "#A61B38"
-
-    render_html(
-        f"""
-        <div class="dw-sim-result">
-          <div>
-            <div style="font-size:12.5px;color:#5B6E82;font-weight:500;">Điểm Focus Score mô phỏng</div>
-            <div style="font-size:28px;font-weight:600;color:#0E1E2E;font-variant-numeric:tabular-nums;letter-spacing:-0.02em;">
-              {sim.total_score:.1f} / 100
+        render_html(
+            f"""
+            <div class="dw-sim-result">
+              <div>
+                <div style="font-size:12.5px;color:#5B6E82;font-weight:500;">Điểm Focus Score mô phỏng</div>
+                <div style="font-size:28px;font-weight:600;color:#0E1E2E;font-variant-numeric:tabular-nums;letter-spacing:-0.02em;">
+                  {sim.total_score:.1f} / 100
+                </div>
+              </div>
+              <span class="dw-badge" style="background:{sim_bg};color:{sim_fg};font-size:13px;padding:6px 12px;">
+                {band_txt}
+              </span>
             </div>
-          </div>
-          <span class="dw-badge" style="background:{sim_bg};color:{sim_fg};font-size:13px;padding:6px 12px;">
-            {band_txt}
-          </span>
-        </div>
-        """
-    )
+            """
+        )
 
 
-def render_setup_and_deploy_tab(
-    backend_url: str = "",
-    active_user_id: str = "local_user",
+# ---------------------------------------------------------------------- Tab 3: Thiết bị & Quy tắc chặn
+def _render_removable_chips(
+    items: list[str],
+    key_prefix: str,
+    on_remove: Callable[[str], None],
+    cols_per_row: int = 4,
+) -> None:
+    if not items:
+        return
+    for row_start in range(0, len(items), cols_per_row):
+        row_items = items[row_start : row_start + cols_per_row]
+        cols = st.columns(cols_per_row)
+        for col, item in zip(cols, row_items):
+            short_lbl = item if len(item) <= 22 else (item[:20] + "…")
+            if col.button(f"✕ {short_lbl}", key=f"{key_prefix}_{row_start}_{item}", use_container_width=True, help=f"Gỡ {item}"):
+                on_remove(item)
+
+
+def render_devices_and_rules_tab(
+    backend_url: str,
+    active_user_id: str,
+    effective_api_key: str,
+    user_custom_openai_key: str,
     dashboard_url: str = "https://deep-work-time.streamlit.app",
+    research_mode: bool = False,
 ) -> None:
     clean_backend = (backend_url or DEFAULT_BACKEND_URL).rstrip("/")
     clean_dash = (dashboard_url or "https://deep-work-time.streamlit.app").rstrip("/")
-    safe_backend = html.escape(clean_backend)
+    client_os = detect_client_os()
 
-    st.markdown('<h3 class="dw-section-heading">Tải ứng dụng &amp; Ghép nối nhanh</h3>', unsafe_allow_html=True)
+    # 1. Smart OS-Detected Download & 1-Click Device Pairing
+    st.markdown('<h3 class="dw-section-heading">Ứng dụng trên máy tính &amp; Thiết bị đã kết nối</h3>', unsafe_allow_html=True)
     with st.container(border=True):
-        c_dl1, c_dl2 = st.columns(2)
-        c_dl1.link_button("Tải LifeAnalytics.app cho macOS (.zip)", MACOS_DOWNLOAD_URL, use_container_width=True)
-        c_dl2.link_button("Tải Extension Chrome (.zip)", EXTENSION_DOWNLOAD_URL, use_container_width=True)
-        st.caption("Sau khi cài `LifeAnalytics.app` hoặc Extension, bạn chỉ cần mở app để tự kết nối Google — hoặc nhập mã ghép nối 8 ký tự trên app tại đây:")
-        mc1, mc2 = st.columns([2.0, 1.1])
-        manual_pair = mc1.text_input("Mã ghép nối hiển thị trên app (vd: K9M2-X4P8)", value="", placeholder="XXXX-XXXX")
-        if mc2.button("Kích hoạt mã ghép nối", use_container_width=True) and manual_pair.strip():
+        primary_lbl = "Tải LifeAnalytics cho Windows 10/11 (.exe)" if client_os == "windows" else "Tải LifeAnalytics cho macOS (.app)"
+        primary_url = WINDOWS_DOWNLOAD_URL if client_os == "windows" else MACOS_DOWNLOAD_URL
+        alt_lbl = "Tải bản macOS (.app)" if client_os == "windows" else "Tải bản Windows 10/11 (.exe)"
+        alt_url = MACOS_DOWNLOAD_URL if client_os == "windows" else WINDOWS_DOWNLOAD_URL
+
+        d_main, d_alt = st.columns([1.6, 1.0])
+        d_main.link_button(primary_lbl, primary_url, type="primary", use_container_width=True)
+        with d_alt.expander("Hệ điều hành khác", expanded=False):
+            st.link_button(alt_lbl, alt_url, use_container_width=True)
+            st.link_button("Tiện ích trình duyệt (.zip)", EXTENSION_DOWNLOAD_URL, use_container_width=True)
+
+        st.caption("Mở ứng dụng trên máy tính để tự động kết nối tài khoản Google, hoặc nhập mã 8 ký tự hiển thị trên ứng dụng:")
+        mc1, mc2 = st.columns([2.0, 1.0])
+        manual_pair = mc1.text_input("Mã kết nối trên ứng dụng", value="", placeholder="Ví dụ: K9M2-X4P8", key="dw_pair_code_in")
+        if mc2.button("Kích hoạt thiết bị", use_container_width=True, key="dw_pair_code_btn") and manual_pair.strip():
             clean_code = manual_pair.strip().upper().replace("-", "")
             try:
                 r_ap = _http.post(
@@ -2372,120 +2512,226 @@ def render_setup_and_deploy_tab(
                     timeout=10.0,
                 )
                 if r_ap.ok:
-                    st.success(f"Đã kích hoạt mã `{format_pair_code_pretty(clean_code)}`! App sẽ tự chạy trong 1–2 giây.")
+                    st.success(f"Đã kết nối thiết bị `{format_pair_code_pretty(clean_code)}`!")
                 else:
                     detail = r_ap.json().get("detail", f"HTTP {r_ap.status_code}") if r_ap.headers.get("content-type", "").startswith("application/json") else f"HTTP {r_ap.status_code}"
                     st.error(f"Không kích hoạt được mã ({detail}).")
             except requests.RequestException:
-                st.error("Không kết nối được tới máy chủ Backend.")
+                st.error("Chưa kết nối được tới máy chủ.")
 
-    st.markdown('<h3 class="dw-section-heading">Kết nối thiết bị &amp; Device Token cá nhân</h3>', unsafe_allow_html=True)
-    st.markdown(
-        '<p class="dw-section-lead">Mỗi người dùng tạo Device Token riêng (<code>la_dev_...</code>) để dán vào <strong>LifeAnalytics.app</strong> trên macOS hoặc tiện ích Chrome Extension mà không lộ mã quản trị hệ thống.</p>',
-        unsafe_allow_html=True,
-    )
+        with st.expander("Quản lý thiết bị & Mã kết nối thủ công", expanded=False):
+            dc1, dc2 = st.columns([2.1, 1.1])
+            dev_name = dc1.text_input("Tên thiết bị mới", value="Máy tính cá nhân", key="dw_new_dev_name")
+            if dc2.button("Tạo mã thiết bị", use_container_width=True, key="dw_new_dev_btn"):
+                try:
+                    r_tok = _http.post(
+                        f"{clean_backend}/api/v1/auth/device-tokens",
+                        json={"user_id": active_user_id, "device_name": dev_name.strip() or "LifeAnalytics Device"},
+                        timeout=8.0,
+                    )
+                    if r_tok.ok:
+                        st.session_state["newly_created_device_token"] = r_tok.json()
+                    else:
+                        st.error(f"Không tạo được mã thiết bị (HTTP {r_tok.status_code}).")
+                except requests.RequestException:
+                    st.error("Chưa kết nối được máy chủ.")
+
+            new_tok = st.session_state.get("newly_created_device_token")
+            if isinstance(new_tok, dict) and new_tok.get("token"):
+                raw_t = str(new_tok["token"])
+                st.success("Mã thiết bị mới (chỉ hiển thị 1 lần):")
+                st.code(raw_t, language="text")
+                pair_url = (
+                    f"lifeanalytics://pair?token={quote(raw_t, safe='')}"
+                    f"&backend={quote(clean_backend, safe='')}"
+                    f"&dashboard={quote(clean_dash, safe='')}"
+                )
+                st.markdown(f"[Mở nhanh trong ứng dụng LifeAnalytics]({pair_url})")
+
+            try:
+                r_list = _http.get(
+                    f"{clean_backend}/api/v1/auth/device-tokens",
+                    params={"user_id": active_user_id},
+                    timeout=4.0,
+                )
+                if r_list.ok:
+                    toks = r_list.json().get("tokens", [])
+                    if toks:
+                        st.caption(f"Thiết bị đang hoạt động ({len(toks)}):")
+                        for tk in toks:
+                            tc1, tc2, tc3 = st.columns([1.8, 1.5, 0.8])
+                            tc1.write(f"**{tk.get('device_name', 'Thiết bị')}**")
+                            tc2.code(f"{tk.get('token_prefix', '')}...", language="text")
+                            if tc3.button("Gỡ", key=f"rev_{tk['token_id']}", use_container_width=True):
+                                _http.delete(
+                                    f"{clean_backend}/api/v1/auth/device-tokens/{tk['token_id']}",
+                                    params={"user_id": active_user_id},
+                                    timeout=4.0,
+                                )
+                                st.rerun()
+            except requests.RequestException:
+                pass
+
+    # 2. Visible & Removable Hyper Focus Blocklist Chips
+    st.markdown('<h3 class="dw-section-heading">Danh sách chặn khi bật Hyper Focus</h3>', unsafe_allow_html=True)
+    status = fetch_live_status(clean_backend, 4.0, user_id=active_user_id)
+    ft = (status or {}).get("focustime") or {}
+    rules_map: dict[str, dict[str, Any]] = dict((status or {}).get("rule_overrides") or {})
 
     with st.container(border=True):
-        dc1, dc2 = st.columns([2.1, 1.1])
-        dev_name = dc1.text_input("Tên thiết bị mới", value="MacBook / Chrome của tôi")
-        if dc2.button("Tạo Device Token mới", type="primary", use_container_width=True):
-            try:
-                r_tok = _http.post(
-                    f"{clean_backend}/api/v1/auth/device-tokens",
-                    json={"user_id": active_user_id, "device_name": dev_name.strip() or "LifeAnalytics Device"},
-                    timeout=8.0,
-                )
-                if r_tok.ok:
-                    st.session_state["newly_created_device_token"] = r_tok.json()
+        bc1, bc2 = st.columns([2.5, 1.0])
+        custom_blk = bc1.text_input(
+            "Thêm trang web, ứng dụng hoặc link YouTube cần khóa",
+            value="",
+            placeholder="Ví dụ: vnexpress.net, Chess, hoặc link YouTube...",
+            key="dw_add_block_input",
+        )
+        if bc2.button("Thêm vào danh sách khóa", type="primary", use_container_width=True, key="dw_add_block_btn") and custom_blk.strip():
+            if add_blocklist_target(clean_backend, active_user_id, custom_blk.strip()):
+                st.success(f"Đã thêm `{custom_blk.strip()}` vào danh sách khóa.")
+                st.rerun()
+            else:
+                st.error("Không lưu được danh sách khóa.")
+
+        custom_doms = list(ft.get("custom_blocked_domains") or [])
+        custom_apps = list(ft.get("custom_blocked_apps") or [])
+        all_doms = list(ft.get("blocked_domains") or [])
+        all_apps = list(ft.get("blocked_apps") or [])
+        snoozed = dict(ft.get("snoozed_targets") or {})
+
+        if snoozed:
+            snooze_str = ", ".join(f"{k} (còn {v}s)" for k, v in snoozed.items())
+            st.info(f"Đang mở tạm 2 phút: {snooze_str}")
+
+        custom_combined = list(dict.fromkeys(custom_doms + custom_apps))
+        if custom_combined:
+            st.caption("Mục bạn đã thêm (bấm ✕ để gỡ bỏ):")
+            _render_removable_chips(
+                custom_combined,
+                key_prefix="dw_rm_custom",
+                on_remove=lambda item: (remove_blocklist_target(clean_backend, active_user_id, item), st.rerun()),
+            )
+
+        default_doms = [d for d in all_doms if d not in custom_doms]
+        default_apps = [a for a in all_apps if a not in custom_apps]
+        with st.expander(f"Danh sách chặn mặc định ({len(default_doms)} trang web · {len(default_apps)} ứng dụng)", expanded=False):
+            st.caption("Bấm ✕ vào bất kỳ mục nào bên dưới nếu bạn muốn cho phép mở trong Hyper Focus:")
+            _render_removable_chips(
+                default_doms + default_apps,
+                key_prefix="dw_rm_def",
+                on_remove=lambda item: (remove_blocklist_target(clean_backend, active_user_id, item), st.rerun()),
+            )
+
+        with st.expander("Kiểm tra nhanh một link YouTube (học tập hay giải trí)", expanded=False):
+            yc1, yc2 = st.columns([2.5, 1.0])
+            yt_test_url = yc1.text_input(
+                "Dán đường link video YouTube",
+                value="",
+                placeholder="https://www.youtube.com/watch?v=...",
+                key="dw_yt_ai_test_url",
+            )
+            if yc2.button("Kiểm tra video", use_container_width=True, key="dw_yt_ai_test_btn") and yt_test_url.strip():
+                clean_yt_input = yt_test_url.strip()
+                yt_headers: dict[str, str] = {}
+                if user_custom_openai_key.strip():
+                    yt_headers["X-OpenAI-API-Key"] = user_custom_openai_key.strip()
+                yt_verdict: dict[str, Any] | None = None
+                try:
+                    r_yt = _http.post(
+                        f"{clean_backend}/api/v1/ai/classify-youtube",
+                        json={"user_id": active_user_id, "url": clean_yt_input, "prefer_ai": True},
+                        headers=yt_headers,
+                        timeout=8.0,
+                    )
+                    if r_yt.ok:
+                        yt_verdict = r_yt.json()
+                except requests.RequestException:
+                    yt_verdict = None
+
+                if yt_verdict is None:
+                    local_coach = OpenAIStudyCoach(api_key=(user_custom_openai_key or effective_api_key).strip() or None)
+                    yt_verdict = local_coach.classify_youtube_url(url=clean_yt_input, allow_oembed=True, prefer_ai=True)
+                st.session_state["last_yt_ai_verdict"] = yt_verdict
+
+            saved_yt = st.session_state.get("last_yt_ai_verdict")
+            if isinstance(saved_yt, dict):
+                will_block = bool(saved_yt.get("should_block_in_focustime"))
+                v_lvl = int(saved_yt.get("productivity_level", 0))
+                v_cat = vi_category(str(saved_yt.get("category", "Other")))
+                v_title = str(saved_yt.get("video_title") or "").strip() or str(saved_yt.get("canonical_url") or "")
+                v_reason = str(saved_yt.get("reason") or "").strip()
+                v_url = str(saved_yt.get("canonical_url") or "").strip()
+                v_vid = str(saved_yt.get("video_id") or "").strip()
+
+                if will_block:
+                    st.error(f"**Sẽ chặn khi bật Hyper Focus** · {v_cat}\n\n{v_title} — {v_reason}")
                 else:
-                    st.error(f"Không tạo được Device Token (HTTP {r_tok.status_code}).")
-            except requests.RequestException:
-                st.error("Không kết nối được tới máy chủ Backend để tạo Device Token.")
+                    st.success(f"**Cho phép mở khi học tập** · {v_cat}\n\n{v_title} — {v_reason}")
 
-        new_tok = st.session_state.get("newly_created_device_token")
-        if isinstance(new_tok, dict) and new_tok.get("token"):
-            raw_t = str(new_tok["token"])
-            st.success("Đã tạo Device Token mới! Hãy sao chép ngay bên dưới (chỉ hiển thị 1 lần duy nhất):")
-            st.code(raw_t, language="text")
-            pair_url = (
-                f"lifeanalytics://pair?token={quote(raw_t, safe='')}"
-                f"&backend={quote(clean_backend, safe='')}"
-                f"&dashboard={quote(clean_dash, safe='')}"
-            )
-            st.markdown(f"[Bấm để ghép nối tự động vào LifeAnalytics.app trên macOS]({pair_url})")
-            st.code(
-                f'defaults write io.hungdata.LifeAnalytics backendURL "{clean_backend}"\n'
-                f'defaults write io.hungdata.LifeAnalytics apiKey "{raw_t}"\n'
-                f'defaults write io.hungdata.LifeAnalytics dashboardURL "{clean_dash}"',
-                language="bash",
-            )
-
-        try:
-            r_list = _http.get(
-                f"{clean_backend}/api/v1/auth/device-tokens",
-                params={"user_id": active_user_id},
-                timeout=4.0,
-            )
-            if r_list.ok:
-                toks = r_list.json().get("tokens", [])
-                if toks:
-                    st.caption(f"Thiết bị đang hoạt động ({len(toks)}):")
-                    for tk in toks:
-                        tc1, tc2, tc3 = st.columns([1.8, 1.5, 0.8])
-                        tc1.write(f"**{tk.get('device_name', 'Device')}**")
-                        tc2.code(f"{tk.get('token_prefix', '')}...", language="text")
-                        if tc3.button("Thu hồi", key=f"rev_{tk['token_id']}", use_container_width=True):
-                            _http.delete(
-                                f"{clean_backend}/api/v1/auth/device-tokens/{tk['token_id']}",
-                                params={"user_id": active_user_id},
-                                timeout=4.0,
-                            )
+                override_target = v_url or v_vid
+                if override_target:
+                    oc1, oc2 = st.columns(2)
+                    if oc1.button("Đánh dấu là Video Học tập (+2)", use_container_width=True, key="dw_yt_pin_study"):
+                        if set_rule_override_target(clean_backend, active_user_id, override_target, 2, "Education"):
+                            st.success("Đã ghim là Video Học tập (+2).")
                             st.rerun()
-        except requests.RequestException:
-            pass
+                    if oc2.button("Khóa riêng video này (-2)", use_container_width=True, key="dw_yt_pin_block"):
+                        if add_blocklist_target(clean_backend, active_user_id, override_target):
+                            st.warning("Đã khóa riêng video này trong Hyper Focus.")
+                            st.rerun()
 
-    render_html(
-        f"""
-        <div class="dw-sheet">
-          <div class="dw-deploy-grid">
-            <div class="dw-deploy-cell">
-              <h3 class="dw-deploy-title">Ứng dụng gốc trên Menu Bar macOS</h3>
-              <p class="dw-deploy-copy">
-                Biên dịch <strong>LifeAnalytics.app</strong> bằng Swift/SwiftUI gốc (<code>LSUIElement = true</code>),
-                nhận diện 22 trình duyệt WebKit &amp; Chromium và ghép nối bằng Device Token riêng của bạn.
-              </p>
-              <div class="dw-deploy-cmd">defaults write io.hungdata.LifeAnalytics backendURL "{safe_backend}"<br/>defaults write io.hungdata.LifeAnalytics apiKey "la_dev_..."</div>
-            </div>
-            <div class="dw-deploy-cell">
-              <h3 class="dw-deploy-title">Theo dõi 22 Trình Duyệt &amp; CoreAudio</h3>
-              <p class="dw-deploy-copy">
-                Không cần cài Chrome Extension! App gốc đọc URL qua AppleEvents (kèm fallback tiêu đề cửa sổ) và phát hiện âm thanh hệ thống qua <strong>CoreAudio</strong>.
-              </p>
-              <div class="dw-deploy-cmd">bash macos_app/build_app.sh &amp;&amp; open macos_app/dist/LifeAnalytics.app</div>
-            </div>
-            <div class="dw-deploy-cell">
-              <h3 class="dw-deploy-title">Triển khai đa người dùng (Google + Neon)</h3>
-              <p class="dw-deploy-copy">
-                Mỗi tài khoản Google đăng nhập được cô lập dữ liệu trong <strong>Neon Postgres</strong> và có hạn mức lượt gọi OpenAI mỗi ngày riêng biệt.
-              </p>
-              <div class="dw-deploy-cmd">BACKEND_URL = "{safe_backend}"</div>
-            </div>
-          </div>
-        </div>
-        """
-    )
-    st.markdown('<h3 class="dw-section-heading">Kiểm tra bộ lọc ẩn danh PII &amp; Token</h3>', unsafe_allow_html=True)
-    st.markdown(
-        '<p class="dw-section-lead">Mọi địa chỉ email và khóa truy cập nhạy cảm trên URL đều được ẩn danh cục bộ trước khi lưu trữ hoặc gửi tới mô hình ngôn ngữ.</p>',
-        unsafe_allow_html=True,
-    )
-    sample = st.text_input(
-        "Nhập chuỗi cần kiểm tra ẩn danh:",
-        value="https://github.com/login/oauth?access_token=gho_secret999 user@university.edu.vn",
-    )
-    st.code(sanitize_text(sample), language="text", wrap_lines=True)
+    # 3. Visible & Removable Score Overrides
+    st.markdown('<h3 class="dw-section-heading">Quy tắc phân loại tùy chỉnh (-2 đến +2)</h3>', unsafe_allow_html=True)
+    with st.container(border=True):
+        rc1, rc2, rc3, rc4 = st.columns([1.6, 1.2, 1.2, 0.9])
+        pat_in = rc1.text_input("Ứng dụng hoặc trang web", value="", placeholder="reddit.com, Slack...", key="dw_rule_pat_in")
+        lvl_in = rc2.selectbox(
+            "Mức tập trung",
+            options=[2, 1, 0, -1, -2],
+            format_func=lambda v: LEVEL_LABELS_VI[v],
+            index=1,
+            key="dw_rule_lvl_in",
+        )
+        cat_in = rc3.selectbox(
+            "Danh mục",
+            options=list(VALID_CATEGORIES),
+            format_func=vi_category,
+            index=2,
+            key="dw_rule_cat_in",
+        )
+        with rc4:
+            st.markdown("<div style='height:28px;'></div>", unsafe_allow_html=True)
+            if st.button("Lưu quy tắc", use_container_width=True, key="dw_rule_save_btn") and pat_in.strip():
+                if set_rule_override_target(clean_backend, active_user_id, pat_in.strip(), int(lvl_in), cat_in):
+                    st.success(f"Đã cập nhật `{pat_in.strip()}`.")
+                    st.rerun()
+
+        if rules_map:
+            st.caption(f"Quy tắc bạn đã đặt ({len(rules_map)}):")
+            for pat_k, rule_v in list(rules_map.items()):
+                r1, r2, r3 = st.columns([2.2, 1.6, 0.7])
+                r1.write(f"**{pat_k}**")
+                r_lvl = int(rule_v.get("productivity_level", 0))
+                r_cat = vi_category(rule_v.get("category", "Other"))
+                r2.caption(f"{LEVEL_LABELS_VI.get(r_lvl, str(r_lvl))} · {r_cat}")
+                if r3.button("✕ Gỡ", key=f"dw_rm_rule_{pat_k}", use_container_width=True):
+                    remove_rule_override_target(clean_backend, active_user_id, pat_k)
+                    st.rerun()
+        else:
+            st.caption("Chưa có quy tắc tùy chỉnh nào. Bạn có thể bấm chọn trực tiếp trong Nhật ký ở tab Hôm nay.")
+
+    if research_mode:
+        st.divider()
+        st.markdown('<h3 class="dw-section-heading">Kiểm tra bộ lọc ẩn danh PII &amp; Token (Chế độ Nghiên cứu)</h3>', unsafe_allow_html=True)
+        sample = st.text_input(
+            "Nhập chuỗi cần kiểm tra ẩn danh:",
+            value="https://github.com/login/oauth?access_token=gho_secret999 user@university.edu.vn",
+            key="dw_pii_probe_in",
+        )
+        st.code(sanitize_text(sample), language="text", wrap_lines=True)
 
 
+# ---------------------------------------------------------------------- Main Entrypoint
 def main() -> None:
     st.set_page_config(
         page_title="LifeAnalytics",
@@ -2506,30 +2752,16 @@ def main() -> None:
     server_key = resolve_server_openai_key()
     with st.sidebar:
         st.markdown(
-            '<div style="font-size:16px;font-weight:600;color:#0E1E2E;letter-spacing:-0.01em;margin-bottom:4px;">Thiết lập phiên</div>'
-            '<div style="font-size:12.5px;color:#5B6E82;margin-bottom:16px;line-height:1.45;">Điều chỉnh mục tiêu ngày và phạm vi bảo vệ của Khiên Hyper Focus.</div>',
+            '<div style="font-size:16px;font-weight:600;color:#0E1E2E;letter-spacing:-0.01em;margin-bottom:4px;">Thiết lập</div>'
+            '<div style="font-size:12.5px;color:#5B6E82;margin-bottom:16px;line-height:1.45;">Đặt mục tiêu tập trung mỗi ngày của bạn.</div>',
             unsafe_allow_html=True,
         )
-        daily_goal_hours = st.slider("Mục tiêu tập trung sâu mỗi ngày (giờ)", 1.0, 12.0, 4.0, 0.5)
-        ft_block_level = st.radio(
-            "Phạm vi Khiên Hyper Focus",
-            options=[1, 2],
-            format_func=lambda v: (
-                "Chặn mạng xã hội & giải trí"
-                if v == 1
-                else "Chặn cả tin nhắn & trò chuyện"
-            ),
-            index=0,
-        )
+        daily_goal_hours = st.slider("Mục tiêu tập trung sâu (giờ/ngày)", 1.0, 12.0, 4.0, 0.5)
 
-        with st.expander("Kết nối & khóa OpenAI cá nhân", expanded=False):
-            backend_url = st.text_input("Địa chỉ máy chủ FastAPI", value=default_backend).rstrip("/")
-            if server_life_key:
-                st.caption("Đã nhận cấu hình kết nối máy chủ.")
-            user_life_key = st.text_input("Mã kết nối dự phòng (tuỳ chọn)", value="", type="password").strip()
-            if server_key:
-                st.caption("Hệ thống đã có OpenAI mặc định (có giới hạn lượt/ngày).")
-            user_key = st.text_input("Khóa OpenAI API riêng (không giới hạn lượt)", value="", type="password").strip()
+        with st.expander("Cài đặt nâng cao & Khóa AI riêng", expanded=False):
+            backend_url = st.text_input("Địa chỉ máy chủ", value=default_backend).rstrip("/")
+            user_life_key = st.text_input("Mã kết nối dự phòng", value="", type="password").strip()
+            user_key = st.text_input("Khóa OpenAI riêng (tuỳ chọn)", value="", type="password").strip()
             openai_model = st.selectbox("Mô hình AI", options=[DEFAULT_OPENAI_MODEL, "gpt-4o"], index=0)
 
     effective_admin_key = user_life_key or server_life_key
@@ -2570,16 +2802,14 @@ def main() -> None:
                     except Exception:
                         pass
                 else:
-                    st.warning(f"Chưa hoàn tất ghép nối thiết bị (HTTP {r_pair.status_code}). Bạn có thể bấm 'Mở lại' từ ứng dụng macOS.")
+                    st.warning("Chưa hoàn tất kết nối thiết bị. Bạn có thể thử bấm 'Mở lại' từ ứng dụng trên máy.")
             except requests.RequestException:
-                st.warning("Máy chủ Render đang khởi động — tải lại trang sau vài giây để hoàn tất ghép nối thiết bị.")
+                st.warning("Đang khởi động máy chủ — tải lại trang sau vài giây để hoàn tất kết nối.")
 
     approved_info = st.session_state.get("approved_pair_result")
     if isinstance(approved_info, dict) and approved_info.get("pair_code"):
         dev_lbl = html.escape(str(approved_info.get("device_name") or "Thiết bị mới"))
-        st.success(
-            f"Đã kết nối tự động với **{dev_lbl}**! Bạn có thể quay lại **LifeAnalytics.app** hoặc Chrome Extension — ứng dụng sẽ bắt đầu ghi nhận ngay."
-        )
+        st.success(f"Đã kết nối thành công với **{dev_lbl}**! Ứng dụng sẽ bắt đầu ghi nhận ngay.")
         raw_pair_tok = str(approved_info.get("token") or "")
         if raw_pair_tok and "chrome" not in dev_lbl.lower():
             deep_pair = (
@@ -2588,8 +2818,8 @@ def main() -> None:
                 f"&dashboard={quote(dashboard_public_url, safe='')}"
             )
             bc1, bc2 = st.columns([1.6, 1.0])
-            bc1.markdown(f"[Mở ngay LifeAnalytics.app nếu app chưa tự chuyển màn hình]({deep_pair})")
-            if bc2.button("Ẩn thông báo ghép nối", use_container_width=True):
+            bc1.markdown(f"[Mở ngay ứng dụng LifeAnalytics]({deep_pair})")
+            if bc2.button("Ẩn thông báo", use_container_width=True):
                 st.session_state.pop("approved_pair_result", None)
                 st.rerun()
 
@@ -2602,57 +2832,62 @@ def main() -> None:
             st.caption(disp_email)
         q_info = st.session_state.get("last_ai_quota") or active_auth.get("ai_quota")
         if isinstance(q_info, dict) and q_info:
-            st.caption(f"OpenAI hôm nay: còn {q_info.get('remaining', 0)}/{q_info.get('daily_limit', 40)} lượt")
+            st.caption(f"Lượt AI hôm nay: còn {q_info.get('remaining', 0)}/{q_info.get('daily_limit', 40)}")
         if st.button("Đăng xuất", use_container_width=True):
-            st.session_state.pop("auth_session", None)
-            st.session_state.pop("device_auth_token", None)
-            st.session_state.pop("device_auth_profile", None)
-            st.session_state.pop("local_dev_signed_in", None)
-            st.session_state.pop("newly_created_device_token", None)
-            st.session_state.pop("approved_pair_code", None)
-            st.session_state.pop("approved_pair_result", None)
+            for k in (
+                "auth_session",
+                "device_auth_token",
+                "device_auth_profile",
+                "local_dev_signed_in",
+                "newly_created_device_token",
+                "approved_pair_code",
+                "approved_pair_result",
+            ):
+                st.session_state.pop(k, None)
             if is_google_logged_in():
                 st.logout()
             st.rerun()
+        st.divider()
+        research_mode = st.toggle("Chế độ Nghiên cứu / Demo", value=False, key="dw_research_mode_toggle")
 
     effective_key = user_key or server_key
-    render_studio_masthead(daily_goal_hours=daily_goal_hours, ft_block_level=int(ft_block_level))
+    cur_lvl = int(st.session_state.get("dw_block_level", 1))
+    render_studio_masthead(daily_goal_hours=daily_goal_hours, ft_block_level=cur_lvl)
 
-    t1, t2, t3, t4 = st.tabs(
+    t1, t2, t3 = st.tabs(
         [
-            "Nhịp tập trung trực tiếp",
-            "Bản đồ nhiệt & OpenAI",
-            "Phòng tập trung & Mô phỏng",
-            "Thiết bị & Triển khai",
+            "Hôm nay",
+            "Phân tích & Cố vấn AI",
+            "Thiết bị & Quy tắc chặn",
         ]
     )
 
     with t1:
-        render_rescuetime_live_tab(
+        render_today_tab(
             backend_url=backend_url,
             daily_goal_hours=daily_goal_hours,
-            ft_block_level=int(ft_block_level),
-            effective_api_key=effective_key,
             active_user_id=active_user_id,
+            active_token=active_token,
             user_custom_openai_key=user_key,
         )
     with t2:
-        render_openai_coach_tab(
+        render_analytics_and_coach_tab(
             effective_api_key=effective_key,
             openai_model=openai_model,
             backend_url=backend_url,
             daily_goal_hours=daily_goal_hours,
             active_user_id=active_user_id,
             user_custom_openai_key=user_key,
+            research_mode=research_mode,
         )
     with t3:
-        # Focus Room runs in the browser iframe — pass ONLY the per-user scoped token, never LIFE_API_KEY.
-        render_focus_room_and_simulator_tab(backend_url=backend_url, api_key=active_token)
-    with t4:
-        render_setup_and_deploy_tab(
+        render_devices_and_rules_tab(
             backend_url=backend_url,
             active_user_id=active_user_id,
+            effective_api_key=effective_key,
+            user_custom_openai_key=user_key,
             dashboard_url=dashboard_public_url,
+            research_mode=research_mode,
         )
 
 

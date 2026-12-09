@@ -53,11 +53,14 @@ from backend.app.schemas import (
     AuthSessionExchangeRequest,
     BatchEventIngestRequest,
     BatchEventIngestResponse,
+    DesktopPermissionTriggerRequest,
     DeviceTokenCreateRequest,
     EraseUserDataRequest,
     FeedbackRequest,
     FocusTimeBlocklistAddRequest,
+    FocusTimeBlocklistRemoveRequest,
     FocusTimeRecordBlockRequest,
+    FocusTimeSnoozeRequest,
     FocusTimeStartRequest,
     FocusTimeStopRequest,
     LiveHeartbeatRequest,
@@ -66,16 +69,20 @@ from backend.app.schemas import (
     PairSessionClaimRequest,
     PairSessionInitRequest,
     RefreshLiveSuggestionRequest,
+    RuleOverrideRemoveRequest,
     RuleOverrideRequest,
     UserGoalRequest,
+    YouTubeClassifyRequest,
 )
 from ml_engine.insights.insight_generator import generate_non_causal_insights
 from ml_engine.openai_service import (
     DEFAULT_BLOCKED_APPS,
     DEFAULT_BLOCKED_DOMAINS,
     LEVEL_LABELS,
+    YOUTUBE_MIXED_DOMAINS,
     OpenAIStudyCoach,
     classify_rescuetime_activity,
+    parse_youtube_link,
 )
 from ml_engine.scoring.focus_score import calculate_focus_score, calculate_productivity_pulse
 from web_workspace.focus_room import build_deepwork_portal_html
@@ -86,12 +93,30 @@ if "pytest" not in sys.modules:
 
 DEFAULT_TZ = ZoneInfo(os.getenv("TIMEZONE", "Asia/Ho_Chi_Minh"))
 
+COMM_DOMAINS: tuple[str, ...] = (
+    "messenger.com",
+    "chat.zalo.me",
+    "zalo.me",
+    "web.telegram.org",
+    "telegram.org",
+    "discord.com",
+    "web.whatsapp.com",
+    "whatsapp.com",
+    "teams.microsoft.com",
+    "app.slack.com",
+    "slack.com",
+)
+
 COMM_MARKERS = (
     "zalo",
     "telegram",
     "messenger",
     "discord",
     "slack",
+    "teams",
+    "ms-teams",
+    "outlook",
+    "whatsapp",
     "mail",
     "gmail",
     "zoom",
@@ -127,6 +152,8 @@ class RescueTimeStateRepository:
         self.focustime_by_user: dict[str, dict[str, Any]] = {}
         self.custom_blocked_apps: dict[str, list[str]] = {}
         self.custom_blocked_domains: dict[str, list[str]] = {}
+        self.unblocked_defaults: dict[str, list[str]] = {}
+        self.snoozed_targets: dict[str, dict[str, datetime]] = {}
         self.rule_overrides: dict[str, dict[str, dict[str, Any]]] = {}
         self.permissions_by_user: dict[str, dict[str, Any]] = {}
         self.pending_permission_prompt: dict[str, bool] = {}
@@ -165,6 +192,8 @@ class RescueTimeStateRepository:
         self.focustime_by_user.clear()
         self.custom_blocked_apps.clear()
         self.custom_blocked_domains.clear()
+        self.unblocked_defaults.clear()
+        self.snoozed_targets.clear()
         self.rule_overrides.clear()
         self.permissions_by_user.clear()
         self.pending_permission_prompt.clear()
@@ -192,6 +221,7 @@ class RescueTimeStateRepository:
             "shifts_date": self.shifts_date.get(user_id, ""),
             "custom_blocked_apps": list(self.custom_blocked_apps.get(user_id, [])),
             "custom_blocked_domains": list(self.custom_blocked_domains.get(user_id, [])),
+            "unblocked_defaults": list(self.unblocked_defaults.get(user_id, [])),
             "rule_overrides": dict(self.rule_overrides.get(user_id, {})),
             "goals": [g for g in self.goals if g.get("user_id") == user_id],
             "feedback": [f for f in self.feedback if f.get("user_id") == user_id],
@@ -216,6 +246,8 @@ class RescueTimeStateRepository:
             self.custom_blocked_apps[user_id] = list(data["custom_blocked_apps"])
         if data.get("custom_blocked_domains"):
             self.custom_blocked_domains[user_id] = list(data["custom_blocked_domains"])
+        if data.get("unblocked_defaults"):
+            self.unblocked_defaults[user_id] = list(data["unblocked_defaults"])
         if data.get("rule_overrides"):
             self.rule_overrides[user_id] = dict(data["rule_overrides"])
         if data.get("ai_quota"):
@@ -233,7 +265,11 @@ class RescueTimeStateRepository:
         self.focustime_by_user.pop(user_id, None)
         self.custom_blocked_apps.pop(user_id, None)
         self.custom_blocked_domains.pop(user_id, None)
+        self.unblocked_defaults.pop(user_id, None)
+        self.snoozed_targets.pop(user_id, None)
         self.rule_overrides.pop(user_id, None)
+        self.permissions_by_user.pop(user_id, None)
+        self.pending_permission_prompt.pop(user_id, None)
         self.live_ai_suggestions.pop(user_id, None)
         self.ai_quota_by_user.pop(user_id, None)
         self.goals = [g for g in self.goals if g.get("user_id") != user_id]
@@ -333,24 +369,114 @@ class RescueTimeStateRepository:
         }
         return self.events_by_key[idem]
 
+    @staticmethod
+    def _normalize_target_key(raw: str) -> str:
+        clean = sanitize_text(raw).strip()
+        if not clean:
+            return ""
+        yt = parse_youtube_link(url=clean)
+        if yt["is_youtube"]:
+            if yt["is_shorts"]:
+                return "youtube.com/shorts"
+            if yt["is_gaming_subdomain"]:
+                return "gaming.youtube.com"
+            if yt["video_id"]:
+                return f"yt:v:{yt['video_id'].lower()}"
+        low = clean.lower()
+        if low.startswith("www."):
+            low = low[4:]
+        return low
+
+    def get_active_snoozes(self, user_id: str, now_utc: datetime | None = None) -> dict[str, int]:
+        now = now_utc or datetime.now(timezone.utc)
+        raw = self.snoozed_targets.get(user_id)
+        if not raw:
+            return {}
+        active: dict[str, int] = {}
+        expired: list[str] = []
+        for key, exp in raw.items():
+            rem = int(round((exp - now).total_seconds()))
+            if rem > 0:
+                active[key] = rem
+            else:
+                expired.append(key)
+        for k in expired:
+            raw.pop(k, None)
+        return active
+
+    def is_target_snoozed(
+        self,
+        user_id: str,
+        *,
+        blocked_target: str = "",
+        domain: str = "",
+        app_name: str = "",
+        yt_video_id: str = "",
+        now_utc: datetime | None = None,
+    ) -> int:
+        active = self.get_active_snoozes(user_id, now_utc=now_utc)
+        if not active:
+            return 0
+        if "__all__" in active:
+            return active["__all__"]
+
+        candidates: list[str] = []
+        for raw_val in (blocked_target, domain, app_name):
+            norm = self._normalize_target_key(raw_val)
+            if norm:
+                candidates.append(norm)
+        if yt_video_id:
+            candidates.append(f"yt:v:{yt_video_id.strip().lower()}")
+        if domain:
+            dom_low = domain.strip().lower().removeprefix("www.")
+            candidates.append(dom_low)
+            for snooze_key, rem in active.items():
+                if "." in snooze_key and not snooze_key.startswith("yt:") and (
+                    dom_low == snooze_key or dom_low.endswith(f".{snooze_key}")
+                ):
+                    return rem
+        for c in candidates:
+            if c in active:
+                return active[c]
+        return 0
+
     def get_focustime_state(self, user_id: str, now_utc: datetime | None = None) -> dict[str, Any]:
         now = now_utc or datetime.now(timezone.utc)
         ft = self.focustime_by_user.get(user_id)
-        extra_apps = self.custom_blocked_apps.get(user_id, [])
-        extra_doms = self.custom_blocked_domains.get(user_id, [])
-        merged_apps = list(dict.fromkeys(list(DEFAULT_BLOCKED_APPS) + extra_apps))
+        extra_apps = list(self.custom_blocked_apps.get(user_id, []))
+        extra_doms = list(self.custom_blocked_domains.get(user_id, []))
+        unblocked = list(self.unblocked_defaults.get(user_id, []))
+        unblocked_set = {x.lower() for x in unblocked}
+        merged_apps = [
+            a for a in dict.fromkeys(list(DEFAULT_BLOCKED_APPS) + extra_apps)
+            if a.lower() not in unblocked_set
+        ]
         base_doms = ft["blocked_domains"] if ft and ft.get("blocked_domains") else list(DEFAULT_BLOCKED_DOMAINS)
-        merged_doms = list(dict.fromkeys(list(base_doms) + extra_doms))
+        merged_doms = [
+            d for d in dict.fromkeys(list(base_doms) + extra_doms)
+            if d.lower() not in unblocked_set
+        ]
+        active_snoozes = self.get_active_snoozes(user_id, now_utc=now)
+
+        base_payload = {
+            "blocked_attempts": int(ft.get("blocked_attempts", 0)) if ft else 0,
+            "blocked_apps": merged_apps,
+            "blocked_domains": merged_doms,
+            "custom_blocked_apps": extra_apps,
+            "custom_blocked_domains": extra_doms,
+            "unblocked_defaults": unblocked,
+            "level2_comm_domains": list(COMM_DOMAINS),
+            "level2_comm_apps": list(COMM_MARKERS),
+            "snoozed_targets": active_snoozes,
+        }
 
         if not ft or not ft.get("is_active"):
             return {
                 "is_active": False,
                 "remaining_sec": 0,
-                "target_minutes": 30,
-                "block_level": 1,
-                "blocked_attempts": int(ft.get("blocked_attempts", 0)) if ft else 0,
-                "blocked_apps": merged_apps,
-                "blocked_domains": merged_doms,
+                "target_minutes": int(ft.get("target_minutes", 30)) if ft else 30,
+                "block_level": int(ft.get("block_level", 1)) if ft else 1,
+                **base_payload,
             }
         rem = int(round((ft["ends_at"] - now).total_seconds()))
         if rem <= 0:
@@ -360,18 +486,14 @@ class RescueTimeStateRepository:
                 "remaining_sec": 0,
                 "target_minutes": ft["target_minutes"],
                 "block_level": ft.get("block_level", 1),
-                "blocked_attempts": int(ft.get("blocked_attempts", 0)),
-                "blocked_apps": merged_apps,
-                "blocked_domains": merged_doms,
+                **base_payload,
             }
         return {
             "is_active": True,
             "remaining_sec": rem,
             "target_minutes": ft["target_minutes"],
             "block_level": ft.get("block_level", 1),
-            "blocked_attempts": int(ft.get("blocked_attempts", 0)),
-            "blocked_apps": merged_apps,
-            "blocked_domains": merged_doms,
+            **base_payload,
         }
 
 
@@ -529,6 +651,31 @@ def _is_comm_context(app_name: str, domain: str, title: str) -> bool:
     return any(m in hay for m in COMM_MARKERS)
 
 
+def _resolve_os_platform(raw_os: str = "", source: str = "", *, fallback_to_host: bool = False) -> str:
+    norm = (raw_os or "").strip().lower()
+    if norm and norm != "auto":
+        if norm.startswith("win") or norm in {"cygwin", "msys", "nt"}:
+            return "windows"
+        if norm in {"macos", "darwin", "mac", "osx"}:
+            return "macos"
+        if norm.startswith("linux"):
+            return "linux"
+    src = (source or "").strip().lower()
+    if src == "windows_native_app":
+        return "windows"
+    if src == "macos_native_app":
+        return "macos"
+    if fallback_to_host:
+        if sys.platform == "win32":
+            return "windows"
+        if sys.platform == "darwin":
+            return "macos"
+        if sys.platform.startswith("linux"):
+            return "linux"
+        return sys.platform
+    return ""
+
+
 def _schedule_live_ai_suggestion(
     user_id: str,
     current_activity: dict[str, Any],
@@ -540,6 +687,7 @@ def _schedule_live_ai_suggestion(
     and refresh via OpenAI in background only when within per-user daily quota.
     """
     ctx_key = (
+        f"{current_activity.get('os_platform', '')}|"
         f"{current_activity.get('app_name', '')}|"
         f"{current_activity.get('domain', '')}|"
         f"{current_activity.get('productivity_level', 0)}"
@@ -1050,10 +1198,21 @@ def ingest_live_heartbeat(hb: LiveHeartbeatRequest, request: Request) -> dict[st
         ft_state = repo.get_focustime_state(uid, now_utc)
         trigger_prompt = bool(repo.pending_permission_prompt.pop(uid, False))
 
-        if hb.ax_trusted is not None or hb.automation_status is not None:
-            prev_perm = repo.permissions_by_user.get(uid, {})
+        resolved_hb_os = _resolve_os_platform(hb.os_platform, hb.source, fallback_to_host=False)
+        prev_perm = repo.permissions_by_user.get(uid, {})
+        effective_os = resolved_hb_os or str(prev_perm.get("os_platform") or "")
+        if (
+            hb.ax_trusted is not None
+            or hb.uia_available is not None
+            or hb.automation_status is not None
+            or bool(resolved_hb_os)
+        ):
             repo.permissions_by_user[uid] = {
+                "os_platform": effective_os,
                 "ax_trusted": hb.ax_trusted if hb.ax_trusted is not None else prev_perm.get("ax_trusted"),
+                "uia_available": (
+                    hb.uia_available if hb.uia_available is not None else prev_perm.get("uia_available")
+                ),
                 "automation_status": hb.automation_status or prev_perm.get("automation_status", "unknown"),
                 "updated_at": now_utc.isoformat(),
             }
@@ -1068,7 +1227,7 @@ def ingest_live_heartbeat(hb: LiveHeartbeatRequest, request: Request) -> dict[st
             }
 
         clean_app = sanitize_text(hb.app_name)[:120] or ("Browser" if hb.domain else "Desktop")
-        clean_domain = sanitize_text(hb.domain).lower().lstrip("www.")[:180]
+        clean_domain = sanitize_text(hb.domain).lower().removeprefix("www.")[:180]
         clean_title = sanitize_text(hb.window_title)[:255] or clean_domain or clean_app
         clean_url = sanitize_url(hb.url)
 
@@ -1084,16 +1243,21 @@ def ingest_live_heartbeat(hb: LiveHeartbeatRequest, request: Request) -> dict[st
             app_category=clean_app_cat,
             custom_overrides=user_overrides,
             allow_remote=repo.can_use_server_openai(uid),
+            url=clean_url,
         )
         if coach.last_used_remote_call:
             repo.record_server_openai_call(uid)
 
         prod_level = int(cls_info["productivity_level"])
         category = str(cls_info["category"])
+        cls_reason = str(cls_info.get("reason") or "")
         is_comm = _is_comm_context(clean_app, clean_domain, clean_title)
+        yt_info = parse_youtube_link(url=clean_url or hb.url, domain=clean_domain, title=clean_title)
 
         block_lvl = int(ft_state.get("block_level", 1))
         should_block = False
+        blocked_target = ""
+        dynamic_block_key = ""
         dash_url = (
             os.getenv("STREAMLIT_DASHBOARD_URL", "https://deep-work-time.streamlit.app")
             or "https://deep-work-time.streamlit.app"
@@ -1111,26 +1275,79 @@ def ingest_live_heartbeat(hb: LiveHeartbeatRequest, request: Request) -> dict[st
             or "lifeanalytics" in clean_app.lower()
             or "lifeanalytics" in clean_title.lower()
         )
-        if ft_state["is_active"] and not is_own_shield and not is_safe_search_domain:
-            url_lower = (hb.url or "").lower()
+        snooze_remaining_sec = 0
+        unblocked_set = {x.lower() for x in ft_state.get("unblocked_defaults", [])}
+        explicitly_unblocked = bool(
+            (clean_domain and any(clean_domain == ub or clean_domain.endswith(f".{ub}") for ub in unblocked_set))
+            or (clean_app and clean_app.lower() in unblocked_set)
+        )
+        if ft_state["is_active"] and not is_own_shield and not is_safe_search_domain and not explicitly_unblocked:
+            url_lower = (clean_url or hb.url or "").lower()
             title_lower = clean_title.lower()
             app_lower = clean_app.lower()
-            domain_matched = any(
-                clean_domain == bd or clean_domain.endswith(f".{bd}") or bd in clean_domain
-                for bd in ft_state["blocked_domains"]
-                if clean_domain
-            )
+            is_mixed_youtube = bool(yt_info["is_youtube"] and clean_domain in YOUTUBE_MIXED_DOMAINS)
+
+            if is_mixed_youtube:
+                # Never blanket-block mixed YouTube hosts; only match explicit per-video / subpath entries
+                yt_vid_low = yt_info["video_id"].lower()
+                domain_matched = any(
+                    (
+                        bd not in YOUTUBE_MIXED_DOMAINS
+                        and (
+                            (yt_vid_low and yt_vid_low in bd.lower())
+                            or ("/" in bd and bd.lower() in url_lower)
+                        )
+                    )
+                    for bd in ft_state["blocked_domains"]
+                )
+            else:
+                domain_matched = any(
+                    clean_domain == bd or clean_domain.endswith(f".{bd}") or bd in clean_domain
+                    for bd in ft_state["blocked_domains"]
+                    if clean_domain and bd not in YOUTUBE_MIXED_DOMAINS
+                )
+
             app_matched = any(
                 app_lower == ba.lower() or ba.lower() in app_lower
                 for ba in ft_state.get("blocked_apps", [])
                 if ba
             )
             os_game_cat = "game" in clean_app_cat or "entertainment" in clean_app_cat
-            shorts_matched = "youtube.com/shorts" in url_lower or "#shorts" in title_lower
+            shorts_matched = (
+                yt_info["is_shorts"]
+                or "youtube.com/shorts" in url_lower
+                or "#shorts" in title_lower
+            )
             if prod_level == -2 or domain_matched or app_matched or os_game_cat or shorts_matched:
                 should_block = True
             elif block_lvl >= 2 and (prod_level <= -1 or is_comm):
                 should_block = True
+
+            if should_block:
+                if yt_info["is_youtube"]:
+                    if shorts_matched:
+                        blocked_target = "youtube.com/shorts"
+                    elif yt_info["is_gaming_subdomain"]:
+                        blocked_target = "gaming.youtube.com"
+                    elif yt_info["video_id"]:
+                        blocked_target = f"youtube.com/watch?v={yt_info['video_id']}"
+                        dynamic_block_key = yt_info["dynamic_block_key"]
+                    else:
+                        blocked_target = "YouTube (Game / Giải trí)"
+                else:
+                    blocked_target = clean_domain or clean_app
+                    dynamic_block_key = blocked_target.lower()
+
+                snooze_remaining_sec = repo.is_target_snoozed(
+                    uid,
+                    blocked_target=blocked_target,
+                    domain=clean_domain,
+                    app_name=clean_app,
+                    yt_video_id=str(yt_info.get("video_id") or ""),
+                    now_utc=now_utc,
+                )
+                if snooze_remaining_sec > 0:
+                    should_block = False
 
         if should_block and uid in repo.focustime_by_user:
             repo.focustime_by_user[uid]["blocked_attempts"] = (
@@ -1143,6 +1360,7 @@ def ingest_live_heartbeat(hb: LiveHeartbeatRequest, request: Request) -> dict[st
             "is_idle": is_idle,
             "idle_seconds": round(float(hb.idle_seconds), 1),
             "source": hb.source,
+            "os_platform": effective_os,
             "app_name": clean_app,
             "domain": clean_domain,
             "title": clean_title,
@@ -1173,6 +1391,8 @@ def ingest_live_heartbeat(hb: LiveHeartbeatRequest, request: Request) -> dict[st
                 open_sess["last_seen_dt"] = now_utc
                 open_sess["duration_sec"] += delta_sec
                 open_sess["source"] = hb.source
+                if effective_os:
+                    open_sess["os_platform"] = effective_os
                 open_sess["category"] = category
                 open_sess["productivity_level"] = prod_level
                 return {
@@ -1183,8 +1403,16 @@ def ingest_live_heartbeat(hb: LiveHeartbeatRequest, request: Request) -> dict[st
                     "productivity_level": prod_level,
                     "level_label": LEVEL_LABELS[prod_level],
                     "category": category,
+                    "classification_source": cls_info.get("source", "rule_based"),
+                    "classification_reason": cls_reason,
                     "trigger_permission_prompt": trigger_prompt,
-                    "focustime": {**ft_state, "should_block": should_block},
+                    "focustime": {
+                        **ft_state,
+                        "should_block": should_block,
+                        "blocked_target": blocked_target,
+                        "dynamic_block_key": dynamic_block_key,
+                        "snooze_remaining_sec": snooze_remaining_sec,
+                    },
                 }
 
             prev_sig = open_sess["sig"]
@@ -1207,6 +1435,7 @@ def ingest_live_heartbeat(hb: LiveHeartbeatRequest, request: Request) -> dict[st
             "idempotency_key": idem,
             "sig": sig,
             "source": hb.source,
+            "os_platform": effective_os,
             "app_name": clean_app,
             "domain": clean_domain,
             "title": clean_title,
@@ -1239,6 +1468,8 @@ def ingest_live_heartbeat(hb: LiveHeartbeatRequest, request: Request) -> dict[st
         current_activity={
             "is_tracking": True,
             "is_idle": False,
+            "source": hb.source,
+            "os_platform": effective_os,
             "app_name": clean_app,
             "domain": clean_domain,
             "title": clean_title,
@@ -1258,8 +1489,16 @@ def ingest_live_heartbeat(hb: LiveHeartbeatRequest, request: Request) -> dict[st
         "productivity_level": prod_level,
         "level_label": LEVEL_LABELS[prod_level],
         "category": category,
+        "classification_source": cls_info.get("source", "rule_based"),
+        "classification_reason": cls_reason,
         "trigger_permission_prompt": trigger_prompt,
-        "focustime": {**ft_state, "should_block": should_block},
+        "focustime": {
+            **ft_state,
+            "should_block": should_block,
+            "blocked_target": blocked_target,
+            "dynamic_block_key": dynamic_block_key,
+            "snooze_remaining_sec": snooze_remaining_sec,
+        },
     }
 
 
@@ -1388,15 +1627,22 @@ def _build_live_status_payload(user_id: str, goal_hours: float, schedule_ai: boo
             for h, vals in sorted(hourly_map.items())
         ]
 
+        perms = dict(repo.permissions_by_user.get(user_id, {}))
         hb_meta = repo.last_heartbeat_meta.get(user_id)
         if open_sess is not None:
             seen_ago = round(max(0.0, (now_utc - open_sess["last_seen_dt"]).total_seconds()), 1)
             lvl = int(open_sess["productivity_level"])
+            sess_os = (
+                str(open_sess.get("os_platform") or "")
+                or str((hb_meta or {}).get("os_platform") or "")
+                or _resolve_os_platform("", str(open_sess["source"]))
+            )
             current_activity = {
                 "is_tracking": True,
                 "is_idle": False,
                 "idle_seconds": hb_meta["idle_seconds"] if hb_meta else 0.0,
                 "source": open_sess["source"],
+                "os_platform": sess_os,
                 "app_name": open_sess["app_name"],
                 "domain": open_sess["domain"],
                 "title": open_sess["title"],
@@ -1409,11 +1655,13 @@ def _build_live_status_payload(user_id: str, goal_hours: float, schedule_ai: boo
         elif hb_meta is not None and (now_utc - hb_meta["seen_at"]).total_seconds() < 30.0:
             seen_ago = round(max(0.0, (now_utc - hb_meta["seen_at"]).total_seconds()), 1)
             lvl = int(hb_meta["productivity_level"])
+            meta_os = str(hb_meta.get("os_platform") or "") or _resolve_os_platform("", str(hb_meta["source"]))
             current_activity = {
                 "is_tracking": True,
                 "is_idle": bool(hb_meta["is_idle"]),
                 "idle_seconds": hb_meta["idle_seconds"],
                 "source": hb_meta["source"],
+                "os_platform": meta_os,
                 "app_name": hb_meta["app_name"],
                 "domain": hb_meta["domain"],
                 "title": hb_meta["title"],
@@ -1429,6 +1677,7 @@ def _build_live_status_payload(user_id: str, goal_hours: float, schedule_ai: boo
                 "is_idle": False,
                 "idle_seconds": 0.0,
                 "source": "none",
+                "os_platform": str(perms.get("os_platform") or ""),
                 "app_name": "",
                 "domain": "",
                 "title": "",
@@ -1464,9 +1713,13 @@ def _build_live_status_payload(user_id: str, goal_hours: float, schedule_ai: boo
             "context_switches": switches,
         }
         ft_now = repo.get_focustime_state(user_id, now_utc)
-        perms = dict(repo.permissions_by_user.get(user_id, {}))
         pending_p = bool(repo.pending_permission_prompt.get(user_id, False))
         rules_copy = dict(repo.rule_overrides.get(user_id, {}))
+        status_os = (
+            str(perms.get("os_platform") or "")
+            or str((hb_meta or {}).get("os_platform") or "")
+            or _resolve_os_platform("", str(current_activity.get("source") or ""))
+        )
 
     live_nudge = (
         _schedule_live_ai_suggestion(
@@ -1487,7 +1740,9 @@ def _build_live_status_payload(user_id: str, goal_hours: float, schedule_ai: boo
         "live_ai_suggestion": live_nudge,
         "ai_quota": repo.get_ai_quota_status(user_id),
         "permissions": {
+            "os_platform": status_os,
             "ax_trusted": perms.get("ax_trusted"),
+            "uia_available": perms.get("uia_available"),
             "automation_status": perms.get("automation_status", "unknown"),
             "pending_prompt": pending_p,
         },
@@ -1540,7 +1795,12 @@ def refresh_live_ai_suggestion(
         _flush_user_best_effort(uid)
 
     cur = snapshot["current_activity"]
-    ctx_key = f"{cur.get('app_name', '')}|{cur.get('domain', '')}|{cur.get('productivity_level', 0)}"
+    ctx_key = (
+        f"{cur.get('os_platform', '')}|"
+        f"{cur.get('app_name', '')}|"
+        f"{cur.get('domain', '')}|"
+        f"{cur.get('productivity_level', 0)}"
+    )
     repo.live_ai_suggestions[uid] = {
         **fresh,
         "context_key": ctx_key,
@@ -1590,6 +1850,63 @@ def request_macos_permissions(req: MacOSPermissionTriggerRequest, request: Reque
     }
 
 
+@app.post("/api/v1/desktop/request-permissions")
+def request_desktop_permissions(req: DesktopPermissionTriggerRequest, request: Request) -> dict[str, Any]:
+    uid = resolve_effective_user_id(req.user_id, _auth_for(request))
+    repo.ensure_user_loaded(uid, persistence_store)
+    with repo.lock_for_user(uid):
+        repo.pending_permission_prompt[uid] = True
+        hb_meta = dict(repo.last_heartbeat_meta.get(uid) or {})
+        perms = dict(repo.permissions_by_user.get(uid) or {})
+
+    resolved_os = (
+        _resolve_os_platform(req.os_platform)
+        or _resolve_os_platform(
+            str(hb_meta.get("os_platform") or perms.get("os_platform") or ""),
+            str(hb_meta.get("source") or ""),
+        )
+        or _resolve_os_platform("", "", fallback_to_host=True)
+    )
+
+    seen_at = hb_meta.get("seen_at")
+    native_app_recent = bool(
+        isinstance(seen_at, datetime)
+        and hb_meta.get("source") in {"macos_native_app", "windows_native_app"}
+        and (datetime.now(timezone.utc) - seen_at).total_seconds() < 10.0
+    )
+
+    opened_settings = False
+    if req.open_settings_immediately and not native_app_recent:
+        try:
+            if resolved_os == "windows" and sys.platform == "win32":
+                subprocess.Popen(
+                    ["explorer.exe", "ms-settings:privacy"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                opened_settings = True
+            elif resolved_os == "macos" and sys.platform == "darwin":
+                subprocess.Popen(
+                    [
+                        "/usr/bin/open",
+                        "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation",
+                    ],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                opened_settings = True
+        except OSError:
+            opened_settings = False
+
+    return {
+        "status": "queued",
+        "user_id": uid,
+        "os_platform": resolved_os,
+        "native_app_polling": native_app_recent,
+        "opened_settings_fallback": opened_settings,
+    }
+
+
 @app.post("/api/v1/focustime/start")
 def start_focustime(req: FocusTimeStartRequest, request: Request) -> dict[str, Any]:
     uid = resolve_effective_user_id(req.user_id, _auth_for(request))
@@ -1633,6 +1950,55 @@ def record_focustime_block(req: FocusTimeRecordBlockRequest, request: Request) -
     }
 
 
+@app.post("/api/v1/ai/classify-youtube")
+def classify_youtube_link_endpoint(
+    req: YouTubeClassifyRequest,
+    request: Request,
+    x_openai_api_key: str | None = Header(default=None),
+) -> dict[str, Any]:
+    """
+    Inspect a YouTube URL using URL parsing + YouTube oEmbed metadata + OpenAI (`gpt-4o-mini`)
+    to decide whether Hyper Focus should ALLOW (study/coding/neutral) or BLOCK (gaming/entertainment).
+    """
+    uid = resolve_effective_user_id(req.user_id, _auth_for(request))
+    repo.ensure_user_loaded(uid, persistence_store)
+
+    clean_url = sanitize_url(req.url) or sanitize_text(req.url).strip()
+    clean_title = sanitize_text(req.window_title).strip()
+    if not clean_url:
+        raise HTTPException(status_code=400, detail="url must not be empty")
+
+    custom_key = (x_openai_api_key or "").strip() or None
+    custom_supplied = bool(custom_key)
+    quota_ok = repo.can_use_server_openai(uid, custom_key_supplied=custom_supplied)
+
+    if custom_supplied:
+        coach = OpenAIStudyCoach(api_key=custom_key)
+    elif quota_ok:
+        coach = OpenAIStudyCoach()
+    else:
+        coach = OpenAIStudyCoach(api_key="")
+
+    verdict = coach.classify_youtube_url(
+        url=clean_url,
+        window_title=clean_title,
+        custom_overrides=repo.rule_overrides.get(uid, {}),
+        allow_remote=bool(custom_supplied or quota_ok),
+        allow_oembed=("pytest" not in sys.modules),
+        prefer_ai=req.prefer_ai,
+    )
+    if coach.last_used_remote_call:
+        repo.record_server_openai_call(uid, custom_key_supplied=custom_supplied)
+        _flush_user_best_effort(uid)
+
+    return {
+        "user_id": uid,
+        **verdict,
+        "quota_exceeded": bool(not quota_ok and not custom_supplied),
+        "ai_quota": repo.get_ai_quota_status(uid),
+    }
+
+
 @app.post("/api/v1/focustime/blocklist")
 def add_custom_focustime_blocklist(req: FocusTimeBlocklistAddRequest, request: Request) -> dict[str, Any]:
     uid = resolve_effective_user_id(req.user_id, _auth_for(request))
@@ -1641,27 +2007,173 @@ def add_custom_focustime_blocklist(req: FocusTimeBlocklistAddRequest, request: R
     if not raw:
         raise HTTPException(status_code=400, detail="target_app_or_domain must not be empty")
 
+    yt_parsed = parse_youtube_link(url=raw)
+    effective_target = raw
+
     with repo.lock_for_user(uid):
-        if "." in raw and " " not in raw:
-            clean_dom = raw.lower().lstrip("www.")
+        user_rules = repo.rule_overrides.setdefault(uid, {})
+        unblocked = repo.unblocked_defaults.setdefault(uid, [])
+        if yt_parsed["is_youtube"]:
+            doms = repo.custom_blocked_domains.setdefault(uid, [])
+            if yt_parsed["video_id"]:
+                effective_target = f"youtube.com/watch?v={yt_parsed['video_id']}"
+                if effective_target not in doms:
+                    doms.append(effective_target)
+                user_rules[yt_parsed["video_id"].lower()] = {
+                    "productivity_level": -2,
+                    "category": "Entertainment",
+                }
+            elif yt_parsed["is_gaming_subdomain"]:
+                effective_target = "gaming.youtube.com"
+                if effective_target not in doms:
+                    doms.append(effective_target)
+                user_rules["gaming.youtube.com"] = {
+                    "productivity_level": -2,
+                    "category": "Entertainment",
+                }
+            else:
+                # Keep YouTube study videos accessible; block Shorts explicitly instead of blanket youtube.com
+                effective_target = "youtube.com/shorts"
+                if effective_target not in doms:
+                    doms.append(effective_target)
+        elif "." in raw and " " not in raw:
+            clean_dom = raw.lower().removeprefix("www.")
+            effective_target = clean_dom
             doms = repo.custom_blocked_domains.setdefault(uid, [])
             if clean_dom not in doms:
                 doms.append(clean_dom)
+            user_rules[clean_dom] = {"productivity_level": -2, "category": "Entertainment"}
+            unblocked[:] = [u for u in unblocked if u.lower() != clean_dom]
+            ft_user = repo.focustime_by_user.get(uid)
+            if ft_user and clean_dom not in ft_user.get("blocked_domains", []):
+                ft_user.setdefault("blocked_domains", []).append(clean_dom)
         else:
             apps = repo.custom_blocked_apps.setdefault(uid, [])
             if raw not in apps:
                 apps.append(raw)
+            user_rules[raw.lower()] = {"productivity_level": -2, "category": "Entertainment"}
+            unblocked[:] = [u for u in unblocked if u.lower() != raw.lower()]
 
-        user_rules = repo.rule_overrides.setdefault(uid, {})
-        user_rules[raw.lower()] = {"productivity_level": -2, "category": "Entertainment"}
         state = repo.get_focustime_state(uid)
 
     _flush_user_best_effort(uid)
     return {
         "status": "added",
         "user_id": uid,
+        "target": effective_target,
+        "focustime": state,
+    }
+
+
+def _remove_focustime_blocklist_item(uid: str, target_raw: str) -> dict[str, Any]:
+    raw = sanitize_text(target_raw).strip()
+    if not raw:
+        raise HTTPException(status_code=400, detail="target_app_or_domain must not be empty")
+    yt_parsed = parse_youtube_link(url=raw)
+    low_clean = raw.lower().removeprefix("www.")
+    vid_low = yt_parsed["video_id"].lower() if yt_parsed["video_id"] else ""
+
+    with repo.lock_for_user(uid):
+        doms = repo.custom_blocked_domains.get(uid, [])
+        repo.custom_blocked_domains[uid] = [
+            d
+            for d in doms
+            if d.lower() != low_clean
+            and (not vid_low or vid_low not in d.lower())
+        ]
+        apps = repo.custom_blocked_apps.get(uid, [])
+        repo.custom_blocked_apps[uid] = [a for a in apps if a.lower() != raw.lower()]
+
+        ft_user = repo.focustime_by_user.get(uid)
+        if ft_user and isinstance(ft_user.get("blocked_domains"), list):
+            ft_user["blocked_domains"] = [
+                d for d in ft_user["blocked_domains"] if d.lower() != low_clean
+            ]
+
+        user_rules = repo.rule_overrides.get(uid, {})
+        for k in list(user_rules.keys()):
+            if k in {low_clean, raw.lower(), vid_low} and int(user_rules[k].get("productivity_level", 0)) < 0:
+                user_rules.pop(k, None)
+
+        default_dom_set = {d.lower() for d in DEFAULT_BLOCKED_DOMAINS}
+        default_app_set = {a.lower() for a in DEFAULT_BLOCKED_APPS}
+        if low_clean in default_dom_set or raw.lower() in default_app_set:
+            unblocked = repo.unblocked_defaults.setdefault(uid, [])
+            canonical = low_clean if low_clean in default_dom_set else raw
+            if all(u.lower() != canonical.lower() for u in unblocked):
+                unblocked.append(canonical)
+
+        state = repo.get_focustime_state(uid)
+
+    _flush_user_best_effort(uid)
+    return {
+        "status": "removed",
+        "user_id": uid,
         "target": raw,
         "focustime": state,
+    }
+
+
+@app.post("/api/v1/focustime/blocklist/remove")
+def remove_focustime_blocklist_post(req: FocusTimeBlocklistRemoveRequest, request: Request) -> dict[str, Any]:
+    uid = resolve_effective_user_id(req.user_id, _auth_for(request))
+    repo.ensure_user_loaded(uid, persistence_store)
+    return _remove_focustime_blocklist_item(uid, req.target_app_or_domain)
+
+
+@app.delete("/api/v1/focustime/blocklist")
+def remove_focustime_blocklist_delete(
+    request: Request,
+    target_app_or_domain: str = Query(..., min_length=1, max_length=512),
+    user_id: str = Query(default="local_user"),
+) -> dict[str, Any]:
+    uid = resolve_effective_user_id(user_id, _auth_for(request))
+    repo.ensure_user_loaded(uid, persistence_store)
+    return _remove_focustime_blocklist_item(uid, target_app_or_domain)
+
+
+@app.post("/api/v1/focustime/snooze")
+def snooze_focustime_target(req: FocusTimeSnoozeRequest, request: Request) -> dict[str, Any]:
+    uid = resolve_effective_user_id(req.user_id, _auth_for(request))
+    repo.ensure_user_loaded(uid, persistence_store)
+    now_utc = datetime.now(timezone.utc)
+    key = repo._normalize_target_key(req.target)
+    if not key:
+        raise HTTPException(status_code=400, detail="target must not be empty")
+    expires_at = now_utc + timedelta(seconds=req.duration_sec)
+    with repo.lock_for_user(uid):
+        repo.snoozed_targets.setdefault(uid, {})[key] = expires_at
+        state = repo.get_focustime_state(uid, now_utc=now_utc)
+    return {
+        "status": "snoozed",
+        "user_id": uid,
+        "target": sanitize_text(req.target),
+        "snooze_key": key,
+        "duration_sec": req.duration_sec,
+        "snoozed_until": expires_at.isoformat(),
+        "focustime": state,
+    }
+
+
+@app.get("/api/v1/focustime/rules")
+def get_focustime_rules(request: Request, user_id: str = Query(default="local_user")) -> dict[str, Any]:
+    """Canonical Backend Rule Pack so desktop clients sync from one authoritative source."""
+    uid = resolve_effective_user_id(user_id, _auth_for(request))
+    repo.ensure_user_loaded(uid, persistence_store)
+    with repo.lock_for_user(uid):
+        ft_state = repo.get_focustime_state(uid)
+        overrides = dict(repo.rule_overrides.get(uid, {}))
+    return {
+        "user_id": uid,
+        "blocked_domains": ft_state["blocked_domains"],
+        "blocked_apps": ft_state["blocked_apps"],
+        "custom_blocked_domains": ft_state["custom_blocked_domains"],
+        "custom_blocked_apps": ft_state["custom_blocked_apps"],
+        "unblocked_defaults": ft_state["unblocked_defaults"],
+        "level2_comm_domains": ft_state["level2_comm_domains"],
+        "level2_comm_apps": ft_state["level2_comm_apps"],
+        "snoozed_targets": ft_state["snoozed_targets"],
+        "rule_overrides": overrides,
     }
 
 
@@ -1681,7 +2193,13 @@ def stop_focustime(req: FocusTimeStopRequest, request: Request) -> dict[str, Any
 def set_rule_override(req: RuleOverrideRequest, request: Request) -> dict[str, Any]:
     uid = resolve_effective_user_id(req.user_id, _auth_for(request))
     repo.ensure_user_loaded(uid, persistence_store)
-    pat = sanitize_text(req.pattern).lower().strip()
+    raw_pat = sanitize_text(req.pattern).strip()
+    yt_pat = parse_youtube_link(url=raw_pat)
+    pat = (
+        yt_pat["video_id"].lower()
+        if (yt_pat["is_youtube"] and yt_pat["video_id"])
+        else raw_pat.lower()
+    )
     if not pat:
         raise HTTPException(status_code=400, detail="pattern must not be empty")
 
@@ -1694,14 +2212,14 @@ def set_rule_override(req: RuleOverrideRequest, request: Request) -> dict[str, A
 
         for ev in repo.events_by_key.values():
             if ev["user_id"] == uid:
-                hay = f"{ev.get('app_name', '')} {ev.get('domain', '')} {ev.get('title', '')}".lower()
+                hay = f"{ev.get('app_name', '')} {ev.get('domain', '')} {ev.get('title', '')} {ev.get('url', '')}".lower()
                 if pat in hay:
                     ev["productivity_level"] = req.productivity_level
                     ev["category"] = req.category
 
         open_sess = repo.open_sessions.get(uid)
         if open_sess:
-            hay = f"{open_sess['app_name']} {open_sess['domain']} {open_sess['title']}".lower()
+            hay = f"{open_sess['app_name']} {open_sess['domain']} {open_sess['title']} {open_sess.get('url', '')}".lower()
             if pat in hay:
                 open_sess["productivity_level"] = req.productivity_level
                 open_sess["category"] = req.category
@@ -1714,6 +2232,44 @@ def set_rule_override(req: RuleOverrideRequest, request: Request) -> dict[str, A
         "productivity_level": req.productivity_level,
         "level_label": LEVEL_LABELS[req.productivity_level],
         "category": req.category,
+    }
+
+
+@app.post("/api/v1/rules/override/remove")
+def remove_rule_override_post(req: RuleOverrideRemoveRequest, request: Request) -> dict[str, Any]:
+    uid = resolve_effective_user_id(req.user_id, _auth_for(request))
+    repo.ensure_user_loaded(uid, persistence_store)
+    pat = sanitize_text(req.pattern).strip().lower().removeprefix("www.")
+    if not pat:
+        raise HTTPException(status_code=400, detail="pattern must not be empty")
+    with repo.lock_for_user(uid):
+        user_rules = repo.rule_overrides.get(uid, {})
+        removed = user_rules.pop(pat, None)
+    _flush_user_best_effort(uid)
+    return {
+        "status": "removed" if removed is not None else "not_found",
+        "user_id": uid,
+        "pattern": pat,
+    }
+
+
+@app.delete("/api/v1/rules/override")
+def remove_rule_override_delete(
+    request: Request,
+    pattern: str = Query(..., min_length=1, max_length=512),
+    user_id: str = Query(default="local_user"),
+) -> dict[str, Any]:
+    uid = resolve_effective_user_id(user_id, _auth_for(request))
+    repo.ensure_user_loaded(uid, persistence_store)
+    pat = sanitize_text(pattern).strip().lower().removeprefix("www.")
+    with repo.lock_for_user(uid):
+        user_rules = repo.rule_overrides.get(uid, {})
+        removed = user_rules.pop(pat, None)
+    _flush_user_best_effort(uid)
+    return {
+        "status": "removed" if removed is not None else "not_found",
+        "user_id": uid,
+        "pattern": pat,
     }
 
 
@@ -1737,6 +2293,7 @@ def ingest_web_events(batch: BatchEventIngestRequest, request: Request) -> Batch
             continue
 
         clean_title = sanitize_text(item.title)
+        clean_item_url = sanitize_url(item.url)
         if item.productivity_level is not None:
             lvl = item.productivity_level
         else:
@@ -1746,6 +2303,7 @@ def ingest_web_events(batch: BatchEventIngestRequest, request: Request) -> Batch
                     domain=item.domain,
                     title=clean_title,
                     custom_overrides=repo.rule_overrides.get(uid, {}),
+                    url=clean_item_url,
                 )["productivity_level"]
             )
 
