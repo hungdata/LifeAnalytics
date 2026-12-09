@@ -205,13 +205,12 @@ jobs:
 
           TAG="v2.2"
           TITLE="LifeAnalytics v2.2 (Multi-OS Native macOS & Windows 10/11 + Google Auto-Pair)"
-          NOTES=$(cat <<EOF
-          Automated multi-OS native release built from commit ${GITHUB_SHA::7}:
-          - **LifeAnalytics-Windows.zip**: Native Windows 10/11 System Tray App (\`LifeAnalytics.exe\`, 24-browser UI Automation, WASAPI audio peak meter, 64-bit idle + \`Win+L\` lock detection, 560x390 non-locking Hyper-Focus Shield, Zero-UAC \`HKCU\` \`lifeanalytics://\` Google PKCE pairing).
-          - **LifeAnalytics-macOS.zip**: Native Swift/SwiftUI macOS Menu Bar App (\`LifeAnalytics.app\`, 22-browser AppleEvents, CoreAudio, 2-layer FocusTime Shield).
-          - **LifeAnalytics-Chrome-Extension.zip**: Companion Chromium Browser Extension.
-          EOF
-          )
+          SHORT_SHA="${GITHUB_SHA::7}"
+          NOTES=$(printf '%s\n' \
+            "Automated multi-OS native release built from commit ${SHORT_SHA}:" \
+            "- **LifeAnalytics-Windows.zip**: Native Windows 10/11 System Tray App (\`LifeAnalytics.exe\`, 24-browser UI Automation, WASAPI audio peak meter, 64-bit idle + \`Win+L\` lock detection, 560x390 non-locking Hyper-Focus Shield, Zero-UAC \`HKCU\` \`lifeanalytics://\` Google PKCE pairing)." \
+            "- **LifeAnalytics-macOS.zip**: Native Swift/SwiftUI macOS Menu Bar App (\`LifeAnalytics.app\`, 22-browser AppleEvents, CoreAudio, 2-layer FocusTime Shield)." \
+            "- **LifeAnalytics-Chrome-Extension.zip**: Companion Chromium Browser Extension.")
 
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" release_bundle/* --clobber
