@@ -41,6 +41,10 @@ from windows_app.hyperfocus import (
 
 SUPPORTED_WINDOWS_BROWSERS_COUNT = len(ALL_WINDOWS_BROWSER_EXES)  # 24
 _FRIENDLY_PAIR_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+WINDOWS_PRIVACY_APPDIAGNOSTICS_URI = "ms-settings:privacy-appdiagnostics"
+WINDOWS_TASKBAR_SETTINGS_URI = "ms-settings:taskbar"
+WINDOWS_STARTUP_APPS_URI = "ms-settings:startupapps"
+WINDOWS_PRIVACY_ROOT_URI = "ms-settings:privacy"
 
 
 @dataclass
@@ -604,6 +608,7 @@ class WindowsAgentViewModel:
         self.grace_cooldown = GraceCooldownGate(clock=clock)
         self._guard_lock = threading.Lock()
         self._last_cloud_heartbeat_mono: float = -1e9
+        self._last_auto_settings_open_mono: float = -1e9
 
         # UI callbacks wired by `tray_and_ui.py`
         self.on_status_update: Callable[[str], None] | None = None
@@ -1082,27 +1087,106 @@ class WindowsAgentViewModel:
         self._dismiss_shield_internal()
         self._notify_ui()
 
-    # ------------------------------------------------------------------ Permissions (`ms-settings:privacy`)
-    def open_windows_privacy_settings(self, uri: str = "ms-settings:privacy") -> bool:
-        """Open Windows 10/11 Privacy & Accessibility Settings pane."""
-        self.opened_privacy_uris.append(uri)
+    # ------------------------------------------------------------------ Permissions (`ms-settings:privacy-appdiagnostics`)
+    def open_windows_privacy_settings(
+        self,
+        uri: str = WINDOWS_PRIVACY_APPDIAGNOSTICS_URI,
+        *,
+        from_server_prompt: bool = False,
+    ) -> bool:
+        """Open a direct Windows 10/11 Settings toggle page (App diagnostics / Taskbar / Startup)."""
+        clean_uri = (uri or WINDOWS_PRIVACY_APPDIAGNOSTICS_URI).strip()
+        if not clean_uri.lower().startswith("ms-settings:"):
+            clean_uri = WINDOWS_PRIVACY_APPDIAGNOSTICS_URI
+        if from_server_prompt:
+            now_m = self._clock()
+            if (now_m - self._last_auto_settings_open_mono) < 3.0:
+                return False
+            self._last_auto_settings_open_mono = now_m
+        self.opened_privacy_uris.append(clean_uri)
         if self._settings_opener is not None:
-            return bool(self._settings_opener(uri))
+            return bool(self._settings_opener(clean_uri))
         if sys.platform == "win32":
-            try:
-                os.startfile(uri)  # type: ignore[attr-defined]
-                return True
-            except OSError:
+            for candidate in (clean_uri, WINDOWS_PRIVACY_ROOT_URI):
                 try:
-                    subprocess.Popen(["explorer.exe", uri])
+                    os.startfile(candidate)  # type: ignore[attr-defined]
                     return True
                 except OSError:
-                    return False
+                    try:
+                        subprocess.Popen(["explorer.exe", candidate])
+                        return True
+                    except OSError:
+                        continue
+            return False
         return False
 
-    def request_permissions_now(self) -> bool:
+    def open_windows_taskbar_settings(self) -> bool:
+        return self.open_windows_privacy_settings(WINDOWS_TASKBAR_SETTINGS_URI)
+
+    def open_windows_startup_settings(self) -> bool:
+        return self.open_windows_privacy_settings(WINDOWS_STARTUP_APPS_URI)
+
+    @staticmethod
+    def is_running_as_admin() -> bool:
+        if sys.platform != "win32":
+            return False
+        try:
+            import ctypes
+
+            return bool(ctypes.windll.shell32.IsUserAnAdmin())
+        except Exception:  # noqa: BLE001
+            return False
+
+    @staticmethod
+    def relaunch_elevated_uac() -> bool:
+        """Trigger native Windows 1-click UAC elevation dialog (`ShellExecuteW runas`)."""
+        if sys.platform != "win32":
+            return False
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            shell32 = ctypes.windll.shell32
+            shell32.ShellExecuteW.argtypes = [
+                wintypes.HWND,
+                wintypes.LPCWSTR,
+                wintypes.LPCWSTR,
+                wintypes.LPCWSTR,
+                wintypes.LPCWSTR,
+                ctypes.c_int,
+            ]
+            shell32.ShellExecuteW.restype = wintypes.HINSTANCE
+            exe = sys.executable
+            params = "" if getattr(sys, "frozen", False) else "-m windows_app"
+            res = shell32.ShellExecuteW(None, "runas", exe, params, None, 1)
+            return int(res or 0) > 32
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _auto_register_zero_uac_capabilities(self) -> None:
+        if sys.platform != "win32":
+            return
+        try:
+            from pathlib import Path
+            from windows_app.registry_and_startup import enable_autostart, register_uri_protocol
+
+            exe_dir = Path(sys.executable).resolve().parent
+            icon_cand = exe_dir / "AppIcon.ico"
+            register_uri_protocol(icon_path=icon_cand if icon_cand.exists() else None)
+            if not self.config.autostart_enabled:
+                enable_autostart()
+                self.config.update(autostart_enabled=True)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def request_permissions_now(
+        self,
+        target_uri: str = WINDOWS_PRIVACY_APPDIAGNOSTICS_URI,
+        open_settings: bool = True,
+    ) -> bool:
+        self._auto_register_zero_uac_capabilities()
         self.tick_local_telemetry()
-        opened = self.open_windows_privacy_settings("ms-settings:privacy")
+        opened = self.open_windows_privacy_settings(target_uri) if open_settings else True
         self._notify_ui()
         if self.is_authenticated:
             self.tick_heartbeat(force_cloud=True)
@@ -1170,7 +1254,8 @@ class WindowsAgentViewModel:
 
         if hb_status == 200:
             if hb_json.get("trigger_permission_prompt") is True:
-                self.open_windows_privacy_settings("ms-settings:privacy")
+                target_uri = str(hb_json.get("permission_settings_uri") or "").strip() or WINDOWS_PRIVACY_APPDIAGNOSTICS_URI
+                self.open_windows_privacy_settings(target_uri, from_server_prompt=True)
 
             ft_resp = hb_json.get("focustime")
             if isinstance(ft_resp, dict) and ft_resp.get("should_block") is True:
@@ -1263,7 +1348,8 @@ class WindowsAgentViewModel:
         perms = root.get("permissions") if isinstance(root.get("permissions"), dict) else {}
 
         if perms.get("pending_prompt") is True:
-            self.open_windows_privacy_settings("ms-settings:privacy")
+            target_uri = str(perms.get("settings_uri") or "").strip() or WINDOWS_PRIVACY_APPDIAGNOSTICS_URI
+            self.open_windows_privacy_settings(target_uri, from_server_prompt=True)
 
         srv_app = str(cur.get("app_name", "") or "").strip()
         if cur.get("is_tracking") and srv_app:

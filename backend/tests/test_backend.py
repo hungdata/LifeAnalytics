@@ -900,6 +900,7 @@ def test_cross_platform_desktop_request_permissions_endpoint(monkeypatch) -> Non
         "status": "queued",
         "user_id": "perm_win_live",
         "os_platform": "windows",
+        "settings_uri": "ms-settings:privacy-appdiagnostics",
         "native_app_polling": True,
         "opened_settings_fallback": False,
     }
@@ -920,11 +921,12 @@ def test_cross_platform_desktop_request_permissions_endpoint(monkeypatch) -> Non
         },
     ).json()
     assert next_hb["trigger_permission_prompt"] is True
+    assert next_hb["permission_settings_uri"] == "ms-settings:privacy-appdiagnostics"
     st_cleared = client.get("/api/v1/live/status", params={"user_id": "perm_win_live"}).json()
     assert st_cleared["permissions"]["pending_prompt"] is False
     assert st_cleared["permissions"]["uia_available"] is True
 
-    # 2. No native app polling on win32 host -> opens `ms-settings:privacy` fallback
+    # 2. No native app polling on win32 host -> opens direct `ms-settings:privacy-appdiagnostics` fallback
     launched_cmds: list[list[str]] = []
 
     def fake_popen(cmd, **_kwargs):
@@ -946,10 +948,23 @@ def test_cross_platform_desktop_request_permissions_endpoint(monkeypatch) -> Non
         "status": "queued",
         "user_id": "perm_win_cold",
         "os_platform": "windows",
+        "settings_uri": "ms-settings:privacy-appdiagnostics",
         "native_app_polling": False,
         "opened_settings_fallback": True,
     }
-    assert any("ms-settings:privacy" in arg for arg in launched_cmds[-1])
+    assert any("ms-settings:privacy-appdiagnostics" in arg for arg in launched_cmds[-1])
+
+    trig_taskbar_win = client.post(
+        "/api/v1/desktop/request-permissions",
+        json={
+            "user_id": "perm_win_cold",
+            "os_platform": "windows",
+            "open_settings_immediately": True,
+            "target_pane": "taskbar",
+        },
+    ).json()
+    assert trig_taskbar_win["settings_uri"] == "ms-settings:taskbar"
+    assert any("ms-settings:taskbar" in arg for arg in launched_cmds[-1])
 
     # 3. Explicit macos fallback on darwin host -> opens Privacy_Automation System Settings
     monkeypatch.setattr(sys, "platform", "darwin")

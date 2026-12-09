@@ -1438,8 +1438,10 @@ class Win32SystemTrayIcon:
 
     CMD_OPEN_POPOVER = 1001
     CMD_REQUEST_PERMISSIONS = 1002
-    CMD_OPEN_DASHBOARD = 1003
-    CMD_QUIT = 1004
+    CMD_TASKBAR_SETTINGS = 1003
+    CMD_STARTUP_SETTINGS = 1004
+    CMD_OPEN_DASHBOARD = 1005
+    CMD_QUIT = 1006
 
     def __init__(
         self,
@@ -1448,6 +1450,8 @@ class Win32SystemTrayIcon:
         on_left_click: Callable[[], None],
         on_right_click: Callable[[], None] | None = None,
         on_request_permissions: Callable[[], None] | None = None,
+        on_open_taskbar_settings: Callable[[], None] | None = None,
+        on_open_startup_settings: Callable[[], None] | None = None,
         on_open_dashboard: Callable[[], None] | None = None,
         on_quit: Callable[[], None] | None = None,
         log_fn: Callable[[str], None] | None = None,
@@ -1457,6 +1461,8 @@ class Win32SystemTrayIcon:
         self.on_left_click = on_left_click
         self.on_right_click = on_right_click or on_left_click
         self.on_request_permissions = on_request_permissions
+        self.on_open_taskbar_settings = on_open_taskbar_settings
+        self.on_open_startup_settings = on_open_startup_settings
         self.on_open_dashboard = on_open_dashboard
         self.on_quit = on_quit
         self._log = log_fn or (lambda _msg: None)
@@ -1643,7 +1649,9 @@ class Win32SystemTrayIcon:
                     return
                 try:
                     user32.AppendMenuW(hmenu, MF_STRING, self.CMD_OPEN_POPOVER, "Mở bảng điều khiển nhanh LifeAnalytics")
-                    user32.AppendMenuW(hmenu, MF_STRING, self.CMD_REQUEST_PERMISSIONS, "Cấp quyền / Kiểm tra quyền Windows")
+                    user32.AppendMenuW(hmenu, MF_STRING, self.CMD_REQUEST_PERMISSIONS, "Cấp quyền tự động (Mở App diagnostics)")
+                    user32.AppendMenuW(hmenu, MF_STRING, self.CMD_TASKBAR_SETTINGS, "Hiện icon khay hệ thống (Taskbar)")
+                    user32.AppendMenuW(hmenu, MF_STRING, self.CMD_STARTUP_SETTINGS, "Tự bật khi mở máy (Startup)")
                     user32.AppendMenuW(hmenu, MF_STRING, self.CMD_OPEN_DASHBOARD, "Mở Dashboard Web")
                     user32.AppendMenuW(hmenu, MF_SEPARATOR, 0, None)
                     user32.AppendMenuW(hmenu, MF_STRING, self.CMD_QUIT, "Thoát LifeAnalytics")
@@ -1667,6 +1675,10 @@ class Win32SystemTrayIcon:
                         self.on_right_click()
                     elif cmd == self.CMD_REQUEST_PERMISSIONS and self.on_request_permissions is not None:
                         self.on_request_permissions()
+                    elif cmd == self.CMD_TASKBAR_SETTINGS and self.on_open_taskbar_settings is not None:
+                        self.on_open_taskbar_settings()
+                    elif cmd == self.CMD_STARTUP_SETTINGS and self.on_open_startup_settings is not None:
+                        self.on_open_startup_settings()
                     elif cmd == self.CMD_OPEN_DASHBOARD and self.on_open_dashboard is not None:
                         self.on_open_dashboard()
                     elif cmd == self.CMD_QUIT and self.on_quit is not None:
@@ -1867,6 +1879,8 @@ class WindowsTrayApplication:
             on_left_click=lambda: self._post_to_ui(self.toggle_popover),
             on_right_click=lambda: self._post_to_ui(self.show_popover),
             on_request_permissions=lambda: self._run_bg("request_permissions", self.vm.request_permissions_now),
+            on_open_taskbar_settings=lambda: self._run_bg("taskbar_settings", self.vm.open_windows_taskbar_settings),
+            on_open_startup_settings=lambda: self._run_bg("startup_settings", self.vm.open_windows_startup_settings),
             on_open_dashboard=lambda: webbrowser.open(self.vm.dashboard_url),
             on_quit=lambda: self._post_to_ui(self._quit_app),
             log_fn=self._log,
@@ -2313,7 +2327,7 @@ class WindowsTrayApplication:
         ).pack(side="left", padx=(6, 0))
         tk.Button(
             perm_bar,
-            text="Cấp quyền / Mở Cài đặt Windows",
+            text="Cấp quyền tự động (Mở App diagnostics)",
             font=("Segoe UI", 8, "bold"),
             fg=DaylightPorcelainTheme.COBALT,
             bg=DaylightPorcelainTheme.COBALT_SOFT,
@@ -2322,7 +2336,39 @@ class WindowsTrayApplication:
             pady=5,
             cursor="hand2",
             command=lambda: self._run_bg("request_permissions", self.vm.request_permissions_now),
-        ).pack(fill="x", pady=(6, 0))
+        ).pack(fill="x", pady=(6, 4))
+
+        quick_perm_row = tk.Frame(perm_bar, bg=DaylightPorcelainTheme.SURFACE)
+        quick_perm_row.pack(fill="x")
+        for lbl, cmd in (
+            ("Quyền đọc app", lambda: self._run_bg("appdiag_settings", self.vm.open_windows_privacy_settings)),
+            ("Hiện icon khay", lambda: self._run_bg("taskbar_settings", self.vm.open_windows_taskbar_settings)),
+            ("Tự bật máy", lambda: self._run_bg("startup_settings", self.vm.open_windows_startup_settings)),
+        ):
+            tk.Button(
+                quick_perm_row,
+                text=lbl,
+                font=("Segoe UI", 7),
+                fg=DaylightPorcelainTheme.INK,
+                bg=DaylightPorcelainTheme.GLACIER,
+                relief="flat",
+                pady=3,
+                cursor="hand2",
+                command=cmd,
+            ).pack(side="left", expand=True, fill="x", padx=2)
+
+        if not self.vm.is_running_as_admin():
+            tk.Button(
+                perm_bar,
+                text="Cấp quyền Admin (UAC) để đọc app chạy quyền Admin",
+                font=("Segoe UI", 7),
+                fg=DaylightPorcelainTheme.MUTED,
+                bg=DaylightPorcelainTheme.SURFACE,
+                relief="flat",
+                pady=2,
+                cursor="hand2",
+                command=self._elevate_uac_and_hand_off,
+            ).pack(anchor="w", pady=(3, 0))
 
         tk.Frame(outer, bg=DaylightPorcelainTheme.LINE, height=1).pack(fill="x")
 
@@ -2542,6 +2588,14 @@ class WindowsTrayApplication:
                 self.shield_win.withdraw()
             except Exception:  # noqa: BLE001
                 pass
+
+    def _elevate_uac_and_hand_off(self) -> None:
+        if self.ipc_server is not None:
+            self.ipc_server.stop()
+        if self.vm.relaunch_elevated_uac():
+            self._quit_app()
+        elif self.ipc_server is not None:
+            self.ipc_server.start()
 
     def _quit_app(self) -> None:
         self._stopping = True

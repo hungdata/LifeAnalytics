@@ -477,8 +477,11 @@ def test_agent_vm_pkce_pairing_heartbeat_permissions_and_2layer_guard(
     assert vm.poll_pair_session_once() == "approved"
     assert vm.is_authenticated is True
     assert cfg.device_token == "la_dev_pkce_verified_777"
-    # First heartbeat fired on pairing completion and handled `trigger_permission_prompt` -> `ms-settings:privacy`
-    assert opened_settings == ["ms-settings:privacy"]
+    # First heartbeat fired on pairing completion and handled `trigger_permission_prompt` -> `ms-settings:privacy-appdiagnostics`
+    assert opened_settings == ["ms-settings:privacy-appdiagnostics"]
+    assert vm.open_windows_taskbar_settings() is True
+    assert vm.open_windows_startup_settings() is True
+    assert opened_settings[-2:] == ["ms-settings:taskbar", "ms-settings:startupapps"]
     assert vm.last_productive_hwnd == 501
 
     # 2. 5.0s HTTPS cloud heartbeat throttle (at +2.0s only local telemetry runs, at +5.2s cloud POST fires)
@@ -724,12 +727,15 @@ def test_powershell_scripts_and_non_locking_safety_invariants() -> None:
         for forbidden in forbidden_calls:
             assert forbidden not in src, f"Forbidden locking/killing API {forbidden} found in {py_file.name}"
 
-    # Verify thread-safe UI queue marshaling & Windows permission action exist in live Tray UI
+    # Verify thread-safe UI queue marshaling & direct 1-click Windows permission shortcuts exist in live Tray UI
     tray_src = (WINDOWS_APP_DIR / "tray_and_ui.py").read_text(encoding="utf-8")
     assert "_ui_queue" in tray_src
     assert "_drain_ui_queue" in tray_src
     assert "TaskbarCreated" in tray_src
-    assert "Cấp quyền / Mở Cài đặt Windows" in tray_src
+    assert "Cấp quyền tự động (Mở App diagnostics)" in tray_src
+    assert "open_windows_taskbar_settings" in tray_src
+    assert "open_windows_startup_settings" in tray_src
+    assert "relaunch_elevated_uac" in tray_src
     assert "request_permissions_now" in tray_src
 
     # Verify IUIAutomation::get_ControlViewWalker uses vtable slot 14 (never 2-arg CreateTreeWalker slot 13)

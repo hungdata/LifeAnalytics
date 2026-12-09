@@ -34,6 +34,7 @@ class DesktopPermissionTriggerRequest(BaseModel):
     user_id: str = Field(default="local_user", max_length=64)
     os_platform: str = Field(default="auto", max_length=32)
     open_settings_immediately: bool = True
+    target_pane: str = Field(default="", max_length=64)
 
 
 class RefreshLiveSuggestionRequest(BaseModel):

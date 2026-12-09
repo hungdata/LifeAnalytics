@@ -157,6 +157,7 @@ class RescueTimeStateRepository:
         self.rule_overrides: dict[str, dict[str, dict[str, Any]]] = {}
         self.permissions_by_user: dict[str, dict[str, Any]] = {}
         self.pending_permission_prompt: dict[str, bool] = {}
+        self.pending_permission_pane: dict[str, str] = {}
         self.live_ai_suggestions: dict[str, dict[str, Any]] = {}
         self.ai_quota_by_user: dict[str, dict[str, Any]] = {}
         self.ai_in_flight: set[str] = set()
@@ -197,6 +198,7 @@ class RescueTimeStateRepository:
         self.rule_overrides.clear()
         self.permissions_by_user.clear()
         self.pending_permission_prompt.clear()
+        self.pending_permission_pane.clear()
         self.live_ai_suggestions.clear()
         self.ai_quota_by_user.clear()
         with self.ai_lock:
@@ -270,6 +272,7 @@ class RescueTimeStateRepository:
         self.rule_overrides.pop(user_id, None)
         self.permissions_by_user.pop(user_id, None)
         self.pending_permission_prompt.pop(user_id, None)
+        self.pending_permission_pane.pop(user_id, None)
         self.live_ai_suggestions.pop(user_id, None)
         self.ai_quota_by_user.pop(user_id, None)
         self.goals = [g for g in self.goals if g.get("user_id") != user_id]
@@ -1197,6 +1200,8 @@ def ingest_live_heartbeat(hb: LiveHeartbeatRequest, request: Request) -> dict[st
         repo.ensure_daily_shift_window(uid, now_local.date().isoformat())
         ft_state = repo.get_focustime_state(uid, now_utc)
         trigger_prompt = bool(repo.pending_permission_prompt.pop(uid, False))
+        trigger_pane = repo.pending_permission_pane.pop(uid, "") if trigger_prompt else ""
+        trigger_settings_uri = _windows_settings_uri_for_pane(trigger_pane) if trigger_prompt else ""
 
         resolved_hb_os = _resolve_os_platform(hb.os_platform, hb.source, fallback_to_host=False)
         prev_perm = repo.permissions_by_user.get(uid, {})
@@ -1223,6 +1228,7 @@ def ingest_live_heartbeat(hb: LiveHeartbeatRequest, request: Request) -> dict[st
                 "user_id": uid,
                 "is_idle": False,
                 "trigger_permission_prompt": trigger_prompt,
+                "permission_settings_uri": trigger_settings_uri,
                 "focustime": {**ft_state, "should_block": False},
             }
 
@@ -1377,6 +1383,7 @@ def ingest_live_heartbeat(hb: LiveHeartbeatRequest, request: Request) -> dict[st
                 "productivity_level": prod_level,
                 "category": category,
                 "trigger_permission_prompt": trigger_prompt,
+                "permission_settings_uri": trigger_settings_uri,
                 "focustime": {**ft_state, "should_block": False},
             }
 
@@ -1406,6 +1413,7 @@ def ingest_live_heartbeat(hb: LiveHeartbeatRequest, request: Request) -> dict[st
                     "classification_source": cls_info.get("source", "rule_based"),
                     "classification_reason": cls_reason,
                     "trigger_permission_prompt": trigger_prompt,
+                    "permission_settings_uri": trigger_settings_uri,
                     "focustime": {
                         **ft_state,
                         "should_block": should_block,
@@ -1492,6 +1500,7 @@ def ingest_live_heartbeat(hb: LiveHeartbeatRequest, request: Request) -> dict[st
         "classification_source": cls_info.get("source", "rule_based"),
         "classification_reason": cls_reason,
         "trigger_permission_prompt": trigger_prompt,
+        "permission_settings_uri": trigger_settings_uri,
         "focustime": {
             **ft_state,
             "should_block": should_block,
@@ -1714,6 +1723,7 @@ def _build_live_status_payload(user_id: str, goal_hours: float, schedule_ai: boo
         }
         ft_now = repo.get_focustime_state(user_id, now_utc)
         pending_p = bool(repo.pending_permission_prompt.get(user_id, False))
+        pending_pane = repo.pending_permission_pane.get(user_id, "") if pending_p else ""
         rules_copy = dict(repo.rule_overrides.get(user_id, {}))
         status_os = (
             str(perms.get("os_platform") or "")
@@ -1745,6 +1755,7 @@ def _build_live_status_payload(user_id: str, goal_hours: float, schedule_ai: boo
             "uia_available": perms.get("uia_available"),
             "automation_status": perms.get("automation_status", "unknown"),
             "pending_prompt": pending_p,
+            "settings_uri": _windows_settings_uri_for_pane(pending_pane) if pending_p else "",
         },
         "rule_overrides": rules_copy,
     }
@@ -1850,12 +1861,30 @@ def request_macos_permissions(req: MacOSPermissionTriggerRequest, request: Reque
     }
 
 
+_WINDOWS_SETTINGS_PANE_MAP: dict[str, str] = {
+    "": "ms-settings:privacy-appdiagnostics",
+    "appdiagnostics": "ms-settings:privacy-appdiagnostics",
+    "privacy-appdiagnostics": "ms-settings:privacy-appdiagnostics",
+    "taskbar": "ms-settings:taskbar",
+    "startupapps": "ms-settings:startupapps",
+    "startup": "ms-settings:startupapps",
+    "privacy": "ms-settings:privacy",
+}
+
+
+def _windows_settings_uri_for_pane(pane: str) -> str:
+    clean = pane.strip().lower().removeprefix("ms-settings:")
+    return _WINDOWS_SETTINGS_PANE_MAP.get(clean, "ms-settings:privacy-appdiagnostics")
+
+
 @app.post("/api/v1/desktop/request-permissions")
 def request_desktop_permissions(req: DesktopPermissionTriggerRequest, request: Request) -> dict[str, Any]:
     uid = resolve_effective_user_id(req.user_id, _auth_for(request))
     repo.ensure_user_loaded(uid, persistence_store)
+    win_uri = _windows_settings_uri_for_pane(req.target_pane)
     with repo.lock_for_user(uid):
         repo.pending_permission_prompt[uid] = True
+        repo.pending_permission_pane[uid] = req.target_pane.strip().lower()
         hb_meta = dict(repo.last_heartbeat_meta.get(uid) or {})
         perms = dict(repo.permissions_by_user.get(uid) or {})
 
@@ -1880,7 +1909,7 @@ def request_desktop_permissions(req: DesktopPermissionTriggerRequest, request: R
         try:
             if resolved_os == "windows" and sys.platform == "win32":
                 subprocess.Popen(
-                    ["explorer.exe", "ms-settings:privacy"],
+                    ["explorer.exe", win_uri],
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                 )
@@ -1902,6 +1931,7 @@ def request_desktop_permissions(req: DesktopPermissionTriggerRequest, request: R
         "status": "queued",
         "user_id": uid,
         "os_platform": resolved_os,
+        "settings_uri": win_uri if resolved_os == "windows" else "",
         "native_app_polling": native_app_recent,
         "opened_settings_fallback": opened_settings,
     }

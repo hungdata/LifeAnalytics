@@ -1562,10 +1562,10 @@ def build_desktop_permission_summary(
             "bullets_markdown": (
                 f"- **Đọc địa chỉ trình duyệt (`Windows UI Automation`):** {uia_badge}\n"
                 f"- **Nhận diện âm thanh bài giảng (`WASAPI`):** {wasapi_badge}\n"
-                "- Ứng dụng chạy trong không gian người dùng, không cần quyền quản trị."
+                "- Bấm nút để nhảy thẳng tới đúng trang có công tắc gạt (không cần tự tìm trong Settings)."
             ),
             "button_label": "Mở cài đặt quyền Windows",
-            "toast_message": "Đã gửi yêu cầu kiểm tra quyền tới ứng dụng Windows.",
+            "toast_message": "Đã gửi lệnh mở thẳng trang cài đặt có công tắc trên Windows.",
             "needs_attention": needs_attention,
         }
 
@@ -1596,15 +1596,19 @@ def trigger_desktop_permissions(
     backend_url: str,
     user_id: str = "local_user",
     os_platform: str = "auto",
+    target_pane: str = "",
 ) -> bool:
+    payload: dict[str, Any] = {
+        "user_id": user_id,
+        "os_platform": os_platform,
+        "open_settings_immediately": True,
+    }
+    if target_pane.strip():
+        payload["target_pane"] = target_pane.strip()
     try:
         resp = _http.post(
             f"{backend_url}/api/v1/desktop/request-permissions",
-            json={
-                "user_id": user_id,
-                "os_platform": os_platform,
-                "open_settings_immediately": True,
-            },
+            json=payload,
             timeout=4.0,
         )
         if resp.ok:
@@ -2117,6 +2121,27 @@ def render_today_tab(
                             st.toast(perm_ui["toast_message"])
                         else:
                             st.error("Không gửi được yêu cầu tới ứng dụng trên máy tính.")
+                    if perm_ui["os_platform"] == "windows":
+                        if st.button("Hiện icon khay Taskbar", use_container_width=True, key="dw_req_taskbar_btn"):
+                            if trigger_desktop_permissions(
+                                backend_url,
+                                user_id=active_user_id,
+                                os_platform="windows",
+                                target_pane="taskbar",
+                            ):
+                                st.toast("Đã mở thẳng trang Taskbar để bạn gạt hiện icon LifeAnalytics.")
+                            else:
+                                st.error("Không gửi được yêu cầu tới ứng dụng Windows.")
+                        if st.button("Tự bật khi mở máy (Startup)", use_container_width=True, key="dw_req_startup_btn"):
+                            if trigger_desktop_permissions(
+                                backend_url,
+                                user_id=active_user_id,
+                                os_platform="windows",
+                                target_pane="startupapps",
+                            ):
+                                st.toast("Đã mở thẳng trang Startup Apps trên Windows.")
+                            else:
+                                st.error("Không gửi được yêu cầu tới ứng dụng Windows.")
 
         render_html(build_24h_rhythm_and_spectrum_html(today))
 
@@ -2599,6 +2624,27 @@ def render_devices_and_rules_tab(
                     st.toast(dev_perm_ui["toast_message"])
                 else:
                     st.error("Không gửi được yêu cầu tới ứng dụng trên máy tính.")
+            if dev_perm_ui["os_platform"] == "windows":
+                if st.button("Hiện icon khay Taskbar", use_container_width=True, key="dw_dev_taskbar_btn"):
+                    if trigger_desktop_permissions(
+                        clean_backend,
+                        user_id=active_user_id,
+                        os_platform="windows",
+                        target_pane="taskbar",
+                    ):
+                        st.toast("Đã mở thẳng trang Taskbar để bạn gạt hiện icon LifeAnalytics.")
+                    else:
+                        st.error("Không gửi được yêu cầu tới ứng dụng Windows.")
+                if st.button("Tự bật khi mở máy (Startup)", use_container_width=True, key="dw_dev_startup_btn"):
+                    if trigger_desktop_permissions(
+                        clean_backend,
+                        user_id=active_user_id,
+                        os_platform="windows",
+                        target_pane="startupapps",
+                    ):
+                        st.toast("Đã mở thẳng trang Startup Apps trên Windows.")
+                    else:
+                        st.error("Không gửi được yêu cầu tới ứng dụng Windows.")
 
     # 2. Visible & Removable Hyper Focus Blocklist Chips
     st.markdown('<h3 class="dw-section-heading">Danh sách chặn khi bật Hyper Focus</h3>', unsafe_allow_html=True)
