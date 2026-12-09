@@ -12,10 +12,13 @@ Safety Invariants:
 from __future__ import annotations
 
 import os
+import queue
 import sys
 import threading
+import traceback
 import webbrowser
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
@@ -110,23 +113,32 @@ def enable_windows_high_dpi() -> str:
     try:
         import ctypes
 
+        user32 = ctypes.windll.user32
+        user32.SetProcessDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+        user32.SetProcessDpiAwarenessContext.restype = ctypes.c_bool
         # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = (DPI_AWARENESS_CONTEXT)-4
-        if ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4)):
+        if user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4)):
             return "per_monitor_v2"
     except Exception:  # noqa: BLE001
         pass
     try:
         import ctypes
 
+        shcore = ctypes.windll.shcore
+        shcore.SetProcessDpiAwareness.argtypes = [ctypes.c_int]
+        shcore.SetProcessDpiAwareness.restype = ctypes.c_long
         # PROCESS_PER_MONITOR_DPI_AWARE = 2
-        if ctypes.windll.shcore.SetProcessDpiAwareness(2) == 0:
+        if shcore.SetProcessDpiAwareness(2) == 0:
             return "per_monitor_v1"
     except Exception:  # noqa: BLE001
         pass
     try:
         import ctypes
 
-        if ctypes.windll.user32.SetProcessDPIAware():
+        user32 = ctypes.windll.user32
+        user32.SetProcessDPIAware.argtypes = []
+        user32.SetProcessDPIAware.restype = ctypes.c_bool
+        if user32.SetProcessDPIAware():
             return "system_dpi_aware"
     except Exception:  # noqa: BLE001
         pass
@@ -141,6 +153,18 @@ def query_windows_screen_and_workarea() -> tuple[ScreenBounds, ScreenBounds, tup
             from ctypes import wintypes
 
             user32 = ctypes.windll.user32
+            user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+            user32.GetSystemMetrics.restype = ctypes.c_int
+            user32.SystemParametersInfoW.argtypes = [
+                wintypes.UINT,
+                wintypes.UINT,
+                ctypes.c_void_p,
+                wintypes.UINT,
+            ]
+            user32.SystemParametersInfoW.restype = wintypes.BOOL
+            user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+            user32.GetCursorPos.restype = wintypes.BOOL
+
             cx = int(user32.GetSystemMetrics(0) or 1920)  # SM_CXSCREEN
             cy = int(user32.GetSystemMetrics(1) or 1080)  # SM_CYSCREEN
             rect = wintypes.RECT(0, 0, cx, cy)
@@ -1371,17 +1395,36 @@ def verify_windows_shield_self_test() -> dict[str, Any]:
 # ==============================================================================
 
 
+def _append_diagnostic_log(config_dir: Path, message: str) -> None:
+    """Append a bounded runtime diagnostic line to `%APPDATA%\\LifeAnalytics\\agent.log`."""
+    try:
+        config_dir.mkdir(parents=True, exist_ok=True)
+        log_path = config_dir / "agent.log"
+        if log_path.exists() and log_path.stat().st_size > 262_144:
+            tail = log_path.read_text(encoding="utf-8", errors="ignore")[-65_536:]
+            log_path.write_text(tail, encoding="utf-8")
+        ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        with log_path.open("a", encoding="utf-8") as fh:
+            fh.write(f"[{ts}] {message.rstrip()}\n")
+    except Exception:  # noqa: BLE001
+        pass
+
+
 class Win32SystemTrayIcon:
     """
     Native Win32 `Shell_NotifyIconW` Notification Area controller running its own
-    hidden Win32 message pump thread on `sys.platform == "win32"`.
+    hidden Win32 message pump thread on `sys.platform == "win32"` with 64-bit-safe
+    `argtypes`/`restype`, `TaskbarCreated` auto-recovery, and native context menu.
     """
 
+    WM_NULL = 0x0000
     WM_USER = 0x0400
     WM_TRAYICON = WM_USER + 20
     WM_DESTROY = 0x0002
     WM_CLOSE = 0x0010
+    WM_COMMAND = 0x0111
     WM_LBUTTONUP = 0x0202
+    WM_LBUTTONDBLCLK = 0x0203
     WM_RBUTTONUP = 0x0205
     NIN_SELECT = WM_USER + 0
 
@@ -1393,20 +1436,34 @@ class Win32SystemTrayIcon:
     NIF_ICON = 0x00000002
     NIF_TIP = 0x00000004
 
+    CMD_OPEN_POPOVER = 1001
+    CMD_REQUEST_PERMISSIONS = 1002
+    CMD_OPEN_DASHBOARD = 1003
+    CMD_QUIT = 1004
+
     def __init__(
         self,
         icon_path: Path,
         tooltip: str,
         on_left_click: Callable[[], None],
         on_right_click: Callable[[], None] | None = None,
+        on_request_permissions: Callable[[], None] | None = None,
+        on_open_dashboard: Callable[[], None] | None = None,
+        on_quit: Callable[[], None] | None = None,
+        log_fn: Callable[[str], None] | None = None,
     ) -> None:
         self.icon_path = icon_path
         self.tooltip = tooltip[:127]
         self.on_left_click = on_left_click
         self.on_right_click = on_right_click or on_left_click
+        self.on_request_permissions = on_request_permissions
+        self.on_open_dashboard = on_open_dashboard
+        self.on_quit = on_quit
+        self._log = log_fn or (lambda _msg: None)
         self._hwnd: int = 0
         self._thread: threading.Thread | None = None
         self._ready = threading.Event()
+        self._nid_lock = threading.Lock()
         self._wndproc_ref: Any = None
         self._nid: Any = None
 
@@ -1415,7 +1472,7 @@ class Win32SystemTrayIcon:
             return False
         self._thread = threading.Thread(target=self._win32_loop, name="LifeAnalyticsWin32Tray", daemon=True)
         self._thread.start()
-        self._ready.wait(timeout=2.5)
+        self._ready.wait(timeout=3.0)
         return self._hwnd != 0
 
     def update_tooltip(self, text: str) -> None:
@@ -1425,8 +1482,11 @@ class Win32SystemTrayIcon:
         try:
             import ctypes
 
-            self._nid.szTip = self.tooltip
-            ctypes.windll.shell32.Shell_NotifyIconW(self.NIM_MODIFY, ctypes.byref(self._nid))
+            with self._nid_lock:
+                if self._nid is None or not self._hwnd:
+                    return
+                self._nid.szTip = self.tooltip
+                ctypes.windll.shell32.Shell_NotifyIconW(self.NIM_MODIFY, ctypes.byref(self._nid))
         except Exception:  # noqa: BLE001
             pass
 
@@ -1436,9 +1496,10 @@ class Win32SystemTrayIcon:
         try:
             import ctypes
 
-            if self._nid is not None:
-                ctypes.windll.shell32.Shell_NotifyIconW(self.NIM_DELETE, ctypes.byref(self._nid))
-            ctypes.windll.user32.PostMessageW(self._hwnd, self.WM_CLOSE, 0, 0)
+            with self._nid_lock:
+                if self._nid is not None:
+                    ctypes.windll.shell32.Shell_NotifyIconW(self.NIM_DELETE, ctypes.byref(self._nid))
+            ctypes.windll.user32.PostMessageW(ctypes.c_void_p(self._hwnd), self.WM_CLOSE, 0, 0)
         except Exception:  # noqa: BLE001
             pass
         self._hwnd = 0
@@ -1447,134 +1508,264 @@ class Win32SystemTrayIcon:
         import ctypes
         from ctypes import wintypes
 
-        user32 = ctypes.windll.user32
-        shell32 = ctypes.windll.shell32
-        kernel32 = ctypes.windll.kernel32
+        try:
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 
-        LRESULT = ctypes.c_ssize_t
-        WNDPROCTYPE = ctypes.WINFUNCTYPE(
-            LRESULT,
-            wintypes.HWND,
-            wintypes.UINT,
-            wintypes.WPARAM,
-            wintypes.LPARAM,
-        )
-
-        user32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
-        user32.DefWindowProcW.restype = LRESULT
-
-        class WNDCLASSEXW(ctypes.Structure):
-            _fields_ = [
-                ("cbSize", wintypes.UINT),
-                ("style", wintypes.UINT),
-                ("lpfnWndProc", WNDPROCTYPE),
-                ("cbClsExtra", ctypes.c_int),
-                ("cbWndExtra", ctypes.c_int),
-                ("hInstance", wintypes.HINSTANCE),
-                ("hIcon", wintypes.HICON),
-                ("hCursor", wintypes.HANDLE),
-                ("hbrBackground", wintypes.HBRUSH),
-                ("lpszMenuName", wintypes.LPCWSTR),
-                ("lpszClassName", wintypes.LPCWSTR),
-                ("hIconSm", wintypes.HICON),
-            ]
-
-        class NOTIFYICONDATAW(ctypes.Structure):
-            _fields_ = [
-                ("cbSize", wintypes.DWORD),
-                ("hWnd", wintypes.HWND),
-                ("uID", wintypes.UINT),
-                ("uFlags", wintypes.UINT),
-                ("uCallbackMessage", wintypes.UINT),
-                ("hIcon", wintypes.HICON),
-                ("szTip", wintypes.WCHAR * 128),
-                ("dwState", wintypes.DWORD),
-                ("dwStateMask", wintypes.DWORD),
-                ("szInfo", wintypes.WCHAR * 256),
-                ("uTimeoutOrVersion", wintypes.UINT),
-                ("szInfoTitle", wintypes.WCHAR * 64),
-                ("dwInfoFlags", wintypes.DWORD),
-            ]
-
-        def _wnd_proc(hwnd: int, msg: int, wparam: int, lparam: int) -> int:
-            if msg == self.WM_TRAYICON:
-                event = lparam & 0xFFFF
-                if event in (self.WM_LBUTTONUP, self.NIN_SELECT):
-                    self.on_left_click()
-                elif event == self.WM_RBUTTONUP:
-                    self.on_right_click()
-                return 0
-            if msg == self.WM_CLOSE:
-                user32.DestroyWindow(hwnd)
-                return 0
-            if msg == self.WM_DESTROY:
-                user32.PostQuitMessage(0)
-                return 0
-            return int(user32.DefWindowProcW(hwnd, msg, wparam, lparam))
-
-        self._wndproc_ref = WNDPROCTYPE(_wnd_proc)
-        hinst = kernel32.GetModuleHandleW(None)
-        class_name = f"LifeAnalyticsTrayWnd_{os.getpid()}"
-
-        wc = WNDCLASSEXW()
-        wc.cbSize = ctypes.sizeof(WNDCLASSEXW)
-        wc.lpfnWndProc = self._wndproc_ref
-        wc.hInstance = hinst
-        wc.lpszClassName = class_name
-        user32.RegisterClassExW(ctypes.byref(wc))
-
-        hwnd = user32.CreateWindowExW(
-            0,
-            class_name,
-            "LifeAnalyticsTrayHost",
-            0,
-            0,
-            0,
-            0,
-            0,
-            None,
-            None,
-            hinst,
-            None,
-        )
-        self._hwnd = int(hwnd or 0)
-        if not self._hwnd:
-            self._ready.set()
-            return
-
-        hicon = None
-        if self.icon_path.exists():
-            IMAGE_ICON = 1
-            LR_LOADFROMFILE = 0x0010
-            LR_DEFAULTSIZE = 0x0040
-            hicon = user32.LoadImageW(
-                None,
-                str(self.icon_path),
-                IMAGE_ICON,
-                0,
-                0,
-                LR_LOADFROMFILE | LR_DEFAULTSIZE,
+            LRESULT = ctypes.c_ssize_t
+            WNDPROCTYPE = ctypes.WINFUNCTYPE(
+                LRESULT,
+                wintypes.HWND,
+                wintypes.UINT,
+                wintypes.WPARAM,
+                wintypes.LPARAM,
             )
-        if not hicon:
-            IDI_APPLICATION = 32512
-            hicon = user32.LoadIconW(None, ctypes.c_void_p(IDI_APPLICATION))
 
-        nid = NOTIFYICONDATAW()
-        nid.cbSize = ctypes.sizeof(NOTIFYICONDATAW)
-        nid.hWnd = hwnd
-        nid.uID = 1
-        nid.uFlags = self.NIF_MESSAGE | self.NIF_ICON | self.NIF_TIP
-        nid.uCallbackMessage = self.WM_TRAYICON
-        nid.hIcon = hicon
-        nid.szTip = self.tooltip
-        self._nid = nid
-        shell32.Shell_NotifyIconW(self.NIM_ADD, ctypes.byref(nid))
-        self._ready.set()
+            class WNDCLASSEXW(ctypes.Structure):
+                _fields_ = [
+                    ("cbSize", wintypes.UINT),
+                    ("style", wintypes.UINT),
+                    ("lpfnWndProc", WNDPROCTYPE),
+                    ("cbClsExtra", ctypes.c_int),
+                    ("cbWndExtra", ctypes.c_int),
+                    ("hInstance", wintypes.HINSTANCE),
+                    ("hIcon", wintypes.HICON),
+                    ("hCursor", wintypes.HANDLE),
+                    ("hbrBackground", wintypes.HBRUSH),
+                    ("lpszMenuName", wintypes.LPCWSTR),
+                    ("lpszClassName", wintypes.LPCWSTR),
+                    ("hIconSm", wintypes.HICON),
+                ]
 
-        msg = wintypes.MSG()
-        while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
-            user32.TranslateMessage(ctypes.byref(msg))
-            user32.DispatchMessageW(ctypes.byref(msg))
+            class NOTIFYICONDATAW(ctypes.Structure):
+                _fields_ = [
+                    ("cbSize", wintypes.DWORD),
+                    ("hWnd", wintypes.HWND),
+                    ("uID", wintypes.UINT),
+                    ("uFlags", wintypes.UINT),
+                    ("uCallbackMessage", wintypes.UINT),
+                    ("hIcon", wintypes.HICON),
+                    ("szTip", wintypes.WCHAR * 128),
+                    ("dwState", wintypes.DWORD),
+                    ("dwStateMask", wintypes.DWORD),
+                    ("szInfo", wintypes.WCHAR * 256),
+                    ("uTimeoutOrVersion", wintypes.UINT),
+                    ("szInfoTitle", wintypes.WCHAR * 64),
+                    ("dwInfoFlags", wintypes.DWORD),
+                ]
+
+            kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+            kernel32.GetModuleHandleW.restype = wintypes.HMODULE
+
+            user32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+            user32.DefWindowProcW.restype = LRESULT
+            user32.RegisterClassExW.argtypes = [ctypes.POINTER(WNDCLASSEXW)]
+            user32.RegisterClassExW.restype = wintypes.ATOM
+            user32.CreateWindowExW.argtypes = [
+                wintypes.DWORD,
+                wintypes.LPCWSTR,
+                wintypes.LPCWSTR,
+                wintypes.DWORD,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                wintypes.HWND,
+                wintypes.HMENU,
+                wintypes.HINSTANCE,
+                ctypes.c_void_p,
+            ]
+            user32.CreateWindowExW.restype = wintypes.HWND
+            user32.DestroyWindow.argtypes = [wintypes.HWND]
+            user32.DestroyWindow.restype = wintypes.BOOL
+            user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+            user32.PostMessageW.restype = wintypes.BOOL
+            user32.PostQuitMessage.argtypes = [ctypes.c_int]
+            user32.PostQuitMessage.restype = None
+            user32.GetMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT]
+            user32.GetMessageW.restype = wintypes.BOOL
+            user32.TranslateMessage.argtypes = [ctypes.POINTER(wintypes.MSG)]
+            user32.TranslateMessage.restype = wintypes.BOOL
+            user32.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
+            user32.DispatchMessageW.restype = LRESULT
+            user32.LoadImageW.argtypes = [
+                wintypes.HINSTANCE,
+                wintypes.LPCWSTR,
+                wintypes.UINT,
+                ctypes.c_int,
+                ctypes.c_int,
+                wintypes.UINT,
+            ]
+            user32.LoadImageW.restype = wintypes.HANDLE
+            user32.LoadIconW.argtypes = [wintypes.HINSTANCE, ctypes.c_void_p]
+            user32.LoadIconW.restype = wintypes.HICON
+            user32.RegisterWindowMessageW.argtypes = [wintypes.LPCWSTR]
+            user32.RegisterWindowMessageW.restype = wintypes.UINT
+            user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+            user32.SetForegroundWindow.restype = wintypes.BOOL
+            user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+            user32.GetCursorPos.restype = wintypes.BOOL
+            user32.CreatePopupMenu.argtypes = []
+            user32.CreatePopupMenu.restype = wintypes.HMENU
+            user32.AppendMenuW.argtypes = [wintypes.HMENU, wintypes.UINT, ctypes.c_size_t, wintypes.LPCWSTR]
+            user32.AppendMenuW.restype = wintypes.BOOL
+            user32.TrackPopupMenu.argtypes = [
+                wintypes.HMENU,
+                wintypes.UINT,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                wintypes.HWND,
+                ctypes.c_void_p,
+            ]
+            user32.TrackPopupMenu.restype = wintypes.BOOL
+            user32.DestroyMenu.argtypes = [wintypes.HMENU]
+            user32.DestroyMenu.restype = wintypes.BOOL
+
+            shell32.Shell_NotifyIconW.argtypes = [wintypes.DWORD, ctypes.POINTER(NOTIFYICONDATAW)]
+            shell32.Shell_NotifyIconW.restype = wintypes.BOOL
+            ctypes.windll.shell32.Shell_NotifyIconW.argtypes = [wintypes.DWORD, ctypes.c_void_p]
+            ctypes.windll.shell32.Shell_NotifyIconW.restype = wintypes.BOOL
+            ctypes.windll.user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+            ctypes.windll.user32.PostMessageW.restype = wintypes.BOOL
+
+            wm_taskbar_created = int(user32.RegisterWindowMessageW("TaskbarCreated") or 0)
+
+            def _show_context_menu(hwnd: int) -> None:
+                MF_STRING = 0x0000
+                MF_SEPARATOR = 0x0800
+                TPM_RIGHTBUTTON = 0x0002
+                TPM_RETURNCMD = 0x0100
+                hmenu = user32.CreatePopupMenu()
+                if not hmenu:
+                    self.on_right_click()
+                    return
+                try:
+                    user32.AppendMenuW(hmenu, MF_STRING, self.CMD_OPEN_POPOVER, "Mở bảng điều khiển nhanh LifeAnalytics")
+                    user32.AppendMenuW(hmenu, MF_STRING, self.CMD_REQUEST_PERMISSIONS, "Cấp quyền / Kiểm tra quyền Windows")
+                    user32.AppendMenuW(hmenu, MF_STRING, self.CMD_OPEN_DASHBOARD, "Mở Dashboard Web")
+                    user32.AppendMenuW(hmenu, MF_SEPARATOR, 0, None)
+                    user32.AppendMenuW(hmenu, MF_STRING, self.CMD_QUIT, "Thoát LifeAnalytics")
+                    pt = wintypes.POINT(0, 0)
+                    user32.GetCursorPos(ctypes.byref(pt))
+                    user32.SetForegroundWindow(hwnd)
+                    cmd = int(
+                        user32.TrackPopupMenu(
+                            hmenu,
+                            TPM_RIGHTBUTTON | TPM_RETURNCMD,
+                            int(pt.x),
+                            int(pt.y),
+                            0,
+                            hwnd,
+                            None,
+                        )
+                        or 0
+                    )
+                    user32.PostMessageW(hwnd, self.WM_NULL, 0, 0)
+                    if cmd == self.CMD_OPEN_POPOVER:
+                        self.on_right_click()
+                    elif cmd == self.CMD_REQUEST_PERMISSIONS and self.on_request_permissions is not None:
+                        self.on_request_permissions()
+                    elif cmd == self.CMD_OPEN_DASHBOARD and self.on_open_dashboard is not None:
+                        self.on_open_dashboard()
+                    elif cmd == self.CMD_QUIT and self.on_quit is not None:
+                        self.on_quit()
+                finally:
+                    user32.DestroyMenu(hmenu)
+
+            def _wnd_proc(hwnd: int, msg: int, wparam: int, lparam: int) -> int:
+                if wm_taskbar_created and msg == wm_taskbar_created and self._nid is not None:
+                    with self._nid_lock:
+                        shell32.Shell_NotifyIconW(self.NIM_ADD, ctypes.byref(self._nid))
+                    return 0
+                if msg == self.WM_TRAYICON:
+                    event = lparam & 0xFFFF
+                    if event in (self.WM_LBUTTONUP, self.NIN_SELECT):
+                        self.on_left_click()
+                    elif event == self.WM_LBUTTONDBLCLK:
+                        self.on_right_click()
+                    elif event == self.WM_RBUTTONUP:
+                        _show_context_menu(hwnd)
+                    return 0
+                if msg == self.WM_CLOSE:
+                    user32.DestroyWindow(hwnd)
+                    return 0
+                if msg == self.WM_DESTROY:
+                    user32.PostQuitMessage(0)
+                    return 0
+                return int(user32.DefWindowProcW(hwnd, msg, wparam, lparam))
+
+            self._wndproc_ref = WNDPROCTYPE(_wnd_proc)
+            hinst = kernel32.GetModuleHandleW(None)
+            class_name = f"LifeAnalyticsTrayWnd_{os.getpid()}"
+
+            wc = WNDCLASSEXW()
+            wc.cbSize = ctypes.sizeof(WNDCLASSEXW)
+            wc.lpfnWndProc = self._wndproc_ref
+            wc.hInstance = hinst
+            wc.lpszClassName = class_name
+            user32.RegisterClassExW(ctypes.byref(wc))
+
+            hwnd = user32.CreateWindowExW(
+                0,
+                class_name,
+                "LifeAnalyticsTrayHost",
+                0,
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                hinst,
+                None,
+            )
+            self._hwnd = int(hwnd or 0)
+            if not self._hwnd:
+                self._log(f"CreateWindowExW failed: err={ctypes.get_last_error()}")
+                self._ready.set()
+                return
+
+            hicon = None
+            if self.icon_path.exists():
+                IMAGE_ICON = 1
+                LR_LOADFROMFILE = 0x0010
+                LR_DEFAULTSIZE = 0x0040
+                hicon = user32.LoadImageW(
+                    None,
+                    str(self.icon_path),
+                    IMAGE_ICON,
+                    0,
+                    0,
+                    LR_LOADFROMFILE | LR_DEFAULTSIZE,
+                )
+            if not hicon:
+                IDI_APPLICATION = 32512
+                hicon = user32.LoadIconW(None, ctypes.c_void_p(IDI_APPLICATION))
+
+            nid = NOTIFYICONDATAW()
+            nid.cbSize = ctypes.sizeof(NOTIFYICONDATAW)
+            nid.hWnd = hwnd
+            nid.uID = 1
+            nid.uFlags = self.NIF_MESSAGE | self.NIF_ICON | self.NIF_TIP
+            nid.uCallbackMessage = self.WM_TRAYICON
+            nid.hIcon = hicon
+            nid.szTip = self.tooltip
+            with self._nid_lock:
+                self._nid = nid
+                ok_add = bool(shell32.Shell_NotifyIconW(self.NIM_ADD, ctypes.byref(nid)))
+            if not ok_add:
+                self._log(f"Shell_NotifyIconW NIM_ADD failed: err={ctypes.get_last_error()}")
+            self._ready.set()
+
+            msg = wintypes.MSG()
+            while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                user32.TranslateMessage(ctypes.byref(msg))
+                user32.DispatchMessageW(ctypes.byref(msg))
+        except Exception:  # noqa: BLE001
+            self._log(f"Win32 tray loop error: {traceback.format_exc()}")
+            self._ready.set()
 
 
 class WindowsTrayApplication:
@@ -1597,6 +1788,42 @@ class WindowsTrayApplication:
         self.ipc_server: SingleInstanceDeepLinkServer | None = None
         self._popover_visible = False
         self._show_manual_token = False
+        self._ui_queue: queue.SimpleQueue[Callable[[], None]] = queue.SimpleQueue()
+        self._hb_lock = threading.Lock()
+        self._guard_lock = threading.Lock()
+        self._stopping = False
+
+    def _log(self, msg: str) -> None:
+        _append_diagnostic_log(self.vm.config.config_dir, msg)
+
+    def _post_to_ui(self, fn: Callable[[], None]) -> None:
+        """Thread-safe marshal from worker / Win32 threads onto the Tkinter main thread."""
+        if not self._stopping:
+            self._ui_queue.put(fn)
+
+    def _drain_ui_queue(self) -> None:
+        if self._stopping or self.root is None:
+            return
+        for _ in range(40):
+            try:
+                cb = self._ui_queue.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                cb()
+            except Exception:  # noqa: BLE001
+                self._log(f"UI callback error: {traceback.format_exc()}")
+        if not self._stopping:
+            self.root.after(60, self._drain_ui_queue)
+
+    def _run_bg(self, label: str, fn: Callable[[], Any]) -> None:
+        def _target() -> None:
+            try:
+                fn()
+            except Exception:  # noqa: BLE001
+                self._log(f"Background task [{label}] error: {traceback.format_exc()}")
+
+        threading.Thread(target=_target, name=f"LifeAnalytics-{label}", daemon=True).start()
 
     def _resolve_icon_path(self) -> Path:
         base_dir = Path(__file__).resolve().parent
@@ -1617,40 +1844,52 @@ class WindowsTrayApplication:
         self.root = tk.Tk()
         self.root.withdraw()
         self.root.title("LifeAnalytics")
+        self.root.protocol("WM_DELETE_WINDOW", self.hide_popover)
 
         self.ipc_server = SingleInstanceDeepLinkServer(
-            on_deep_link=lambda url: self.root.after(0, lambda: self._on_ipc_deep_link(url)),
+            on_deep_link=lambda url: self._post_to_ui(lambda u=url: self._on_ipc_deep_link(u)),
             config_dir=self.vm.config.config_dir,
-            on_activate=lambda: self.root.after(0, self.show_popover),
+            on_activate=lambda: self._post_to_ui(self.show_popover),
         )
         if not self.ipc_server.start():
             return 0
 
         self.vm.on_status_update = lambda tip: self.tray_icon.update_tooltip(tip) if self.tray_icon else None
-        self.vm.on_ui_refresh = lambda: self.root.after(0, self._refresh_open_windows)
-        self.vm.on_present_shield = lambda target, exe, hwnd: self.root.after(
-            0,
-            lambda: self.present_shield(target),
+        self.vm.on_ui_refresh = lambda: self._post_to_ui(self._refresh_open_windows)
+        self.vm.on_present_shield = lambda target, exe, hwnd: self._post_to_ui(
+            lambda t=target: self.present_shield(t),
         )
-        self.vm.on_dismiss_shield = lambda: self.root.after(0, self.dismiss_shield)
+        self.vm.on_dismiss_shield = lambda: self._post_to_ui(self.dismiss_shield)
 
         self.tray_icon = Win32SystemTrayIcon(
             icon_path=self._resolve_icon_path(),
             tooltip=self.vm.tray_tooltip_text(),
-            on_left_click=lambda: self.root.after(0, self.toggle_popover),
-            on_right_click=lambda: self.root.after(0, self.show_popover),
+            on_left_click=lambda: self._post_to_ui(self.toggle_popover),
+            on_right_click=lambda: self._post_to_ui(self.show_popover),
+            on_request_permissions=lambda: self._run_bg("request_permissions", self.vm.request_permissions_now),
+            on_open_dashboard=lambda: webbrowser.open(self.vm.dashboard_url),
+            on_quit=lambda: self._post_to_ui(self._quit_app),
+            log_fn=self._log,
         )
-        self.tray_icon.start()
+        tray_ok = self.tray_icon.start()
+        self._log(f"WindowsTrayApplication started (tray_ok={tray_ok}, authenticated={self.vm.is_authenticated})")
 
+        self.root.after(60, self._drain_ui_queue)
         self._schedule_timers()
         if not self.vm.is_authenticated:
             self.root.after(350, self._auto_prompt_initial_pairing)
         else:
-            self.root.after(100, lambda: self.vm.tick_heartbeat(force_cloud=True))
+            self.root.after(
+                100,
+                lambda: self._run_bg("initial_heartbeat", lambda: self.vm.tick_heartbeat(force_cloud=True)),
+            )
 
         try:
             self.root.mainloop()
+        except Exception:  # noqa: BLE001
+            self._log(f"Tk mainloop exception: {traceback.format_exc()}")
         finally:
+            self._stopping = True
             if self.tray_icon is not None:
                 self.tray_icon.stop()
             if self.ipc_server is not None:
@@ -1660,22 +1899,48 @@ class WindowsTrayApplication:
     def _auto_prompt_initial_pairing(self) -> None:
         if not self.vm.is_authenticated:
             self.show_popover()
-            self.vm.begin_google_browser_pairing(open_browser=True)
+            self._run_bg("initial_pair", lambda: self.vm.begin_google_browser_pairing(open_browser=True))
 
     def _on_ipc_deep_link(self, raw_url: str) -> None:
-        self.vm.handle_deep_link_url(raw_url)
+        self._run_bg("ipc_deep_link", lambda: self.vm.handle_deep_link_url(raw_url))
         self.show_popover()
 
     def _schedule_timers(self) -> None:
         def _telemetry_loop() -> None:
-            threading.Thread(target=self.vm.tick_heartbeat, daemon=True).start()
-            if self.vm.is_pairing_in_progress:
-                threading.Thread(target=self.vm.poll_pair_session_once, daemon=True).start()
-            self.root.after(int(self.vm.local_telemetry_interval_sec * 1000), _telemetry_loop)
+            if self._stopping:
+                return
+            if self._hb_lock.acquire(blocking=False):
+                def _hb_worker() -> None:
+                    try:
+                        self.vm.tick_heartbeat()
+                        if self.vm.is_pairing_in_progress:
+                            self.vm.poll_pair_session_once()
+                    except Exception:  # noqa: BLE001
+                        self._log(f"Heartbeat worker error: {traceback.format_exc()}")
+                    finally:
+                        self._hb_lock.release()
+
+                threading.Thread(target=_hb_worker, name="LifeAnalyticsHeartbeat", daemon=True).start()
+            elif self.vm.is_pairing_in_progress:
+                self._run_bg("pair_poll", self.vm.poll_pair_session_once)
+            if not self._stopping and self.root is not None:
+                self.root.after(int(self.vm.local_telemetry_interval_sec * 1000), _telemetry_loop)
 
         def _guard_loop() -> None:
-            threading.Thread(target=self.vm.tick_fast_hyperfocus_guard, daemon=True).start()
-            self.root.after(int(self.vm.hyperfocus_guard_interval_sec * 1000), _guard_loop)
+            if self._stopping:
+                return
+            if self._guard_lock.acquire(blocking=False):
+                def _guard_worker() -> None:
+                    try:
+                        self.vm.tick_fast_hyperfocus_guard()
+                    except Exception:  # noqa: BLE001
+                        self._log(f"Guard worker error: {traceback.format_exc()}")
+                    finally:
+                        self._guard_lock.release()
+
+                threading.Thread(target=_guard_worker, name="LifeAnalyticsGuard", daemon=True).start()
+            if not self._stopping and self.root is not None:
+                self.root.after(int(self.vm.hyperfocus_guard_interval_sec * 1000), _guard_loop)
 
         self.root.after(1500, _telemetry_loop)
         self.root.after(600, _guard_loop)
@@ -1751,6 +2016,19 @@ class WindowsTrayApplication:
             bg=DaylightPorcelainTheme.SURFACE,
         ).pack(side="left")
 
+        tk.Button(
+            mast,
+            text="─",
+            font=("Segoe UI", 9, "bold"),
+            fg=DaylightPorcelainTheme.MUTED,
+            bg=DaylightPorcelainTheme.GLACIER,
+            relief="flat",
+            padx=6,
+            pady=2,
+            cursor="hand2",
+            command=self.hide_popover,
+        ).pack(side="right", padx=(6, 0))
+
         status_txt = (
             ("Đang chờ Google" if self.vm.is_pairing_in_progress else "Chưa đăng nhập")
             if not self.vm.is_authenticated
@@ -1800,7 +2078,7 @@ class WindowsTrayApplication:
                 relief="flat",
                 pady=8,
                 cursor="hand2",
-                command=lambda: self.vm.begin_google_browser_pairing(open_browser=True),
+                command=lambda: self._run_bg("google_pair", lambda: self.vm.begin_google_browser_pairing(open_browser=True)),
             ).pack(fill="x")
 
             if self.vm.active_pair_code:
@@ -1822,7 +2100,7 @@ class WindowsTrayApplication:
                     val = tok_entry.get().strip()
                     if val:
                         self.vm.config.update(device_token=val, api_key=val)
-                        self.vm.complete_pairing()
+                        self._run_bg("complete_pairing", self.vm.complete_pairing)
 
                 tk.Button(
                     auth_box,
@@ -2004,17 +2282,58 @@ class WindowsTrayApplication:
                 relief="flat",
                 pady=7,
                 cursor="hand2",
-                command=lambda: threading.Thread(target=self.vm.toggle_focus_time, daemon=True).start(),
+                command=lambda: self._run_bg("toggle_focus", self.vm.toggle_focus_time),
             ).pack(fill="x")
+
+        tk.Frame(outer, bg=DaylightPorcelainTheme.LINE, height=1).pack(fill="x")
+
+        # 4b. Windows Permissions & Telemetry Diagnostics Strip (always accessible)
+        perm_bar = tk.Frame(outer, bg=DaylightPorcelainTheme.SURFACE, padx=16, pady=9)
+        perm_bar.pack(fill="x")
+        perm_badges = tk.Frame(perm_bar, bg=DaylightPorcelainTheme.SURFACE)
+        perm_badges.pack(fill="x")
+        tk.Label(
+            perm_badges,
+            text="Cửa sổ Win32: Đã bật",
+            font=("Segoe UI", 8, "bold"),
+            fg=DaylightPorcelainTheme.MINT,
+            bg=DaylightPorcelainTheme.MINT_SOFT,
+            padx=7,
+            pady=2,
+        ).pack(side="left")
+        uia_ok = self.vm.automation_granted or self.vm.uia_available
+        tk.Label(
+            perm_badges,
+            text="Tab UIA (24 trình duyệt): Đã bật" if uia_ok else "Tab UIA: Cần kiểm tra",
+            font=("Segoe UI", 8, "bold"),
+            fg=DaylightPorcelainTheme.MINT if uia_ok else DaylightPorcelainTheme.AMBER,
+            bg=DaylightPorcelainTheme.MINT_SOFT if uia_ok else DaylightPorcelainTheme.AMBER_SOFT,
+            padx=7,
+            pady=2,
+        ).pack(side="left", padx=(6, 0))
+        tk.Button(
+            perm_bar,
+            text="Cấp quyền / Mở Cài đặt Windows",
+            font=("Segoe UI", 8, "bold"),
+            fg=DaylightPorcelainTheme.COBALT,
+            bg=DaylightPorcelainTheme.COBALT_SOFT,
+            activebackground="#DCE7FE",
+            relief="flat",
+            pady=5,
+            cursor="hand2",
+            command=lambda: self._run_bg("request_permissions", self.vm.request_permissions_now),
+        ).pack(fill="x", pady=(6, 0))
 
         tk.Frame(outer, bg=DaylightPorcelainTheme.LINE, height=1).pack(fill="x")
 
         # 5. Footer
         foot = tk.Frame(outer, bg=DaylightPorcelainTheme.WELL, padx=16, pady=8)
         foot.pack(fill="x")
+        btn_row = tk.Frame(foot, bg=DaylightPorcelainTheme.WELL)
+        btn_row.pack(fill="x")
         if self.vm.is_authenticated:
             tk.Button(
-                foot,
+                btn_row,
                 text="Tiếp tục ghi" if self.vm.is_paused else "Tạm dừng 15p",
                 font=("Segoe UI", 8),
                 fg=DaylightPorcelainTheme.MUTED,
@@ -2023,7 +2342,7 @@ class WindowsTrayApplication:
                 command=self.vm.toggle_pause_15_min,
             ).pack(side="left")
             tk.Button(
-                foot,
+                btn_row,
                 text="Đăng xuất",
                 font=("Segoe UI", 8),
                 fg=DaylightPorcelainTheme.MUTED,
@@ -2032,7 +2351,7 @@ class WindowsTrayApplication:
                 command=self.vm.sign_out_and_reset_account,
             ).pack(side="left", padx=8)
         tk.Button(
-            foot,
+            btn_row,
             text="Bảng điều khiển",
             font=("Segoe UI", 8, "bold"),
             fg=DaylightPorcelainTheme.COBALT,
@@ -2041,7 +2360,7 @@ class WindowsTrayApplication:
             command=lambda: webbrowser.open(self.vm.dashboard_url),
         ).pack(side="left")
         tk.Button(
-            foot,
+            btn_row,
             text="Thoát",
             font=("Segoe UI", 8),
             fg=DaylightPorcelainTheme.MUTED,
@@ -2049,6 +2368,14 @@ class WindowsTrayApplication:
             relief="flat",
             command=self._quit_app,
         ).pack(side="right")
+        tk.Label(
+            foot,
+            text="Đang chạy nền ở khay hệ thống (góc dưới bên phải)",
+            font=("Segoe UI", 7),
+            fg=DaylightPorcelainTheme.MUTED,
+            bg=DaylightPorcelainTheme.WELL,
+            anchor="w",
+        ).pack(fill="x", pady=(4, 0))
 
     def _toggle_manual_token(self) -> None:
         self._show_manual_token = not self._show_manual_token
@@ -2077,7 +2404,7 @@ class WindowsTrayApplication:
             child.destroy()
 
         on_return = lambda: self.vm.dismiss_shield_and_return_to_work()  # noqa: E731
-        on_stop = lambda: self.vm.stop_focus_time_now()  # noqa: E731
+        on_stop = lambda: self._run_bg("stop_focus", self.vm.stop_focus_time_now)  # noqa: E731
 
         self.shield_win.bind("<Escape>", lambda _e: on_return())
 
@@ -2217,6 +2544,7 @@ class WindowsTrayApplication:
                 pass
 
     def _quit_app(self) -> None:
+        self._stopping = True
         if self.tray_icon is not None:
             self.tray_icon.stop()
         if self.ipc_server is not None:

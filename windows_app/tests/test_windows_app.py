@@ -724,6 +724,19 @@ def test_powershell_scripts_and_non_locking_safety_invariants() -> None:
         for forbidden in forbidden_calls:
             assert forbidden not in src, f"Forbidden locking/killing API {forbidden} found in {py_file.name}"
 
+    # Verify thread-safe UI queue marshaling & Windows permission action exist in live Tray UI
+    tray_src = (WINDOWS_APP_DIR / "tray_and_ui.py").read_text(encoding="utf-8")
+    assert "_ui_queue" in tray_src
+    assert "_drain_ui_queue" in tray_src
+    assert "TaskbarCreated" in tray_src
+    assert "Cấp quyền / Mở Cài đặt Windows" in tray_src
+    assert "request_permissions_now" in tray_src
+
+    # Verify IUIAutomation::get_ControlViewWalker uses vtable slot 14 (never 2-arg CreateTreeWalker slot 13)
+    win32_src = (REPO_ROOT / "desktop_agent" / "win32_telemetry.py").read_text(encoding="utf-8")
+    assert "get_ControlViewWalker" in win32_src
+    assert "_com_vtable_fn(\n                    p_uia,\n                    14," in win32_src
+
     # Codebase directory invariants
     assert not (REPO_ROOT / "clients").exists()
     assert not (REPO_ROOT / "browser_extension").exists()

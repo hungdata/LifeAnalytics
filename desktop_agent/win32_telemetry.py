@@ -1215,14 +1215,13 @@ if sys.platform == "win32":
 
         def is_workstation_locked(self) -> bool:
             u32 = _dlls().user32
-            hdesk = u32.OpenInputDesktop(0, False, DESKTOP_READOBJECTS | DESKTOP_SWITCHDESKTOP)
+            hdesk = u32.OpenInputDesktop(0, False, DESKTOP_READOBJECTS)
             if not hdesk:
                 err = ctypes.get_last_error()
-                # If foreground window exists in an interactive session, OpenInputDesktop failing
-                # indicates secure Winlogon / locked desktop. In headless CI (GetForegroundWindow == 0),
-                # only treat ERROR_ACCESS_DENIED (5) as an active lock screen.
                 fg = u32.GetForegroundWindow()
-                return bool(err == 5) or bool(fg)
+                # When locked via Win+L, OpenInputDesktop fails with ERROR_ACCESS_DENIED (5).
+                # In headless CI with no interactive desktop (fg == 0), only treat err == 5 if fg != 0.
+                return bool(err == 5 and fg)
             try:
                 buf = ctypes.create_unicode_buffer(128)
                 needed = wintypes.DWORD(0)
@@ -1362,6 +1361,7 @@ if sys.platform == "win32":
             p_uia = ctypes.c_void_p()
             p_root = ctypes.c_void_p()
             p_walker = ctypes.c_void_p()
+            bfs: deque[tuple[ctypes.c_void_p, int, bool]] = deque()
             try:
                 hr = dll.ole32.CoCreateInstance(
                     ctypes.byref(CLSID_CUIAutomation),
@@ -1383,9 +1383,10 @@ if sys.platform == "win32":
                 if elem_from_hwnd(p_uia, hwnd, ctypes.byref(p_root)) < 0 or not p_root.value:
                     return "", True, False
 
+                # IUIAutomation::get_ControlViewWalker is at vtable index 14 (13 is CreateTreeWalker with 2 args!)
                 get_walker = _com_vtable_fn(
                     p_uia,
-                    13,
+                    14,
                     ctypes.c_long,
                     ctypes.POINTER(ctypes.c_void_p),
                 )
@@ -1408,7 +1409,7 @@ if sys.platform == "win32":
                 )
 
                 # BFS queue over browser toolbar chrome: (element_ptr, depth, owns_ref)
-                bfs: deque[tuple[ctypes.c_void_p, int, bool]] = deque([(p_root, 0, False)])
+                bfs.append((p_root, 0, False))
                 visited = 0
                 fallback_url_val = ""
 
@@ -1545,15 +1546,14 @@ if sys.platform == "win32":
                         if should_release:
                             _com_release(cur_elem)
 
+                return fallback_url_val, True, False
+            except (OSError, ValueError, ctypes.ArgumentError):
+                return "", False, False
+            finally:
                 while bfs:
                     rem_elem, _, rem_rel = bfs.popleft()
                     if rem_rel:
                         _com_release(rem_elem)
-
-                return fallback_url_val, True, False
-            except OSError:
-                return "", False, False
-            finally:
                 _com_release(p_walker)
                 _com_release(p_root)
                 _com_release(p_uia)

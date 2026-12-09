@@ -1532,7 +1532,7 @@ def detect_desktop_os_platform(
         return "macos"
     if sys.platform == "win32":
         return "windows"
-    return "macos"
+    return detect_client_os()
 
 
 def build_desktop_permission_summary(
@@ -2097,10 +2097,13 @@ def render_today_tab(
                     st.toast("Đã hết lượt AI miễn phí hôm nay — đang dùng gợi ý thống kê.")
                 st.rerun()
 
-        # Only show OS permission banner when user action is actually needed!
+        # Show OS permission banner whenever attention is needed or Windows UIA is not yet verified
         perm_ui = build_desktop_permission_summary(cur, perms)
-        if perm_ui["needs_attention"]:
-            with st.expander(perm_ui["expander_title"], expanded=True):
+        show_perm_banner = bool(perm_ui["needs_attention"]) or (
+            perm_ui["os_platform"] == "windows" and perms.get("uia_available") is not True
+        )
+        if show_perm_banner:
+            with st.expander(perm_ui["expander_title"], expanded=bool(perm_ui["needs_attention"])):
                 p_col1, p_col2 = st.columns([1.85, 1.15])
                 with p_col1:
                     st.markdown(perm_ui["bullets_markdown"])
@@ -2572,9 +2575,33 @@ def render_devices_and_rules_tab(
             except requests.RequestException:
                 pass
 
+    status = fetch_live_status(clean_backend, 4.0, user_id=active_user_id)
+    cur_perm = (status or {}).get("current_activity") or {}
+    perms_data = (status or {}).get("permissions") or {}
+    dev_perm_ui = build_desktop_permission_summary(cur_perm, perms_data)
+    with st.container(border=True):
+        st.markdown(f"**{dev_perm_ui['expander_title']}**")
+        pc1, pc2 = st.columns([1.85, 1.15])
+        with pc1:
+            st.markdown(dev_perm_ui["bullets_markdown"])
+        with pc2:
+            if st.button(
+                dev_perm_ui["button_label"],
+                type="secondary",
+                use_container_width=True,
+                key="dw_dev_req_perm_btn",
+            ):
+                if trigger_desktop_permissions(
+                    clean_backend,
+                    user_id=active_user_id,
+                    os_platform=str(dev_perm_ui["os_platform"]),
+                ):
+                    st.toast(dev_perm_ui["toast_message"])
+                else:
+                    st.error("Không gửi được yêu cầu tới ứng dụng trên máy tính.")
+
     # 2. Visible & Removable Hyper Focus Blocklist Chips
     st.markdown('<h3 class="dw-section-heading">Danh sách chặn khi bật Hyper Focus</h3>', unsafe_allow_html=True)
-    status = fetch_live_status(clean_backend, 4.0, user_id=active_user_id)
     ft = (status or {}).get("focustime") or {}
     rules_map: dict[str, dict[str, Any]] = dict((status or {}).get("rule_overrides") or {})
 

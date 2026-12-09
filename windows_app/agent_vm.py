@@ -1101,8 +1101,11 @@ class WindowsAgentViewModel:
         return False
 
     def request_permissions_now(self) -> bool:
+        self.tick_local_telemetry()
         opened = self.open_windows_privacy_settings("ms-settings:privacy")
-        self.tick_heartbeat(force_cloud=True)
+        self._notify_ui()
+        if self.is_authenticated:
+            self.tick_heartbeat(force_cloud=True)
         return opened
 
     # ------------------------------------------------------------------ 2.0s Local / 5.0s Cloud Heartbeat
