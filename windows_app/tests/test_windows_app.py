@@ -830,3 +830,89 @@ def test_windows_youtube_per_video_blocking_never_poisons_study_links(
         )
         is None
     )
+
+
+def test_guard_lets_a_jitai_pass_through_until_it_expires(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Agent + real backend: block -> pass granted on the shield page -> open -> blocked again."""
+    from urllib.parse import urlsplit
+
+    from fastapi.testclient import TestClient
+
+    from backend.app.main import app, repo
+
+    monkeypatch.setattr("windows_app.agent_vm._load_win32_telemetry_module", lambda: None)
+    repo.reset()
+    client = TestClient(app)
+
+    def _http(method: str, url: str, headers: dict, body: dict | None, timeout: float) -> tuple[int, dict]:
+        parts = urlsplit(url)
+        path = parts.path + (f"?{parts.query}" if parts.query else "")
+        resp = client.request(method, path, json=body)
+        return resp.status_code, resp.json()
+
+    def _tab(domain: str, url: str = "", title: str = "") -> NativeWindowsObservation:
+        return _make_obs(
+            app_name="Google Chrome", exe_name="chrome.exe", app_category="", hwnd=888,
+            domain=domain, url=url or f"https://{domain}/", window_title=title or domain,
+        )
+
+    clock = [0.0]
+    adapter = _MockWinAdapter(_tab("github.com"))
+    adapter.redirect_succeeds = True
+    cfg = WindowsAppConfig(
+        config_dir=tmp_path,
+        registry_sync=InMemoryConfigRegistrySync(),
+        env={"LIFE_API_KEY": "unit-test-key", "LIFE_BACKEND_URL": "https://api.example.com"},
+    )
+    vm = WindowsAgentViewModel(
+        config=cfg, http_client=_http, telemetry_adapter=adapter,
+        browser_opener=lambda _u: None, settings_opener=lambda _u: True, clock=lambda: clock[0],
+    )
+    assert vm.is_authenticated and vm.heartbeat_interval_sec == 5.0
+    uid = cfg.user_id
+    client.post(
+        "/api/v1/focustime/start",
+        json={"user_id": uid, "target_minutes": 30, "intervention_mode": "jitai"},
+    )
+    vm.tick_heartbeat()
+    assert vm.focus_time_active
+
+    clock[0] = 10.0
+    adapter.obs = _tab("facebook.com")
+    assert vm.tick_fast_hyperfocus_guard() == "redirected_browser_tab"
+
+    # The pass is granted while the shield page is in front, 1s after the last cloud sync.
+    vm.tick_heartbeat()
+    clock[0] = 11.0
+    adapter.obs = _tab(
+        "deep-work-time.streamlit.app",
+        "https://deep-work-time.streamlit.app/?focustime_blocked=1&domain=facebook.com",
+    )
+    granted = client.post(
+        "/api/v1/focustime/exception",
+        json={"user_id": uid, "domain": "facebook.com", "reason": "xem tin nhắn nhóm"},
+    )
+    assert granted.status_code == 200
+    vm.tick_heartbeat()
+
+    clock[0] = 13.0
+    vm.last_productive_hwnd = 501
+    for host in ("facebook.com", "m.facebook.com"):
+        adapter.obs = _tab(host)
+        assert vm.tick_fast_hyperfocus_guard() == "snoozed"
+    assert vm.last_productive_hwnd == 501  # an opened distraction is still not "work"
+    adapter.obs = _tab("tiktok.com")
+    assert vm.tick_fast_hyperfocus_guard() == "redirected_browser_tab"
+
+    clock[0] = 11.0 + 121.0
+    adapter.obs = _tab("facebook.com")
+    assert vm.tick_fast_hyperfocus_guard() == "redirected_browser_tab"
+
+    # Per-video YouTube keys follow the backend's `yt:v:<id>` form.
+    vm.snoozed_until = {"yt:v:dqw4w9wgxcq": clock[0] + 60}
+    video = _tab("youtube.com", "https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+    assert vm._is_snoozed(video, "youtube.com/watch?v=dQw4w9WgXcQ")
+    assert not vm._is_snoozed(_tab("youtube.com", "https://www.youtube.com/watch?v=aaaaaaaaaaa"), "YouTube")
+    repo.reset()

@@ -575,6 +575,7 @@ class WindowsAgentViewModel:
             "TikTok",
         ]
         self.dynamic_blocked_targets: set[str] = set()
+        self.snoozed_until: dict[str, float] = {}  # server "open for 2 minutes" targets, on the local clock
         self.selected_minutes: int = self.config.focus_minutes
         self.selected_block_level: int = self.config.focus_block_level
         self.paused_until_mono: float | None = None
@@ -1231,6 +1232,8 @@ class WindowsAgentViewModel:
 
         obs = self.tick_local_telemetry()
         now_m = self._clock()
+        # An exception pass is granted on the shield page: sync every tick there so it applies quickly.
+        force_cloud = force_cloud or "focustime_blocked=1" in obs.url
         if not force_cloud and (now_m - self._last_cloud_heartbeat_mono) < (self.heartbeat_interval_sec - 0.05):
             self._notify_ui()
             return obs
@@ -1383,6 +1386,11 @@ class WindowsAgentViewModel:
             self.server_blocked_domains = [str(x) for x in ft["blocked_domains"] if str(x).strip()]
         if isinstance(ft.get("blocked_apps"), list) and ft["blocked_apps"]:
             self.server_blocked_apps = [str(x) for x in ft["blocked_apps"] if str(x).strip()]
+        snoozed = ft.get("snoozed_targets")
+        now_m = self._clock()
+        self.snoozed_until = (
+            {str(k).lower(): now_m + float(v) for k, v in snoozed.items()} if isinstance(snoozed, dict) else {}
+        )
 
         if was_active and not self.focus_time_active:
             self.dynamic_blocked_targets.clear()
@@ -1542,6 +1550,21 @@ class WindowsAgentViewModel:
         self._notify_ui()
         return "presented_shield"
 
+    def _is_snoozed(self, obs: NativeWindowsObservation, matched_target: str) -> bool:
+        """Mirror the backend's `is_target_snoozed` so the local guard honours exception passes."""
+        now_m = self._clock()
+        active = {key for key, until in self.snoozed_until.items() if until > now_m}
+        if not active:
+            return False
+        hosts = {h.strip().lower().removeprefix("www.") for h in (obs.domain, matched_target)}
+        names = {*hosts, obs.app_name.strip().lower(), "__all__"}
+        video_id = extract_youtube_video_id(obs.url)
+        if video_id:
+            names.add(f"yt:v:{video_id.lower()}")
+        return bool(names & active) or any(
+            host.endswith(f".{key}") for key in active if "." in key for host in hosts
+        )
+
     def tick_fast_hyperfocus_guard(self) -> str | None:
         """
         Sub-second (`0.6s`) 2-Layer Windows Hyper-Focus Guard:
@@ -1576,6 +1599,10 @@ class WindowsAgentViewModel:
                 dashboard_host=self.config.dashboard_host,
                 safe_return_host=self.config.safe_return_host,
             )
+
+            if matched is not None and self._is_snoozed(obs, matched):
+                self._dismiss_shield_internal()
+                return "snoozed"
 
             if self.shield_visible:
                 if matched is None:

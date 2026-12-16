@@ -207,8 +207,8 @@ flowchart LR
   - **So sánh chặn cứng với JITAI:** backend ghi `blocked`, `returned`, `pass`, `shield_off` theo từng chế độ và trả tỷ lệ trong `focustime.intervention_summary` của `GET /api/v1/live/status`.
   - **Behavioral loop:** payload phiên có thêm `longest_streak_sec`, `interruptions`, `attention_ratio`; Focus Room hiện lời nhắc phục hồi khi quay lại sau ngắt quãng.
 - **Giới hạn còn lại:**
-  - Bộ chặn cục bộ trong `macos_app/Sources/main.swift` và `windows_app/agent_vm.py` chưa đọc `focustime.snoozed_targets`, nên cả thẻ ngoại lệ lẫn nút *Mở tạm 2 phút* có thể chưa có hiệu lực trên ứng dụng desktop.
-  - Cổng chặn mềm trên trang khiên chỉ chạy ở chế độ một người dùng (`local_user`) vì trang hiện ra trước bước đăng nhập.
+  - Bộ chặn cục bộ trong `macos_app/Sources/main.swift` chưa đọc `focustime.snoozed_targets`, nên thẻ ngoại lệ và nút *Mở tạm 2 phút* có thể chưa có hiệu lực trên app macOS. App Windows (`windows_app/agent_vm.py`) đã đọc.
+  - Trang khiên cấp thẻ cho tài khoản Google đang đăng nhập dashboard trên cùng trình duyệt; nếu chưa đăng nhập, thẻ rơi vào `local_user` và không tới app đã ghép tài khoản.
   - Chưa có số liệu thực nghiệm so sánh hai chế độ; cần chạy phiên thật ở cả `hard` và `jitai`.
 
 ### Giai đoạn 5: Nghiên cứu Trực quan hoá Hành vi, Mô hình Nhịp độ & Đánh giá Thực nghiệm Hệ thống — **Hiếu**

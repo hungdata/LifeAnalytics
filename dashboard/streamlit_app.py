@@ -1685,7 +1685,9 @@ def _resolve_safe_return_url(raw_url: str) -> str:
     return candidate
 
 
-def render_jitai_soft_gate(backend_url: str, domain: str, ft: Mapping[str, Any]) -> None:
+def render_jitai_soft_gate(
+    backend_url: str, domain: str, ft: Mapping[str, Any], user_id: str = "local_user"
+) -> None:
     """JITAI soft block: thinking countdown first, then a reasoned 2-minute exception pass."""
     gate_key = f"jitai_gate_opened_{domain}"
     opened_at = st.session_state.setdefault(gate_key, time.time())
@@ -1713,7 +1715,7 @@ def render_jitai_soft_gate(backend_url: str, domain: str, ft: Mapping[str, Any])
     try:
         resp = _http.post(
             f"{backend_url}/api/v1/focustime/exception",
-            json={"user_id": "local_user", "domain": domain, "reason": reason},
+            json={"user_id": user_id, "domain": domain, "reason": reason},
             timeout=4.0,
         )
         body = resp.json()
@@ -1731,7 +1733,9 @@ def render_jitai_soft_gate(backend_url: str, domain: str, ft: Mapping[str, Any])
         st.link_button(f"Mở {domain}", f"https://{quote(domain, safe='.-/?=')}")
 
 
-def render_focustime_shield_banner_if_redirected(backend_url: str, goal_hours: float = 4.0) -> bool:
+def render_focustime_shield_banner_if_redirected(
+    backend_url: str, goal_hours: float = 4.0, admin_key: str = ""
+) -> bool:
     """Render dedicated full-page Daylight Shield Gate when redirected via `?focustime_blocked=1`."""
     try:
         qp = st.query_params
@@ -1746,7 +1750,12 @@ def render_focustime_shield_banner_if_redirected(backend_url: str, goal_hours: f
         safe_return_url = _resolve_safe_return_url(raw_return)
         escaped_return_url = html.escape(safe_return_url, quote=True)
 
-        status = fetch_live_status(backend_url, goal_hours, timeout=1.0)
+        # Desktop apps sync the signed-in account, so a pass must be granted to that same account.
+        auth = exchange_google_session(backend_url, admin_key) if is_google_logged_in() else None
+        user_id = str((auth or {}).get("user_id") or "local_user")
+        if auth:
+            _sync_http_api_key(admin_key, bearer_token=str(auth.get("session_token") or ""))
+        status = fetch_live_status(backend_url, goal_hours, user_id=user_id, timeout=1.0)
         ft = (status or {}).get("focustime") or {}
         today = (status or {}).get("today") or {}
 
@@ -1789,7 +1798,7 @@ def render_focustime_shield_banner_if_redirected(backend_url: str, goal_hours: f
         )
         jitai_session = ft.get("intervention_mode") == "jitai" and bool(ft.get("is_active"))
         if sanitized_dom and ft.get("friction_tier") == "soft":
-            render_jitai_soft_gate(backend_url, sanitized_dom.lower(), ft)
+            render_jitai_soft_gate(backend_url, sanitized_dom, ft, user_id)
         elif jitai_session:
             st.info("Phiên này đã dùng hết thẻ ngoại lệ. Trang sẽ mở lại khi phiên kết thúc.")
         _, dash_col, snooze_col = st.columns([1.0, 1.4, 1.4])
@@ -1803,7 +1812,7 @@ def render_focustime_shield_banner_if_redirected(backend_url: str, goal_hours: f
             snooze_target = sanitized_dom or "facebook.com"
             with st.spinner("Đang xác nhận mở tạm 2 phút (vui lòng đợi 5 giây)..."):
                 time.sleep(5.0)
-            if request_snooze_2min(backend_url, "local_user", snooze_target, duration_sec=120):
+            if request_snooze_2min(backend_url, user_id, snooze_target, duration_sec=120):
                 st.success(f"Đã mở tạm `{snooze_target}` trong 2 phút. Bạn có thể mở lại tab ngay bây giờ.")
             else:
                 st.warning("Chưa kết nối được máy chủ — hãy mở tạm trực tiếp từ ứng dụng trên thanh menu.")
@@ -2885,7 +2894,7 @@ def main() -> None:
     dashboard_public_url = resolve_config_value("STREAMLIT_DASHBOARD_URL", "https://deep-work-time.streamlit.app").rstrip("/")
     _sync_http_api_key(server_life_key)
 
-    if render_focustime_shield_banner_if_redirected(backend_url=default_backend):
+    if render_focustime_shield_banner_if_redirected(backend_url=default_backend, admin_key=server_life_key):
         return
 
     server_key = resolve_server_openai_key()

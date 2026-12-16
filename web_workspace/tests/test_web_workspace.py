@@ -600,3 +600,37 @@ def test_streamlit_windows_downloads_localization_and_adaptive_permissions(
     monkeypatch.setattr(st_app._http, "post", _post_network_err)
     assert st_app.trigger_desktop_permissions("http://127.0.0.1:8000", user_id="u_err", os_platform="windows") is False
 
+
+def test_shield_page_grants_passes_to_the_signed_in_account(monkeypatch: pytest.MonkeyPatch) -> None:
+    import dashboard.streamlit_app as st_app
+
+    class _Col:
+        def button(self, *args: object, **kwargs: object) -> bool:
+            return False
+
+    seen: dict[str, object] = {}
+
+    def _status(_url: str, _goal: float, user_id: str = "local_user", timeout: float = 4.0) -> dict:
+        seen["status_user"] = user_id
+        return {"focustime": {"is_active": True, "intervention_mode": "jitai", "friction_tier": "soft"}}
+
+    def _gate(_url: str, domain: str, _ft: object, user_id: str) -> None:
+        seen.update(gate_user=user_id, domain=domain)
+
+    monkeypatch.setattr(st_app, "fetch_live_status", _status)
+    monkeypatch.setattr(st_app, "render_jitai_soft_gate", _gate)
+    monkeypatch.setattr(st_app, "render_html", lambda *_a: None)
+    monkeypatch.setattr(st_app.st, "columns", lambda *_a, **_k: [_Col(), _Col(), _Col()])
+    monkeypatch.setattr(st_app.st, "query_params", {"focustime_blocked": "1", "domain": "facebook.com"})
+    monkeypatch.setattr(st_app._http, "headers", {})
+
+    assert st_app.render_focustime_shield_banner_if_redirected("http://127.0.0.1:8000") is True
+    assert seen == {"status_user": "local_user", "gate_user": "local_user", "domain": "facebook.com"}
+
+    monkeypatch.setattr(st_app, "is_google_logged_in", lambda: True)
+    monkeypatch.setattr(
+        st_app, "exchange_google_session", lambda *_a: {"user_id": "g_viet", "session_token": "la_sess_x"}
+    )
+    assert st_app.render_focustime_shield_banner_if_redirected("http://127.0.0.1:8000", admin_key="k") is True
+    assert seen["status_user"] == seen["gate_user"] == "g_viet"
+    assert st_app._http.headers == {"Authorization": "Bearer la_sess_x"}
