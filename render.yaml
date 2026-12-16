@@ -30,6 +30,8 @@ services:
       - key: PERSIST_INTERVAL_SEC
         value: "10"
       # Các giá trị dưới đây bạn tự dán trên giao diện Render
+      - key: OPENROUTER_API_KEY
+        sync: false
       - key: OPENAI_API_KEY
         sync: false
       - key: DATABASE_URL

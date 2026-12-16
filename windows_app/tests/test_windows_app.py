@@ -916,3 +916,118 @@ def test_guard_lets_a_jitai_pass_through_until_it_expires(
     assert vm._is_snoozed(video, "youtube.com/watch?v=dQw4w9WgXcQ")
     assert not vm._is_snoozed(_tab("youtube.com", "https://www.youtube.com/watch?v=aaaaaaaaaaa"), "YouTube")
     repo.reset()
+
+
+def test_openrouter_verdict_sends_entertainment_sites_to_the_shield(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Unknown site -> backend asks OpenRouter -> the agent redirects entertainment, leaves the rest alone."""
+    from urllib.parse import urlsplit
+
+    import requests
+    from fastapi.testclient import TestClient
+
+    from backend.app.main import app, repo
+    from ml_engine.openai_service import OpenAIStudyCoach
+
+    monkeypatch.setattr("windows_app.agent_vm._load_win32_telemetry_module", lambda: None)
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-v1-unit-test")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-openai-must-not-be-used")
+    monkeypatch.setenv("OPENAI_MODEL", "gpt-4o-mini")
+    monkeypatch.setattr(OpenAIStudyCoach, "_shared_cache", {})
+    repo.reset()
+    calls: list[str] = []
+
+    class _Resp:
+        def __init__(self, content: str) -> None:
+            self.content = content
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict:
+            return {"choices": [{"message": {"content": self.content}}]}
+
+    def _ai(url: str, headers: dict, json: dict, timeout: float) -> _Resp:  # noqa: A002, ARG001
+        assert url == "https://openrouter.ai/api/v1/chat/completions"
+        assert headers["Authorization"] == "Bearer sk-or-v1-unit-test"
+        assert json["model"] == "openai/gpt-4o-mini"
+        prompt = json["messages"][1]["content"]
+        if "CẢ WEBSITE" not in prompt:  # background live nudge, not a site verdict
+            return _Resp('{"headline": "h", "suggestion": "s", "recommended_action": "keep_going"}')
+        calls.append(prompt)
+        # -1 on purpose: an entertainment verdict blocks even when the model is mild about the level.
+        if "CẢ WEBSITE rophim-demo.vn" in prompt:
+            return _Resp('{"category": "Entertainment", "productivity_level": -1, "confidence": 0.95}')
+        return _Resp('{"category": "Other", "productivity_level": 0, "confidence": 0.9}')
+
+    monkeypatch.setattr(requests, "post", _ai)
+    client = TestClient(app)
+
+    def _http(method: str, url: str, headers: dict, body: dict | None, timeout: float) -> tuple[int, dict]:
+        parts = urlsplit(url)
+        resp = client.request(method, parts.path + (f"?{parts.query}" if parts.query else ""), json=body)
+        return resp.status_code, resp.json()
+
+    def _tab(domain: str, page: str) -> NativeWindowsObservation:
+        return _make_obs(
+            app_name="Google Chrome", exe_name="chrome.exe", app_category="", hwnd=888,
+            domain=domain, url=f"https://{domain}/{page}", window_title=page,
+        )
+
+    clock = [0.0]
+    adapter = _MockWinAdapter(_tab("github.com", "repo"))
+    adapter.redirect_succeeds = True
+    cfg = WindowsAppConfig(
+        config_dir=tmp_path,
+        registry_sync=InMemoryConfigRegistrySync(),
+        env={"LIFE_API_KEY": "unit-test-key", "LIFE_BACKEND_URL": "https://api.example.com"},
+    )
+    vm = WindowsAgentViewModel(
+        config=cfg, http_client=_http, telemetry_adapter=adapter,
+        browser_opener=lambda _u: None, settings_opener=lambda _u: True, clock=lambda: clock[0],
+    )
+
+    # Hyper Focus off: the site is judged but never blocked.
+    adapter.obs = _tab("rophim-demo.vn", "tap-1")
+    vm.tick_heartbeat()
+    assert len(calls) == 1 and not vm.dynamic_blocked_targets
+
+    client.post("/api/v1/focustime/start", json={"user_id": cfg.user_id, "target_minutes": 30})
+    clock[0] = 10.0
+    adapter.obs = _tab("github.com", "repo")
+    vm.tick_heartbeat()
+    assert vm.focus_time_active
+
+    # A neutral site stays open, and its other pages cost no further AI call.
+    for second, page in ((12.0, "trang-a"), (18.0, "trang-b")):
+        clock[0] = second
+        adapter.obs = _tab("baochi-demo.vn", page)
+        vm.tick_heartbeat()
+        assert vm.tick_fast_hyperfocus_guard() is None
+    assert len(calls) == 2
+
+    # 2s after the last sync (the cloud cadence is 5s) a newly opened site is still checked at once.
+    clock[0] = 20.0
+    adapter.obs = _tab("rophim-demo.vn", "tap-2")
+    vm.tick_heartbeat()
+    assert "rophim-demo.vn" in vm.dynamic_blocked_targets
+    assert adapter.redirect_calls == [("chrome.exe", "rophim-demo.vn", 888)]
+    assert len(calls) == 2
+
+    # Background nudges stop at half the daily quota, so site verdicts still have calls left.
+    half = repo.get_ai_quota_status(cfg.user_id)["daily_limit"] // 2
+    repo.ai_quota_by_user[cfg.user_id]["used"] = half
+    repo.live_ai_suggestions.pop(cfg.user_id, None)
+    vm.fetch_live_status()
+    assert cfg.user_id not in repo.ai_in_flight
+    assert repo.can_use_server_openai(cfg.user_id)
+
+    # The user's own rule beats the AI.
+    repo.rule_overrides[cfg.user_id] = {"rophim-demo.vn": {"productivity_level": 1, "category": "Entertainment"}}
+    allowed = client.post(
+        "/api/v1/live/heartbeat",
+        json=adapter.obs.to_heartbeat_payload(user_id=cfg.user_id),
+    ).json()
+    assert allowed["focustime"]["should_block"] is False
+    repo.reset()

@@ -892,7 +892,7 @@ def live_fragment(run_every_sec: int = 2) -> Callable[[Callable[..., Any]], Call
 
 
 def resolve_server_openai_key() -> str:
-    return resolve_config_value("OPENAI_API_KEY", "")
+    return resolve_config_value("OPENROUTER_API_KEY", "") or resolve_config_value("OPENAI_API_KEY", "")
 
 
 def fmt_duration(seconds: float) -> str:
@@ -2909,7 +2909,7 @@ def main() -> None:
         with st.expander("Cài đặt nâng cao & Khóa AI riêng", expanded=False):
             backend_url = st.text_input("Địa chỉ máy chủ", value=default_backend).rstrip("/")
             user_life_key = st.text_input("Mã kết nối dự phòng", value="", type="password").strip()
-            user_key = st.text_input("Khóa OpenAI riêng (tuỳ chọn)", value="", type="password").strip()
+            user_key = st.text_input("Khóa OpenRouter / OpenAI riêng (tuỳ chọn)", value="", type="password").strip()
             openai_model = st.selectbox("Mô hình AI", options=[DEFAULT_OPENAI_MODEL, "gpt-4o"], index=0)
 
     effective_admin_key = user_life_key or server_life_key

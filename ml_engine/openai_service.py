@@ -1646,22 +1646,27 @@ def classify_activity_rule_based(title: str, notes: str = "") -> dict[str, Any]:
     return classify_rescuetime_activity(app_name="", domain="", title=f"{title} {notes}".strip())
 
 
-def _resolve_default_openai_key() -> str:
-    """Resolve `OPENAI_API_KEY` from process env or local git-ignored `.env` / `secrets.toml`."""
-    env_val = os.getenv("OPENAI_API_KEY", "").strip()
-    if env_val:
-        return env_val
+_AI_KEY_NAMES = ("OPENROUTER_API_KEY", "OPENAI_API_KEY")
+
+
+def resolve_default_ai_key() -> str:
+    """Resolve the OpenRouter (preferred) or OpenAI key from env or local git-ignored `.env` / `secrets.toml`."""
+    for name in _AI_KEY_NAMES:
+        env_val = os.getenv(name, "").strip()
+        if env_val:
+            return env_val
 
     repo_root = Path(__file__).resolve().parents[1]
     dotenv_path = repo_root / ".env"
     if dotenv_path.is_file():
         try:
-            for raw_line in dotenv_path.read_text(encoding="utf-8", errors="ignore").splitlines():
-                line = raw_line.strip()
-                if line.startswith("OPENAI_API_KEY="):
-                    val = line.split("=", 1)[1].strip().strip('"').strip("'")
-                    if val:
-                        return val
+            lines = [ln.strip() for ln in dotenv_path.read_text(encoding="utf-8", errors="ignore").splitlines()]
+            for name in _AI_KEY_NAMES:
+                for line in lines:
+                    if line.startswith(f"{name}="):
+                        val = line.split("=", 1)[1].strip().strip('"').strip("'")
+                        if val:
+                            return val
         except OSError:
             pass
 
@@ -1669,9 +1674,10 @@ def _resolve_default_openai_key() -> str:
     if secrets_path.is_file():
         try:
             parsed = tomllib.loads(secrets_path.read_text(encoding="utf-8", errors="ignore"))
-            val = str(parsed.get("OPENAI_API_KEY", "")).strip()
-            if val:
-                return val
+            for name in _AI_KEY_NAMES:
+                val = str(parsed.get(name, "")).strip()
+                if val:
+                    return val
         except Exception:
             pass
     return ""
@@ -1680,10 +1686,12 @@ def _resolve_default_openai_key() -> str:
 class OpenAIStudyCoach:
     """
     Production OpenAI Smart Context Classifier & RescueTime Coach (`gpt-4o-mini`).
-    Reads `OPENAI_API_KEY` from constructor argument or environment — never hardcoded.
+    Reads the OpenRouter / OpenAI key from constructor argument or environment — never hardcoded.
+    Keys starting with `sk-or-` are sent to OpenRouter, every other key to OpenAI.
     """
 
     OPENAI_ENDPOINT = "https://api.openai.com/v1/chat/completions"
+    OPENROUTER_ENDPOINT = "https://openrouter.ai/api/v1/chat/completions"
     _shared_cache: dict[str, Any] = {}
     _shared_cache_lock = threading.Lock()
     _MAX_SHARED_CACHE = 2048
@@ -1695,10 +1703,15 @@ class OpenAIStudyCoach:
         timeout_sec: float = 15.0,
     ) -> None:
         resolved_key = (
-            api_key.strip() if api_key is not None else _resolve_default_openai_key()
+            api_key.strip() if api_key is not None else resolve_default_ai_key()
         )
         self.api_key = resolved_key
-        self.model = (model or os.getenv("OPENAI_MODEL", "gpt-4o-mini")).strip()
+        self.model = (model or os.getenv("OPENAI_MODEL") or "gpt-4o-mini").strip()
+        self.endpoint = self.OPENAI_ENDPOINT
+        if resolved_key.startswith("sk-or-"):
+            self.endpoint = self.OPENROUTER_ENDPOINT
+            if "/" not in self.model:
+                self.model = f"openai/{self.model}"  # OpenRouter ids are `vendor/model`
         self.timeout_sec = timeout_sec
         self.last_used_remote_call = False
         self._cache = OpenAIStudyCoach._shared_cache
@@ -1823,8 +1836,11 @@ class OpenAIStudyCoach:
             if (yt_info["is_youtube"] and yt_info["video_id"])
             else safe_ctx
         )
-        ckey = self._cache_key("rt_classify_v4", cache_seed)
-        cached = self._cache_get(ckey)
+        ckey = self._cache_key("rt_classify_v5", cache_seed)
+        # A website is judged once as a whole, so browsing many pages of it costs a single AI call.
+        site = "" if yt_info["is_youtube"] else domain.strip().lower().removeprefix("www.")
+        site_key = self._cache_key("rt_site_v1", site) if site else ""
+        cached = (self._cache_get(site_key) if site_key else None) or self._cache_get(ckey)
         if cached is not None:
             return cached
         if not self.is_configured or not allow_remote:
@@ -1844,8 +1860,18 @@ class OpenAIStudyCoach:
                 f"Thông tin link YouTube: {safe_ctx}"
             )
         else:
+            site_rule = (
+                f"- Đánh giá CẢ WEBSITE {site}, không chỉ trang đang mở. Chọn category = 'Entertainment' và "
+                "productivity_level = -2 nếu mục đích chính của website là giải trí: xem phim/anime, nghe nhạc, chơi game, "
+                "truyện tranh/tiểu thuyết, video ngắn, ảnh chế, showbiz, cá cược, thể thao.\n"
+                "- Website có cả nội dung học tập/công việc lẫn giải trí (báo chí, hỏi đáp, blog, kho tài liệu), "
+                "hoặc không đủ thông tin để biết: KHÔNG chọn 'Entertainment', để productivity_level = 0.\n"
+                if site
+                else ""
+            )
             prompt = (
                 "Phân loại hoạt động máy tính/trình duyệt theo thang RescueTime:\n"
+                f"{site_rule}"
                 f"- category thuộc: {', '.join(VALID_CATEGORIES)}\n"
                 "- productivity_level thuộc [-2, -1, 0, 1, 2] (+2 Rất hiệu quả, +1 Hiệu quả, 0 Trung tính, -1 Xao nhãng, -2 Rất xao nhãng).\n"
                 'Trả về JSON: {"category": "...", "productivity_level": 0, "confidence": 0.85, "reason": "Giải thích ngắn gọn"}\n'
@@ -1854,7 +1880,7 @@ class OpenAIStudyCoach:
         try:
             self.last_used_remote_call = True
             resp = requests.post(
-                self.OPENAI_ENDPOINT,
+                self.endpoint,
                 headers={
                     "Authorization": f"Bearer {self.api_key}",
                     "Content-Type": "application/json",
@@ -1891,7 +1917,8 @@ class OpenAIStudyCoach:
                 result["video_title"] = oembed_meta["title"]
             if oembed_meta.get("author_name"):
                 result["channel_name"] = oembed_meta["author_name"]
-            self._cache_set(ckey, result)
+            # An unsure verdict (e.g. the title was still loading) only sticks to this page, not the whole site.
+            self._cache_set(site_key if site_key and result["confidence"] >= 0.80 else ckey, result)
             return dict(result)
         except (requests.RequestException, ValueError, KeyError, TypeError):
             return rule_res
@@ -2007,7 +2034,7 @@ class OpenAIStudyCoach:
                 try:
                     self.last_used_remote_call = True
                     resp = requests.post(
-                        self.OPENAI_ENDPOINT,
+                        self.endpoint,
                         headers={
                             "Authorization": f"Bearer {self.api_key}",
                             "Content-Type": "application/json",
@@ -2140,7 +2167,7 @@ class OpenAIStudyCoach:
         try:
             self.last_used_remote_call = True
             resp = requests.post(
-                self.OPENAI_ENDPOINT,
+                self.endpoint,
                 headers={
                     "Authorization": f"Bearer {self.api_key}",
                     "Content-Type": "application/json",
@@ -2281,7 +2308,7 @@ class OpenAIStudyCoach:
         try:
             self.last_used_remote_call = True
             resp = requests.post(
-                self.OPENAI_ENDPOINT,
+                self.endpoint,
                 headers={
                     "Authorization": f"Bearer {self.api_key}",
                     "Content-Type": "application/json",

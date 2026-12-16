@@ -84,6 +84,7 @@ from ml_engine.openai_service import (
     OpenAIStudyCoach,
     classify_rescuetime_activity,
     parse_youtube_link,
+    resolve_default_ai_key,
 )
 from ml_engine.scoring.focus_score import calculate_focus_score, calculate_productivity_pulse
 from web_workspace import jitai
@@ -716,7 +717,10 @@ def _schedule_live_ai_suggestion(
         return {k: v for k, v in existing.items() if k != "mono_ts"}
 
     coach = OpenAIStudyCoach()
-    quota_ok = repo.can_use_server_openai(user_id)
+    # Nudges refresh every 90s and would use up the day's calls within an hour, which silently stops
+    # the website classifier that Hyper Focus relies on: they may only spend the first half.
+    quota = repo.get_ai_quota_status(user_id)
+    quota_ok = quota["remaining"] > quota["daily_limit"] // 2
     elapsed = now_mono - float(existing.get("mono_ts", 0.0))
     context_changed = existing.get("context_key") != ctx_key
     needs_upgrade = existing.get("provider") == "rule_fallback" and coach.is_configured and quota_ok and elapsed >= 4.0
@@ -1329,7 +1333,9 @@ def ingest_live_heartbeat(hb: LiveHeartbeatRequest, request: Request) -> dict[st
                 or "youtube.com/shorts" in url_lower
                 or "#shorts" in title_lower
             )
-            if prod_level == -2 or domain_matched or app_matched or os_game_cat or shorts_matched:
+            # A user's own rule wins; otherwise "Entertainment" is blocked even when the AI rates it only -1.
+            is_entertainment = category == "Entertainment" and cls_info.get("source") != "user_override"
+            if prod_level == -2 or is_entertainment or domain_matched or app_matched or os_game_cat or shorts_matched:
                 should_block = True
             elif block_lvl >= 2 and (prod_level <= -1 or is_comm):
                 should_block = True
@@ -2536,7 +2542,7 @@ def create_ai_study_insights(
     if custom_supplied:
         effective_key = custom_key
     elif quota_ok:
-        effective_key = os.getenv("OPENAI_API_KEY", "").strip()
+        effective_key = resolve_default_ai_key()
     else:
         effective_key = ""
 
