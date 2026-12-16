@@ -1,14 +1,15 @@
 """
-Zero-Config macOS / Cross-Platform RescueTime Background Collector (`desktop_agent`).
+Zero-Config macOS & Windows 10/11 Cross-Platform RescueTime Background Collector (`desktop_agent`).
 
 Upgraded with Clean-Room REA Parity:
-1. Full 22-Browser Bundle-ID Registry (`applescript_webkit` & `applescript_chromium`)
-   queried via `tell application id "<bundle_id>"` (Chrome, Safari, Brave, Edge, Arc,
-   Opera, Vivaldi, Chromium, Yandex) without requiring any browser extension!
-2. Extension-free AppleScript `FocusTime` Tab Redirector (`redirect_macos_browser_tab`)
-   supporting both `block_level=1` (`-2` Distractions) and `block_level=2` (`-2` & `-1` Comms).
-3. Instant macOS foreground app + Bundle ID via `/usr/bin/lsappinfo` and hardware HID
-   idle seconds via `/usr/sbin/ioreg -c IOHIDSystem`.
+1. Full 22-Browser macOS Bundle-ID Registry (`applescript_webkit` & `applescript_chromium`)
+   AND 24-Browser Windows Executable Registry (`win32_telemetry` UI Automation + Title Inference)
+   without requiring any browser extension!
+2. Extension-free `FocusTime` Tab Redirector (`redirect_macos_browser_tab` &
+   `redirect_windows_browser_tab` + `minimize_windows_window`) supporting both
+   `block_level=1` (`-2` Distractions) and `block_level=2` (`-2` & `-1` Comms).
+3. Instant macOS foreground app + Bundle ID (`/usr/bin/lsappinfo`) + HID idle (`ioreg`)
+   AND Windows Win32 foreground/UWP `CoreWindow` unwrap + 64-bit idle + lock-screen AFK + WASAPI audio.
 """
 
 from __future__ import annotations
@@ -23,9 +24,18 @@ import time
 from collections import deque
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
+from typing import Any
 from urllib.parse import quote, urlparse
 
 import requests
+
+from desktop_agent.win32_telemetry import (
+    ALL_WINDOWS_BROWSER_EXES,
+    WindowsWindowObservation,
+    collect_windows_observation,
+    minimize_windows_window,
+    redirect_windows_browser_tab,
+)
 
 HID_IDLE_RE = re.compile(r'"HIDIdleTime"\s*=\s*(\d+)')
 LS_DISPLAY_RE = re.compile(r'"LSDisplayName"\s*=\s*"([^"]+)"')
@@ -83,6 +93,8 @@ class DesktopSnapshot:
     idle_seconds: float
     is_audible: bool
     timestamp: str
+    app_category: str = ""
+    os_platform: str = ""
 
 
 def parse_ioreg_idle_seconds(ioreg_output: str) -> float:
@@ -179,7 +191,7 @@ def try_enrich_macos_browser_tab(bundle_id: str) -> tuple[str, str, str]:
         if "|||" not in raw:
             return "", "", ""
         url_str, title_str = raw.split("|||", 1)
-        domain = (urlparse(url_str.strip()).hostname or "").lower().lstrip("www.")
+        domain = (urlparse(url_str.strip()).hostname or "").lower().removeprefix("www.")
         return domain, title_str.strip(), url_str.strip()
     except (OSError, subprocess.SubprocessError, ValueError):
         _DENIED_AUTOMATION_BUNDLES.add(bundle_id)
@@ -236,8 +248,31 @@ def redirect_macos_browser_tab(
         return False
 
 
-def collect_desktop_snapshot(enrich_browser: bool = True) -> DesktopSnapshot:
-    """Capture current foreground OS app, bundle ID, and hardware idle time."""
+def _snapshot_from_windows_observation(
+    obs: WindowsWindowObservation,
+    fallback_iso: str,
+) -> DesktopSnapshot:
+    app_label = obs.app_name or "Windows Desktop"
+    return DesktopSnapshot(
+        source="desktop_agent",
+        app_name=app_label,
+        bundle_id=obs.exe_name,
+        domain=obs.domain,
+        window_title=obs.window_title or app_label,
+        url=obs.url,
+        idle_seconds=obs.idle_seconds,
+        is_audible=obs.is_audible,
+        timestamp=obs.timestamp or fallback_iso,
+        app_category=obs.app_category,
+        os_platform="windows",
+    )
+
+
+def collect_desktop_snapshot(
+    enrich_browser: bool = True,
+    win32_adapter: Any | None = None,
+) -> DesktopSnapshot:
+    """Capture current foreground OS app, bundle/executable ID, and hardware idle time."""
     now_iso = datetime.now(timezone.utc).isoformat()
     if sys.platform == "darwin":
         app_name, bundle_id = get_macos_front_app_and_bundle()
@@ -256,7 +291,13 @@ def collect_desktop_snapshot(enrich_browser: bool = True) -> DesktopSnapshot:
             idle_seconds=idle_sec,
             is_audible=False,
             timestamp=now_iso,
+            app_category="",
+            os_platform="macos",
         )
+
+    if sys.platform == "win32":
+        obs = collect_windows_observation(enrich_browser=enrich_browser, adapter=win32_adapter)
+        return _snapshot_from_windows_observation(obs, now_iso)
 
     return DesktopSnapshot(
         source="desktop_agent",
@@ -268,6 +309,8 @@ def collect_desktop_snapshot(enrich_browser: bool = True) -> DesktopSnapshot:
         idle_seconds=0.0,
         is_audible=False,
         timestamp=now_iso,
+        app_category="",
+        os_platform=sys.platform,
     )
 
 
@@ -277,6 +320,7 @@ def run_agent_loop(
     interval_sec: float = 2.0,
     once: bool = False,
     api_key: str = "",
+    win32_adapter: Any | None = None,
 ) -> dict[str, object]:
     """Poll desktop activity and stream heartbeats to FastAPI with FocusTime enforcement."""
     endpoint = f"{backend_url.rstrip('/')}/api/v1/live/heartbeat"
@@ -290,7 +334,20 @@ def run_agent_loop(
             http.headers["X-API-Key"] = clean_key
 
     while True:
-        snap = collect_desktop_snapshot(enrich_browser=not once)
+        win_hwnd = 0
+        if sys.platform == "win32":
+            now_iso = datetime.now(timezone.utc).isoformat()
+            win_obs = collect_windows_observation(
+                enrich_browser=not once,
+                adapter=win32_adapter,
+            )
+            win_hwnd = win_obs.hwnd
+            snap = _snapshot_from_windows_observation(win_obs, now_iso)
+        else:
+            snap = collect_desktop_snapshot(
+                enrich_browser=not once,
+                win32_adapter=win32_adapter,
+            )
         payload: dict[str, object] = {"user_id": user_id, **asdict(snap)}
         queue.append(payload)
 
@@ -304,11 +361,24 @@ def run_agent_loop(
                     api_data = resp.json()
                     last_resp = {"snapshot": payload, "backend_delivered": True, "api": api_data}
                     ft = api_data.get("focustime") or {}
-                    if ft.get("is_active") and ft.get("should_block") and snap.bundle_id:
-                        redirect_macos_browser_tab(
-                            snap.bundle_id,
-                            snap.domain or snap.app_name,
-                        )
+                    if ft.get("is_active") and ft.get("should_block"):
+                        blk_label = str(ft.get("blocked_target") or snap.domain or snap.app_name)
+                        if sys.platform == "win32":
+                            target_exe = (snap.bundle_id or "").lower()
+                            if target_exe in ALL_WINDOWS_BROWSER_EXES:
+                                redirect_windows_browser_tab(
+                                    target_exe,
+                                    blk_label,
+                                    hwnd=win_hwnd,
+                                    adapter=win32_adapter,
+                                )
+                            elif win_hwnd > 0:
+                                minimize_windows_window(win_hwnd, adapter=win32_adapter)
+                        elif snap.bundle_id:
+                            redirect_macos_browser_tab(
+                                snap.bundle_id,
+                                blk_label,
+                            )
                 else:
                     break
             except requests.RequestException:

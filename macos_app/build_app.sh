@@ -48,7 +48,7 @@ fi
   -O \
   -swift-version 5 \
   -module-cache-path "${MODULE_CACHE}" \
-  "${VFS_ARGS[@]}" \
+  ${VFS_ARGS[@]+"${VFS_ARGS[@]}"} \
   "${SCRIPT_DIR}/Sources/main.swift" \
   -o "${MACOS_DIR}/LifeAnalytics" \
   -framework Cocoa \

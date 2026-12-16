@@ -39,10 +39,12 @@ def test_deepwork_portal_uses_bright_palette() -> None:
     portal = build_deepwork_portal_html(streamlit_url="http://127.0.0.1:8501")
     assert "#F7FBFF" in portal
     assert "#1D63ED" in portal
-    assert "/api/v1/live/status" in portal
+    assert "/health" in portal
     assert "http://127.0.0.1:8501" in portal
-    assert "Chặn mạng xã hội" in portal
-    assert "Chặn cả tin nhắn" in portal
+    assert "macOS, Windows" in portal
+    assert "Mở bảng điều khiển chính" in portal
+    assert "Kiểm tra trạng thái" in portal
+    assert " — " not in portal
 
 
 def test_validate_focus_session_payload_enforces_non_negative_metrics() -> None:
@@ -91,11 +93,8 @@ def test_focus_room_html_escapes_xss_and_clamps_extreme_durations() -> None:
 
     portal = build_deepwork_portal_html(streamlit_url='http://127.0.0.1:8501/"onload="alert(1)')
     assert "&quot;onload=&quot;" in portal
-    assert "Điểm tập trung 0.0" in portal
-    assert "Chặn mạng xã hội" in portal
-    assert "Chặn cả tin nhắn" in portal
-    assert "(-2 MXH)" not in portal
-    assert "(-1, -2)" not in portal
+    assert "LifeAnalytics" in portal
+    assert "Mở bảng điều khiển chính" in portal
     assert " — " not in portal
 
     with pytest.raises(ValueError):
@@ -354,8 +353,8 @@ def test_focus_room_sends_real_user_block_level_and_mode() -> None:
         task_title="Học nhóm", user_id="viet_01", block_level=2, intervention_mode="jitai"
     )
     assert "user_id: 'local_user'" not in rendered
-    assert 'const userId = "viet_01";' in rendered
-    assert "const blockLevel = 2;" in rendered
+    assert 'const activeUserId = "viet_01";' in rendered
+    assert "const activeBlockLevel = 2;" in rendered
     assert 'const interventionMode = "jitai";' in rendered
 
     norm = validate_focus_session_payload(
@@ -385,10 +384,10 @@ def test_jitai_friction_escalates_then_falls_back_to_hard_block() -> None:
     ft = {"is_active": True, "intervention_mode": "jitai"}
     with pytest.raises(ValueError):
         jitai.grant_pass(ft, "facebook.com", "hi", now)
-    jitai.grant_pass(ft, "www.Facebook.com", "xem tin nhắn nhóm", now)
-    assert jitai.has_pass(ft, "m.facebook.com", now + timedelta(seconds=119))
-    assert not jitai.has_pass(ft, "facebook.com", now + timedelta(seconds=121))
-    assert not jitai.has_pass(ft, "notfacebook.com", now)
+    with pytest.raises(ValueError):
+        jitai.grant_pass(ft, "__all__", "mở hết mọi trang", now)  # snooze wildcard
+    expires = jitai.grant_pass(ft, "facebook.com", "xem tin nhắn nhóm", now)
+    assert expires == now + timedelta(seconds=120)
     jitai.grant_pass(ft, "zalo.me", "hỏi bạn đề bài", now)
     with pytest.raises(ValueError):
         jitai.grant_pass(ft, "tiktok.com", "một lý do nữa", now)
@@ -456,9 +455,13 @@ def test_exception_pass_api_unblocks_one_domain_for_two_minutes() -> None:
             "/api/v1/focustime/exception", json={"user_id": uid, "domain": domain, "reason": reason}
         )
 
-    # Hard mode (default) never grants a pass.
+    def snooze(domain: str):
+        return client.post("/api/v1/focustime/snooze", json={"user_id": uid, "target": domain})
+
+    # Hard mode (default) has no reasoned pass; its plain snooze is logged for the comparison.
     client.post("/api/v1/focustime/start", json={"user_id": uid, "target_minutes": 30})
     assert ask_pass("facebook.com", "xem tin nhắn nhóm").status_code == 409
+    assert snooze("reddit.com").json()["focustime"]["intervention_summary"]["hard"]["pass"] == 1
 
     started = client.post(
         "/api/v1/focustime/start",
@@ -472,19 +475,128 @@ def test_exception_pass_api_unblocks_one_domain_for_two_minutes() -> None:
     assert blocked["block_episodes"] == 1
 
     assert ask_pass("facebook.com", "hi").status_code == 409  # reason too short
-    granted = ask_pass("facebook.com", "xem tin nhắn nhóm").json()
+    assert snooze("facebook.com").status_code == 409  # JITAI cannot be bypassed without a reason
+    granted = ask_pass("www.Facebook.com", "xem tin nhắn nhóm").json()
     assert granted["status"] == "granted"
-    assert granted["focustime"]["exception_domains"] == ["facebook.com"]
+    assert granted["focustime"]["snoozed_targets"]["facebook.com"] == 120
     assert granted["focustime"]["countdown_sec"] == 20  # next pass costs more waiting
 
     assert heartbeat("facebook.com", "Facebook", 5)["should_block"] is False
     assert heartbeat("tiktok.com", "TikTok", 40)["should_block"] is True  # pass covers one domain
     after_expiry = heartbeat("facebook.com", "Facebook", 200)
     assert after_expiry["should_block"] is True
-    assert after_expiry["exception_domains"] == []
+    assert "facebook.com" not in after_expiry["snoozed_targets"]
 
     client.post("/api/v1/focustime/stop", json={"user_id": uid})
     status = client.get("/api/v1/live/status", params={"user_id": uid}).json()["focustime"]
     assert status["intervention_summary"]["jitai"]["pass"] == 1
     assert status["intervention_summary"]["jitai"]["shield_off"] == 1
     repo.reset()
+
+
+def test_portal_and_focus_room_reflect_multi_os_macos_and_windows_support() -> None:
+    rendered = build_focus_room_html(
+        task_title="Phiên lập trình đa nền tảng",
+        category="Coding",
+        target_minutes=30,
+        backend_url="http://127.0.0.1:8000",
+    )
+    assert "Khiên Hyper Focus 2 lớp" in rendered
+    assert "macOS" in rendered
+    assert "Windows" in rendered
+    assert " — " not in rendered
+
+    portal = build_deepwork_portal_html(streamlit_url="http://127.0.0.1:8501")
+    assert "macOS, Windows và trình duyệt" in portal
+    assert "Mở bảng điều khiển chính" in portal
+    assert "/health" in portal
+    assert " — " not in portal
+
+
+def test_streamlit_windows_downloads_localization_and_adaptive_permissions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import requests
+    import dashboard.streamlit_app as st_app
+
+    assert st_app.MACOS_DOWNLOAD_URL.endswith("LifeAnalytics-macOS.zip")
+    assert st_app.WINDOWS_DOWNLOAD_URL.endswith("LifeAnalytics-Windows.zip")
+    assert st_app.EXTENSION_DOWNLOAD_URL.endswith("LifeAnalytics-Chrome-Extension.zip")
+    assert st_app.vi_source("windows_native_app") == "Windows Native App"
+    assert st_app.vi_source("macos_native_app") == "Menu Bar macOS"
+
+    # OS detection & adaptive permission summary for Windows (via source or os_platform)
+    assert st_app.detect_desktop_os_platform({"source": "windows_native_app"}, {}) == "windows"
+    assert st_app.detect_desktop_os_platform({}, {"os_platform": "windows"}) == "windows"
+    assert st_app.detect_desktop_os_platform({"source": "macos_native_app"}, {"os_platform": "darwin"}) == "macos"
+
+    win_summary = st_app.build_desktop_permission_summary(
+        {"source": "windows_native_app"},
+        {"os_platform": "windows", "uia_available": True, "automation_status": "granted"},
+    )
+    assert win_summary["os_platform"] == "windows"
+    assert "LifeAnalytics.exe" in win_summary["expander_title"]
+    assert "Windows UI Automation" in win_summary["bullets_markdown"]
+    assert "WASAPI" in win_summary["bullets_markdown"]
+    assert win_summary["needs_attention"] is False
+
+    win_fallback_summary = st_app.build_desktop_permission_summary(
+        {"source": "windows_native_app"},
+        {"uia_available": False, "automation_status": "denied"},
+    )
+    assert win_fallback_summary["needs_attention"] is True
+
+    mac_summary = st_app.build_desktop_permission_summary(
+        {"source": "macos_native_app"},
+        {"os_platform": "macos", "ax_trusted": True, "automation_status": "granted"},
+    )
+    assert mac_summary["os_platform"] == "macos"
+    assert "Accessibility" in mac_summary["bullets_markdown"]
+    assert mac_summary["needs_attention"] is False
+
+    # 1. Primary cross-platform endpoint `/api/v1/desktop/request-permissions` succeeds
+    posted_calls: list[tuple[str, dict[str, object]]] = []
+
+    class _Resp:
+        def __init__(self, status_code: int) -> None:
+            self.status_code = status_code
+            self.ok = 200 <= status_code < 300
+
+    def _post_desktop_ok(url: str, **kwargs: object) -> _Resp:
+        body = dict(kwargs.get("json") or {})  # type: ignore[arg-type]
+        posted_calls.append((url, body))
+        return _Resp(200)
+
+    monkeypatch.setattr(st_app._http, "post", _post_desktop_ok)
+    assert st_app.trigger_desktop_permissions("http://127.0.0.1:8000", user_id="u_win", os_platform="windows") is True
+    assert posted_calls == [
+        (
+            "http://127.0.0.1:8000/api/v1/desktop/request-permissions",
+            {"user_id": "u_win", "os_platform": "windows", "open_settings_immediately": True},
+        )
+    ]
+
+    # 2. Legacy backend returning 404 on `/api/v1/desktop/request-permissions` falls back to `/api/v1/macos/request-permissions`
+    posted_calls.clear()
+
+    def _post_with_legacy_fallback(url: str, **kwargs: object) -> _Resp:
+        body = dict(kwargs.get("json") or {})  # type: ignore[arg-type]
+        posted_calls.append((url, body))
+        if url.endswith("/api/v1/desktop/request-permissions"):
+            return _Resp(404)
+        return _Resp(200)
+
+    monkeypatch.setattr(st_app._http, "post", _post_with_legacy_fallback)
+    assert st_app.trigger_desktop_permissions("http://127.0.0.1:8000", user_id="u_mac", os_platform="macos") is True
+    assert [u for u, _ in posted_calls] == [
+        "http://127.0.0.1:8000/api/v1/desktop/request-permissions",
+        "http://127.0.0.1:8000/api/v1/macos/request-permissions",
+    ]
+
+    # 3. Network failure returns False cleanly without raising
+    def _post_network_err(url: str, **kwargs: object) -> _Resp:
+        raise requests.ConnectionError("offline")
+
+    monkeypatch.setattr(st_app._http, "post", _post_network_err)
+    assert st_app.trigger_desktop_permissions("http://127.0.0.1:8000", user_id="u_err", os_platform="windows") is False
+

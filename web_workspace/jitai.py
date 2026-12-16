@@ -12,7 +12,7 @@ All outcome tracking is inferred from signals the backend already receives
 (heartbeats, pass requests, shield stop), so both modes are measured the same way:
 - `blocked`    : a block episode started
 - `returned`   : a productive heartbeat arrived shortly after a block
-- `pass`       : an exception pass was granted
+- `pass`       : an exception pass was granted (hard mode: the plain 2-minute snooze)
 - `shield_off` : the shield was switched off shortly after a block
 
 The functions below mutate the per-user FocusTime dict owned by the backend
@@ -56,10 +56,6 @@ def nudge_message(domain: str, remaining_sec: float, episodes: int) -> str:
     return f"Bạn có thực sự cần mở {target} ngay bây giờ?"
 
 
-def _domain_matches(domain: str, allowed: str) -> bool:
-    return bool(domain) and (domain == allowed or domain.endswith("." + allowed))
-
-
 def _log(ft: dict[str, Any], outcome: str, target: str, now: datetime, **extra: Any) -> None:
     entries = ft.setdefault("interventions", [])
     entries.append(
@@ -77,16 +73,6 @@ def _log(ft: dict[str, Any], outcome: str, target: str, now: datetime, **extra: 
 def _block_is_fresh(ft: dict[str, Any], now: datetime) -> bool:
     last = ft.get("last_block_at")
     return last is not None and (now - last).total_seconds() <= OUTCOME_WINDOW_SEC
-
-
-def has_pass(ft: dict[str, Any] | None, domain: str, now: datetime) -> bool:
-    """True while an exception pass covers `domain`."""
-    if not ft:
-        return False
-    return any(
-        expires > now and _domain_matches(domain, allowed)
-        for allowed, expires in (ft.get("passes") or {}).items()
-    )
 
 
 def record_block(ft: dict[str, Any], target: str, now: datetime) -> None:
@@ -124,25 +110,30 @@ def record_stop(ft: dict[str, Any] | None, now: datetime) -> None:
         _log(ft, "shield_off", str(ft.get("last_block_target", "")), now)
 
 
-def grant_pass(ft: dict[str, Any], domain: str, reason: str, now: datetime) -> datetime:
-    """Grant a short exception pass. Raises ValueError when the policy refuses."""
+def record_pass(ft: dict[str, Any], target: str, now: datetime, **extra: Any) -> None:
+    """Log that a target was opened for a short while (JITAI pass, or a plain snooze in hard mode)."""
+    ft["block_open"] = False
+    _log(ft, "pass", target, now, **extra)
+
+
+def grant_pass(ft: dict[str, Any], target: str, reason: str, now: datetime) -> datetime:
+    """Spend one exception pass and return its expiry. Raises ValueError when the policy refuses.
+
+    The caller stores the expiry in the backend's snooze table, which heartbeats already honour.
+    """
     if not ft.get("is_active"):
         raise ValueError("Khiên Hyper Focus hiện không bật.")
     passes_used = int(ft.get("passes_used", 0))
     if choose_friction(str(ft.get("intervention_mode", "hard")), passes_used)["tier"] != "soft":
-        raise ValueError("Phiên này đã hết thẻ ngoại lệ.")
-    clean_domain = domain.strip().lower().removeprefix("www.")
+        raise ValueError("Phiên này không còn thẻ ngoại lệ.")
+    if not target or target == "__all__":  # "__all__" is the snooze table's wildcard
+        raise ValueError("Thiếu trang cần mở.")
     clean_reason = reason.strip()
-    if not clean_domain:
-        raise ValueError("Thiếu tên miền cần mở.")
     if len(clean_reason) < MIN_REASON_CHARS:
         raise ValueError(f"Lý do cần ít nhất {MIN_REASON_CHARS} ký tự.")
-    expires = now + timedelta(seconds=PASS_SECONDS)
-    ft.setdefault("passes", {})[clean_domain] = expires
     ft["passes_used"] = passes_used + 1
-    ft["block_open"] = False
-    _log(ft, "pass", clean_domain, now, reason=clean_reason[:200])
-    return expires
+    record_pass(ft, target, now, reason=clean_reason[:200])
+    return now + timedelta(seconds=PASS_SECONDS)
 
 
 def summarize_outcomes(entries: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
@@ -163,7 +154,7 @@ def summarize_outcomes(entries: list[dict[str, Any]]) -> dict[str, dict[str, Any
     return summary
 
 
-def public_state(ft: dict[str, Any] | None, now: datetime) -> dict[str, Any]:
+def public_state(ft: dict[str, Any] | None) -> dict[str, Any]:
     """JITAI fields merged into the FocusTime state returned by the API."""
     ft = ft or {}
     mode = str(ft.get("intervention_mode", "hard"))
@@ -175,8 +166,6 @@ def public_state(ft: dict[str, Any] | None, now: datetime) -> dict[str, Any]:
         "countdown_sec": friction["countdown_sec"],
         "passes_left": friction["passes_left"],
         "block_episodes": int(ft.get("block_episodes", 0)),
-        # Clients that enforce the block locally (macOS guard) must skip these domains.
-        "exception_domains": sorted(d for d, exp in (ft.get("passes") or {}).items() if exp > now),
         "intervention_summary": summarize_outcomes(ft.get("interventions") or []),
     }
 

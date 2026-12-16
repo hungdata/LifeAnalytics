@@ -40,6 +40,7 @@ USER_STATE_FIELDS: tuple[str, ...] = (
     "shifts_date",
     "custom_blocked_apps",
     "custom_blocked_domains",
+    "unblocked_defaults",
     "rule_overrides",
     "feedback",
     "goals",
@@ -55,12 +56,16 @@ STATE_FIELDS: tuple[str, ...] = (
     "focustime_by_user",
     "custom_blocked_apps",
     "custom_blocked_domains",
+    "unblocked_defaults",
     "rule_overrides",
     "feedback",
     "goals",
 )
 
-SCHEMA_SQL = """
+SCHEMA_SQL = (
+    DEFAULT_CORE_SCHEMA_PATH.read_text(encoding="utf-8")
+    if DEFAULT_CORE_SCHEMA_PATH.is_file()
+    else """
 CREATE TABLE IF NOT EXISTS la_users (
     user_id TEXT PRIMARY KEY,
     email_hash TEXT NOT NULL DEFAULT '',
@@ -76,7 +81,7 @@ CREATE TABLE IF NOT EXISTS la_device_tokens (
     user_id TEXT NOT NULL REFERENCES la_users(user_id) ON DELETE CASCADE,
     token_hash TEXT UNIQUE NOT NULL,
     token_prefix TEXT NOT NULL,
-    device_name TEXT NOT NULL DEFAULT 'macOS / Browser',
+    device_name TEXT NOT NULL DEFAULT 'macOS / Windows / Browser',
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     last_used_at TIMESTAMPTZ,
     revoked_at TIMESTAMPTZ
@@ -116,6 +121,7 @@ CREATE TABLE IF NOT EXISTS la_state (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 """
+)
 
 
 def _strip_wrapping_quotes(val: str) -> str:

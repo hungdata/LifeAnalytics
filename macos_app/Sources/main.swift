@@ -48,6 +48,33 @@ enum LifeConfig {
     static var userDisplayName: String { setting("userDisplayName", env: "LIFE_USER_NAME", fallback: "") }
     static var isPaired: Bool { !deviceToken.isEmpty || !apiKey.isEmpty }
 
+    /// Resolve optional local `OPENAI_API_KEY` from UserDefaults, environment, or git-ignored workspace `.env`
+    /// so client-side AI YouTube fallback works seamlessly even before a cloud backend redeploy.
+    static var openAIKey: String {
+        let direct = setting("openAIKey", env: "OPENAI_API_KEY", fallback: "")
+        if !direct.isEmpty { return direct }
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let candidates = [
+            home.appendingPathComponent("Desktop/Life_analysis/.env"),
+            URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent(".env"),
+        ]
+        for fileURL in candidates {
+            guard let content = try? String(contentsOf: fileURL, encoding: .utf8) else { continue }
+            for rawLine in content.components(separatedBy: .newlines) {
+                let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard line.hasPrefix("OPENAI_API_KEY=") else { continue }
+                var val = String(line.dropFirst("OPENAI_API_KEY=".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                if (val.hasPrefix("\"") && val.hasSuffix("\"")) || (val.hasPrefix("'") && val.hasSuffix("'")) {
+                    val = String(val.dropFirst().dropLast())
+                }
+                if val.hasPrefix("sk-") && val.count > 16 {
+                    return val
+                }
+            }
+        }
+        return ""
+    }
+
     /// Attach `Authorization: Bearer` for scoped user/device tokens (`la_dev_...` / `la_sess_...`) or `X-API-Key`.
     static func authorize(_ req: inout URLRequest) {
         let token = !deviceToken.isEmpty ? deviceToken : apiKey
@@ -180,6 +207,208 @@ struct HyperFocusRules {
         "discord",
     ]
 
+    static let mixedYouTubeHosts: Set<String> = [
+        "youtube.com",
+        "www.youtube.com",
+        "m.youtube.com",
+        "youtu.be",
+    ]
+
+    enum YouTubeLocalVerdict: Equatable {
+        case allowNavigation
+        case allowStudy
+        case blockDistraction(String)
+        case ambiguous
+    }
+
+    static let youtubeStudySignals: [String] = [
+        "lộ trình", "toán", "giải tích", "vi phân", "tích phân", "đạo hàm", "ma trận", "jacobian",
+        "định thức", "vector", "phương trình", "chuỗi số", "biến đổi", "định lý", "hàm số", "cực trị",
+        "lượng giác", "logarit", "số phức", "tổ hợp", "đồ thị", "đại số", "rời rạc", "xác suất",
+        "thống kê", "hình học", "vật lý", "hóa học", "hoá học", "sinh học", "lịch sử", "địa lý",
+        "ngữ văn", "kinh tế", "tài chính", "kế toán", "triết học", "pháp luật", "y khoa", "giải phẫu",
+        "lập trình", "thuật toán", "cấu trúc dữ liệu", "khoa học máy tính", "công nghệ thông tin",
+        "trí tuệ nhân tạo", "học máy", "khoa học dữ liệu", "mạng máy tính", "hệ điều hành",
+        "cơ sở dữ liệu", "an toàn thông tin", "bài giảng", "giáo trình", "khóa học", "khoá học",
+        "chuyên đề", "ôn thi", "luyện thi", "giải đề", "chữa đề", "đề thi", "bài tập", "hướng dẫn",
+        "kiến thức", "khoa học", "nghiên cứu", "tài liệu", "phương pháp học", "tự học", "học tiếng",
+        "tiếng anh", "tiếng nhật", "tiếng trung", "tiếng hàn", "ngữ pháp", "từ vựng", "ielts", "toeic",
+        "toefl", "jlpt", "hsk", "topik", "sat", "python", "javascript", "typescript", "java", "c++",
+        "c#", "golang", "rust", "swift", "kotlin", "sql", "postgresql", "mongodb", "docker",
+        "kubernetes", "linux", "git", "github", "fastapi", "django", "react", "nextjs", "next.js",
+        "nodejs", "node.js", "flutter", "aws", "algorithm", "data structure", "system design",
+        "machine learning", "deep learning", "neural network", "linear algebra", "calculus",
+        "discrete math", "statistics", "probability", "physics", "chemistry", "biology", "economics",
+        "lecture", "tutorial", "course", "full course", "crash course", "lesson", "seminar", "workshop",
+        "documentary", "study with me", "pomodoro", "lofi study", "nhạc học bài", "nhạc tập trung",
+        "mit opencourseware", "stanford", "harvard", "cs50", "3blue1brown", "freecodecamp", "fireship",
+        "khan academy", "veritasium", "ted-ed", "coursera", "udemy", "28tech", "howkteam", "f8 official",
+        "vietjack", "hocmai", "vuihoc", "tuyensinh247", "unity", "unreal engine", "godot", "pygame",
+        "gamedev", "game development", "lập trình game", "blender", "drone", "arduino", "esp32",
+        "raspberry pi", "robotics", "iot",
+    ]
+
+    static let youtubeGamingAndEntertainmentSignals: [String] = [
+        "valorant", "league of legends", "liên minh huyền thoại", "lmht", "liên quân", "arena of valor",
+        "tốc chiến", "wild rift", "pubg", "free fire", "genshin impact", "genshin", "honkai",
+        "star rail", "wuthering waves", "zenless zone zero", "minecraft", "roblox", "cs:go",
+        "counter-strike", "dota 2", "dota2", "elden ring", "black myth", "wukong", "gta 5", "gta v",
+        "fc online", "fifa", "đấu trường chân lý", "fortnite", "apex legends", "overwatch", "warzone",
+        "clash royale", "clash of clans", "brawl stars", "play together", "mobile legends", "naraka",
+        "gameplay", "walkthrough", "playthrough", "let's play", "lets play", "speedrun", "leo rank",
+        "thách đấu", "highlight game", "stream game", "livestream game", "trực tiếp game", "chơi game",
+        "cày thuê", "gacha", "roll banner", "esports", "chung kết thế giới", "cktg", "mixigaming",
+        "độ mixi", "cris devil gamer", "thầy giáo ba", "pewpew", "official mv", "music video",
+        "karaoke", "nhạc remix", "vinahouse", "nonstop", "rap việt", "anh trai say hi",
+        "anh trai vượt ngàn chông gai", "2 ngày 1 đêm", "running man", "phim hài", "danh hài",
+        "thách thức danh hài", "faptv", "ghiền mì gõ", "kem xôi", "gameshow", "game show",
+        "sân khấu hài", "tiểu phẩm hài", "clip hài", "video hài", "hài tết", "hài hước",
+        "nhịn cười", "cười xỉu", "sitcom", "web drama", "nhạc chế", "parody", "trấn thành",
+        "trường giang", "việt hương", "hoài linh", "lê dương bảo lâm", "mạc văn khoa", "huỳnh phương",
+        "thái vũ", "vinh râu", "phim hành động", "phim ngôn tình", "phim chiếu rạp", "review phim",
+        "tóm tắt phim", "tấu hài", "hài kịch", "hài độc thoại", "funny clip", "funny moments",
+        "try not to laugh", "prank", "troll", "mukbang", "asmr eating", "showbiz", "drama", "scandal",
+        "hóng biến", "tiktok dance", "tiktok compilation", "reaction video",
+    ]
+
+    static let youtubeDistractingGenres: Set<String> = [
+        "entertainment", "comedy", "gaming", "film & animation", "music", "sports",
+    ]
+
+    static let youtubeEducationalGenres: Set<String> = [
+        "education", "science & technology",
+    ]
+
+    static func isMixedYouTubeHost(_ rawDomain: String) -> Bool {
+        let clean = rawDomain.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return mixedYouTubeHosts.contains(clean)
+    }
+
+    static func extractYouTubeSearchQuery(from rawURL: String) -> String {
+        let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        let normalized = trimmed.contains("://") ? trimmed : "https://\(trimmed)"
+        guard let comps = URLComponents(string: normalized) else { return "" }
+        if let q = comps.queryItems?.first(where: { ["search_query", "q"].contains($0.name.lowercased()) })?.value {
+            return q.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return ""
+    }
+
+    static func stripYouTubeChrome(from rawTitle: String) -> String {
+        var s = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let r = s.range(of: #"^\(\d+\)\s*"#, options: .regularExpression) {
+            s.removeSubrange(r)
+        }
+        if let r = s.range(of: #"\s*[-\u2013\u2014]\s*YouTube.*$"#, options: [.regularExpression, .caseInsensitive]) {
+            s.removeSubrange(r)
+        }
+        return s.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func evaluateYouTubeLink(
+        url: String,
+        domain: String,
+        windowTitle: String,
+        oembedTitle: String = "",
+        oembedAuthor: String = "",
+        genre: String = "",
+        keywords: String = ""
+    ) -> YouTubeLocalVerdict {
+        let urlLower = url.lowercased()
+        let domLower = domain.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let rawTitleLower = windowTitle.lowercased()
+
+        if urlLower.contains("youtube.com/shorts")
+            || urlLower.contains("youtu.be/shorts")
+            || domLower == "youtube.com/shorts"
+            || rawTitleLower.contains("#shorts")
+            || rawTitleLower.contains("youtube shorts") {
+            return .blockDistraction("youtube.com/shorts")
+        }
+        if domLower == "gaming.youtube.com" || urlLower.contains("gaming.youtube.com") {
+            return .blockDistraction("gaming.youtube.com")
+        }
+
+        let vid = extractYouTubeVideoID(from: url)
+        let searchQ = extractYouTubeSearchQuery(from: url).lowercased()
+        let cleanTitle = stripYouTubeChrome(from: windowTitle).lowercased()
+        let combined = [cleanTitle, oembedTitle.lowercased(), oembedAuthor.lowercased(), keywords.lowercased(), searchQ]
+            .filter { !$0.isEmpty && $0 != "youtube" }
+            .joined(separator: " ")
+
+        if vid == nil && combined.isEmpty && genre.isEmpty {
+            return .allowNavigation
+        }
+
+        let hasStudy = youtubeStudySignals.contains { combined.contains($0) }
+        let hasGameOrEnt = youtubeGamingAndEntertainmentSignals.contains { combined.contains($0) }
+
+        if hasStudy && !hasGameOrEnt {
+            return .allowStudy
+        }
+        if hasGameOrEnt && !hasStudy {
+            if let v = vid {
+                return .blockDistraction("youtube.com/watch?v=\(v)")
+            }
+            return .blockDistraction("YouTube (Game / Giải trí)")
+        }
+
+        let genreLower = genre.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !genreLower.isEmpty {
+            if youtubeEducationalGenres.contains(genreLower) {
+                return .allowStudy
+            }
+            if youtubeDistractingGenres.contains(genreLower) && !hasStudy {
+                if let v = vid {
+                    return .blockDistraction("youtube.com/watch?v=\(v)")
+                }
+                return .blockDistraction("YouTube (Game / Giải trí)")
+            }
+        }
+
+        if vid == nil {
+            return .allowNavigation
+        }
+        return .ambiguous
+    }
+
+    static func extractYouTubeVideoID(from rawURL: String) -> String? {
+        let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let normalized = trimmed.contains("://") ? trimmed : "https://\(trimmed)"
+        guard let comps = URLComponents(string: normalized),
+              let rawHost = comps.host?.lowercased() else {
+            return nil
+        }
+        let host = rawHost.hasPrefix("www.") ? String(rawHost.dropFirst(4)) : rawHost
+        guard host == "youtube.com" || host.hasSuffix(".youtube.com") || host == "youtu.be" else {
+            return nil
+        }
+        let segments = comps.path.split(separator: "/").map(String.init)
+        var candidate: String? = nil
+
+        if host == "youtu.be", let first = segments.first {
+            if first.lowercased() == "shorts", segments.count >= 2 {
+                candidate = segments[1]
+            } else {
+                candidate = first
+            }
+        } else {
+            if let vItem = comps.queryItems?.first(where: { $0.name.lowercased() == "v" })?.value, !vItem.isEmpty {
+                candidate = vItem
+            } else if segments.count >= 2,
+                      ["shorts", "live", "embed", "v"].contains(segments[0].lowercased()) {
+                candidate = segments[1]
+            }
+        }
+
+        guard let vid = candidate, vid.count >= 6, vid.count <= 20 else { return nil }
+        let allowed = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-")
+        guard vid.unicodeScalars.allSatisfy({ allowed.contains($0) }) else { return nil }
+        return vid
+    }
+
     static func matchBlockedTarget(
         snap: NativeObservation,
         blockLevel: Int,
@@ -237,14 +466,45 @@ struct HyperFocusRules {
             }
         }
 
-        // 2. Web & Browser Distractions (Domains, YouTube Shorts, Dynamic AI Targets, AXTitle Markers)
-        if urlLower.contains("youtube.com/shorts") {
+        // 2. Web & Browser Distractions (Domains, YouTube Shorts, Per-Video AI YouTube Targets, AXTitle Markers)
+        if urlLower.contains("youtube.com/shorts")
+            || urlLower.contains("youtu.be/shorts")
+            || domLower == "youtube.com/shorts" {
             return "youtube.com/shorts"
         }
+        if domLower == "gaming.youtube.com" || urlLower.contains("gaming.youtube.com") {
+            return "gaming.youtube.com"
+        }
 
-        let allL1Domains = Set(level1Domains + extraDomains.map { $0.lowercased() }).union(dynamicTargets)
+        if isMixedYouTubeHost(domLower) {
+            if titleLower.contains("#shorts") || titleLower.contains("youtube shorts") {
+                return "youtube.com/shorts"
+            }
+            // Check per-video dynamic AI / custom blocklist FIRST before keyword rules
+            if let vid = extractYouTubeVideoID(from: snap.url) {
+                let vidLower = vid.lowercased()
+                let customMatched = extraDomains.contains { rawItem in
+                    let item = rawItem.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    return !item.isEmpty && !isMixedYouTubeHost(item) && item.contains(vidLower)
+                }
+                if dynamicTargets.contains("yt:v:\(vidLower)") || customMatched {
+                    return "youtube.com/watch?v=\(vid)"
+                }
+            } else if !titleLower.isEmpty && dynamicTargets.contains("yt:t:\(titleLower)") {
+                return "YouTube (Game / Giải trí)"
+            }
+            let localVerdict = evaluateYouTubeLink(url: snap.url, domain: domLower, windowTitle: snap.window_title)
+            if case .blockDistraction(let reasonTarget) = localVerdict {
+                return reasonTarget
+            }
+            return nil
+        }
+
+        let allL1Domains = Set(level1Domains + extraDomains.map { $0.lowercased() })
+            .union(dynamicTargets)
+            .subtracting(mixedYouTubeHosts)
         if !domLower.isEmpty {
-            for bd in allL1Domains where !bd.isEmpty {
+            for bd in allL1Domains where !bd.isEmpty && !bd.hasPrefix("yt:") {
                 if domLower == bd || domLower.hasSuffix("." + bd) {
                     return domLower
                 }
@@ -294,6 +554,109 @@ struct NativeObservation: Codable {
     let automation_status: String
     let supported_browsers_count: Int
     let timestamp: String
+}
+
+struct YouTubeRichMetadata {
+    let title: String
+    let author: String
+    let genre: String
+    let keywords: String
+}
+
+final class YouTubeOEmbedResolver {
+    static let shared = YouTubeOEmbedResolver()
+    private var cache: [String: YouTubeRichMetadata] = [:]
+    private let lock = NSLock()
+
+    private static func firstRegexGroup(_ pattern: String, in text: String) -> String {
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return "" }
+        let ns = text as NSString
+        guard let match = regex.firstMatch(in: text, options: [], range: NSRange(location: 0, length: ns.length)),
+              match.numberOfRanges >= 2 else { return "" }
+        return ns.substring(with: match.range(at: 1))
+            .replacingOccurrences(of: "\\u0026", with: "&")
+            .replacingOccurrences(of: "&amp;", with: "&")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    func resolveRich(videoID: String, timeoutSec: TimeInterval = 1.8) -> YouTubeRichMetadata {
+        let key = videoID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else {
+            return YouTubeRichMetadata(title: "", author: "", genre: "", keywords: "")
+        }
+
+        lock.lock()
+        if let hit = cache[key] {
+            lock.unlock()
+            return hit
+        }
+        lock.unlock()
+
+        let watchURL = "https://www.youtube.com/watch?v=\(key)"
+        var oembedTitle = ""
+        var oembedAuthor = ""
+        var pageGenre = ""
+        var pageKeywords = ""
+
+        let group = DispatchGroup()
+
+        if let encoded = watchURL.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+           let endpoint = URL(string: "https://www.youtube.com/oembed?url=\(encoded)&format=json") {
+            var req = URLRequest(url: endpoint)
+            req.timeoutInterval = timeoutSec
+            group.enter()
+            URLSession.shared.dataTask(with: req) { data, resp, _ in
+                defer { group.leave() }
+                guard let http = resp as? HTTPURLResponse, http.statusCode == 200,
+                      let data = data,
+                      let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                    return
+                }
+                oembedTitle = ((json["title"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                oembedAuthor = ((json["author_name"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            }.resume()
+        }
+
+        if let pageURL = URL(string: watchURL) {
+            var pageReq = URLRequest(url: pageURL)
+            pageReq.timeoutInterval = timeoutSec
+            pageReq.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
+            pageReq.setValue("en-US,en;q=0.9", forHTTPHeaderField: "Accept-Language")
+            group.enter()
+            URLSession.shared.dataTask(with: pageReq) { data, resp, _ in
+                defer { group.leave() }
+                guard let http = resp as? HTTPURLResponse, http.statusCode == 200,
+                      let data = data else { return }
+                let slice = data.count > 350_000 ? data.prefix(350_000) : data[...]
+                guard let html = String(data: Data(slice), encoding: .utf8) else { return }
+                let g1 = Self.firstRegexGroup(#"itemprop="genre"\s+content="([^"]+)""#, in: html)
+                let g2 = g1.isEmpty ? Self.firstRegexGroup(#""category"\s*:\s*"([^"]+)""#, in: html) : g1
+                pageGenre = g2
+                pageKeywords = String(Self.firstRegexGroup(#"<meta\s+name="keywords"\s+content="([^"]+)""#, in: html).prefix(260))
+            }.resume()
+        }
+
+        _ = group.wait(timeout: .now() + timeoutSec + 0.25)
+        let meta = YouTubeRichMetadata(
+            title: oembedTitle,
+            author: oembedAuthor,
+            genre: pageGenre,
+            keywords: pageKeywords
+        )
+
+        lock.lock()
+        if cache.count >= 1024, let firstKey = cache.keys.first {
+            cache.removeValue(forKey: firstKey)
+        }
+        cache[key] = meta
+        lock.unlock()
+        return meta
+    }
+
+    func resolve(videoID: String, timeoutSec: TimeInterval = 1.8) -> (title: String, author: String) {
+        let rich = resolveRich(videoID: videoID, timeoutSec: timeoutSec)
+        return (rich.title, rich.author)
+    }
 }
 
 final class MacOSCollectorEngine {
@@ -705,7 +1068,8 @@ final class MacOSCollectorEngine {
     func redirectBrowserTabToURL(
         bundleID: String,
         targetURL: String,
-        skipIfURLContains: String?
+        skipIfURLContains: String?,
+        onlyIfURLContains: String? = nil
     ) -> Bool {
         guard BrowserRegistry.allSupportedBundleIDs.contains(bundleID) else { return false }
         let escapedBid = appleScriptEscaped(bundleID)
@@ -715,21 +1079,42 @@ final class MacOSCollectorEngine {
         let script: String
         if let skip = skipIfURLContains, !skip.isEmpty {
             let escapedSkip = appleScriptEscaped(skip)
-            script = """
-            tell application id "\(escapedBid)"
-                if (count of windows) > 0 then
-                    set curU to URL of \(tabProp) of front window
-                    if curU does not contain "\(escapedSkip)" then
-                        set URL of \(tabProp) of front window to "\(escapedURL)"
-                        return "redirected"
+            if let mustContain = onlyIfURLContains, !mustContain.isEmpty {
+                let escapedMust = appleScriptEscaped(mustContain)
+                script = """
+                tell application id "\(escapedBid)"
+                    if (count of windows) > 0 then
+                        set curU to URL of \(tabProp) of front window
+                        if curU contains "\(escapedSkip)" then
+                            return "already_safe"
+                        else if curU contains "\(escapedMust)" then
+                            set URL of \(tabProp) of front window to "\(escapedURL)"
+                            return "redirected"
+                        else
+                            return "tab_changed"
+                        end if
                     else
-                        return "already_safe"
+                        return "no_window"
                     end if
-                else
-                    return "no_window"
-                end if
-            end tell
-            """
+                end tell
+                """
+            } else {
+                script = """
+                tell application id "\(escapedBid)"
+                    if (count of windows) > 0 then
+                        set curU to URL of \(tabProp) of front window
+                        if curU does not contain "\(escapedSkip)" then
+                            set URL of \(tabProp) of front window to "\(escapedURL)"
+                            return "redirected"
+                        else
+                            return "already_safe"
+                        end if
+                    else
+                        return "no_window"
+                    end if
+                end tell
+                """
+            }
         } else {
             script = """
             tell application id "\(escapedBid)"
@@ -762,14 +1147,19 @@ final class MacOSCollectorEngine {
 
     /// Layer 1 Blocker: Redirects distracting browser tab to the real `deep-work-time` cloud shield page.
     @discardableResult
-    func redirectDistractingBrowserTab(bundleID: String, blockedDomain: String) -> Bool {
+    func redirectDistractingBrowserTab(
+        bundleID: String,
+        blockedDomain: String,
+        onlyIfURLContains: String? = nil
+    ) -> Bool {
         guard BrowserRegistry.allSupportedBundleIDs.contains(bundleID) else { return false }
         let encoded = blockedDomain.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? blockedDomain
         let shieldURL = "\(LifeConfig.dashboardURL)/?focustime_blocked=1&domain=\(encoded)"
         return redirectBrowserTabToURL(
             bundleID: bundleID,
             targetURL: shieldURL,
-            skipIfURLContains: "focustime_blocked=1"
+            skipIfURLContains: "focustime_blocked=1",
+            onlyIfURLContains: onlyIfURLContains
         )
     }
 
@@ -1281,6 +1671,9 @@ final class AgentViewModel: ObservableObject {
     @Published var serverBlockedDomains: [String] = HyperFocusRules.level1Domains
     @Published var serverBlockedApps: [String] = ["Chess", "Steam", "Epic Games Launcher", "Roblox", "Minecraft", "TV"]
     @Published var dynamicBlockedTargets: Set<String> = []
+    private var approvedYouTubeVideos: Set<String> = []
+    private var inFlightYouTubeVideos: Set<String> = []
+    private let ytInspectLock = NSLock()
     @Published var selectedMinutes: Int = 30
     @Published var selectedBlockLevel: Int = 1
     @Published var pausedUntil: Date? = nil
@@ -1363,10 +1756,23 @@ final class AgentViewModel: ObservableObject {
             .contains(where: { !domL.isEmpty && (domL == $0 || domL.hasSuffix("." + $0)) }) {
             liveLevel = -2
             liveCategory = "Social Media"
-        } else if ["netflix.com", "twitch.tv", "chess.com", "lichess.org", "youtube.com/shorts"]
-            .contains(where: { combined.contains($0) }) {
+        } else if ["netflix.com", "twitch.tv", "chess.com", "lichess.org", "youtube.com/shorts", "gaming.youtube.com"]
+            .contains(where: { combined.contains($0) || snap.url.lowercased().contains($0) }) {
             liveLevel = -2
             liveCategory = "Entertainment"
+        } else if HyperFocusRules.isMixedYouTubeHost(domL) {
+            let ytStudy = ["lecture", "bài giảng", "giáo trình", "khóa học", "lập trình", "python", "algorithm", "thuật toán", "calculus", "giải tích", "linear algebra", "ielts", "toeic", "jlpt", "tutorial", "course", "ôn thi", "giải đề"]
+            let ytGame = ["valorant", "league of legends", "liên minh", "liên quân", "minecraft", "roblox", "genshin", "gameplay", "stream game", "mixigaming", "official mv", "review phim", "phim hài", "#shorts"]
+            if ytGame.contains(where: { combined.contains($0) }) && !ytStudy.contains(where: { combined.contains($0) }) {
+                liveLevel = -2
+                liveCategory = "Entertainment"
+            } else if ytStudy.contains(where: { combined.contains($0) }) {
+                liveLevel = 2
+                liveCategory = "Education"
+            } else {
+                liveLevel = 0
+                liveCategory = "Neutral"
+            }
         } else if ["zalo", "messenger", "telegram", "discord"]
             .contains(where: { combined.contains($0) }) {
             liveLevel = -1
@@ -1738,10 +2144,194 @@ final class AgentViewModel: ObservableObject {
                 }
                 self.recordBlockedAttemptOnServer(target: matchedTarget)
             } else if snap.bundle_id != "io.hungdata.LifeAnalytics" {
+                if HyperFocusRules.isMixedYouTubeHost(snap.domain),
+                   let ytVid = HyperFocusRules.extractYouTubeVideoID(from: snap.url) {
+                    let vidLow = ytVid.lowercased()
+                    self.ytInspectLock.lock()
+                    let alreadyKnown = self.approvedYouTubeVideos.contains(vidLow)
+                        || self.inFlightYouTubeVideos.contains(vidLow)
+                        || dynTargets.contains("yt:v:\(vidLow)")
+                    self.ytInspectLock.unlock()
+                    if !alreadyKnown {
+                        let quickVerdict = HyperFocusRules.evaluateYouTubeLink(
+                            url: snap.url,
+                            domain: snap.domain,
+                            windowTitle: snap.window_title
+                        )
+                        if case .allowStudy = quickVerdict {
+                            self.ytInspectLock.lock()
+                            self.approvedYouTubeVideos.insert(vidLow)
+                            self.ytInspectLock.unlock()
+                        } else if case .ambiguous = quickVerdict {
+                            self.inspectAmbiguousYouTubeVideoAsync(snap: snap, videoID: ytVid)
+                        }
+                    }
+                }
                 DispatchQueue.main.async {
                     if let front = NSWorkspace.shared.frontmostApplication,
                        front.bundleIdentifier == snap.bundle_id && !BrowserRegistry.allSupportedBundleIDs.contains(snap.bundle_id) {
                         self.lastProductiveApp = front
+                    }
+                }
+            }
+        }
+    }
+
+    /// Inspect an unfamiliar YouTube watch link via Backend `/api/v1/ai/classify-youtube`,
+    /// OpenAI `gpt-4o-mini` fallback, and YouTube official `genre`/`keywords` metadata (once per `videoID`).
+    private func inspectAmbiguousYouTubeVideoAsync(snap: NativeObservation, videoID: String) {
+        let vidLow = videoID.lowercased()
+        ytInspectLock.lock()
+        if approvedYouTubeVideos.contains(vidLow) || inFlightYouTubeVideos.contains(vidLow) {
+            ytInspectLock.unlock()
+            return
+        }
+        inFlightYouTubeVideos.insert(vidLow)
+        ytInspectLock.unlock()
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            defer {
+                self?.ytInspectLock.lock()
+                self?.inFlightYouTubeVideos.remove(vidLow)
+                self?.ytInspectLock.unlock()
+            }
+            guard let self = self else { return }
+
+            let richMeta = YouTubeOEmbedResolver.shared.resolveRich(videoID: videoID)
+            var decidedShouldBlock: Bool? = nil
+
+            // 1. Try Backend AI YouTube Classifier endpoint first
+            if let clsURL = URL(string: "\(self.backendURL)/api/v1/ai/classify-youtube") {
+                var req = URLRequest(url: clsURL)
+                LifeConfig.authorize(&req)
+                req.httpMethod = "POST"
+                req.timeoutInterval = 3.5
+                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                req.httpBody = try? JSONSerialization.data(
+                    withJSONObject: [
+                        "user_id": "local_user",
+                        "url": snap.url,
+                        "window_title": richMeta.title.isEmpty ? snap.window_title : richMeta.title,
+                        "prefer_ai": true,
+                    ]
+                )
+                let sem = DispatchSemaphore(value: 0)
+                URLSession.shared.dataTask(with: req) { data, resp, _ in
+                    defer { sem.signal() }
+                    guard let http = resp as? HTTPURLResponse, http.statusCode == 200,
+                          let data = data,
+                          let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                          let blk = json["should_block_in_focustime"] as? Bool else {
+                        return
+                    }
+                    decidedShouldBlock = blk
+                }.resume()
+                _ = sem.wait(timeout: .now() + 3.7)
+            }
+
+            // 2. Fallback to direct OpenAI `gpt-4o-mini` if Backend endpoint is not deployed yet
+            if decidedShouldBlock == nil {
+                let oaiKey = LifeConfig.openAIKey
+                if !oaiKey.isEmpty, let oaiURL = URL(string: "https://api.openai.com/v1/chat/completions") {
+                    let effTitle = richMeta.title.isEmpty ? snap.window_title : richMeta.title
+                    let prompt = """
+                    Phân loại video YouTube cho chế độ tập trung học tập (Hyper Focus).
+                    URL: https://www.youtube.com/watch?v=\(videoID)
+                    YouTube Genre: \(richMeta.genre)
+                    Channel: \(richMeta.author)
+                    Title: \(effTitle)
+                    Keywords: \(richMeta.keywords)
+                    Trả về JSON: {"should_block": true hoặc false, "productivity_level": 2 hoặc 0 hoặc -2}
+                    (true / -2 nếu là chơi game, hài kịch, gameshow, phim, MV ca nhạc giải trí, drama, vlog giải trí; false / +2 nếu là học tập, bài giảng, toán, khoa học, lập trình, ngoại ngữ, kỹ thuật, nghiên cứu).
+                    """
+                    var req = URLRequest(url: oaiURL)
+                    req.httpMethod = "POST"
+                    req.timeoutInterval = 4.5
+                    req.setValue("Bearer \(oaiKey)", forHTTPHeaderField: "Authorization")
+                    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                    req.httpBody = try? JSONSerialization.data(
+                        withJSONObject: [
+                            "model": "gpt-4o-mini",
+                            "temperature": 0.1,
+                            "response_format": ["type": "json_object"],
+                            "messages": [
+                                ["role": "system", "content": "You are a precise YouTube study-vs-entertainment JSON classifier."],
+                                ["role": "user", "content": prompt],
+                            ],
+                        ]
+                    )
+                    let sem = DispatchSemaphore(value: 0)
+                    URLSession.shared.dataTask(with: req) { data, resp, _ in
+                        defer { sem.signal() }
+                        guard let http = resp as? HTTPURLResponse, http.statusCode == 200,
+                              let data = data,
+                              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                              let choices = root["choices"] as? [[String: Any]],
+                              let msg = choices.first?["message"] as? [String: Any],
+                              let content = msg["content"] as? String,
+                              let contentData = content.data(using: .utf8),
+                              let parsed = try? JSONSerialization.jsonObject(with: contentData) as? [String: Any] else {
+                            return
+                        }
+                        if let blk = parsed["should_block"] as? Bool {
+                            decidedShouldBlock = blk
+                        } else if let lvl = parsed["productivity_level"] as? Int {
+                            decidedShouldBlock = (lvl <= -2)
+                        }
+                    }.resume()
+                    _ = sem.wait(timeout: .now() + 4.7)
+                }
+            }
+
+            // 3. Fallback to rich YouTube metadata (`genre` + `keywords` + `author` + `title`)
+            if decidedShouldBlock == nil {
+                let verdict = HyperFocusRules.evaluateYouTubeLink(
+                    url: snap.url,
+                    domain: snap.domain,
+                    windowTitle: snap.window_title,
+                    oembedTitle: richMeta.title,
+                    oembedAuthor: richMeta.author,
+                    genre: richMeta.genre,
+                    keywords: richMeta.keywords
+                )
+                if case .blockDistraction = verdict {
+                    decidedShouldBlock = true
+                } else {
+                    decidedShouldBlock = false
+                }
+            }
+
+            guard decidedShouldBlock == true else {
+                self.ytInspectLock.lock()
+                self.approvedYouTubeVideos.insert(vidLow)
+                self.ytInspectLock.unlock()
+                return
+            }
+
+            let targetLabel = "youtube.com/watch?v=\(videoID)"
+            DispatchQueue.main.async {
+                self.dynamicBlockedTargets.insert("yt:v:\(vidLow)")
+                guard self.focusTimeActive,
+                      !self.isPaused,
+                      Date() >= self.graceCooldownUntil else {
+                    return
+                }
+                self.guardQueue.async {
+                    let isBrowser = BrowserRegistry.allSupportedBundleIDs.contains(snap.bundle_id)
+                    var redirectSucceeded = false
+                    if isBrowser && !snap.bundle_id.isEmpty {
+                        redirectSucceeded = MacOSCollectorEngine.shared.redirectDistractingBrowserTab(
+                            bundleID: snap.bundle_id,
+                            blockedDomain: targetLabel,
+                            onlyIfURLContains: videoID
+                        )
+                    }
+                    if redirectSucceeded {
+                        DispatchQueue.main.async {
+                            self.blockedAttempts += 1
+                            self.markShieldGraceCooldown(seconds: 1.2)
+                        }
+                        self.recordBlockedAttemptOnServer(target: targetLabel)
                     }
                 }
             }
@@ -1831,9 +2421,9 @@ final class AgentViewModel: ObservableObject {
                let shouldBlock = ft["should_block"] as? Bool,
                shouldBlock,
                snap.bundle_id != "io.hungdata.LifeAnalytics" {
-                let targetName = (snap.domain.isEmpty ? snap.app_name : snap.domain)
+                let rawBaseTarget = (snap.domain.isEmpty ? snap.app_name : snap.domain)
                     .trimmingCharacters(in: .whitespacesAndNewlines)
-                let cleanLower = targetName.lowercased()
+                let cleanLower = rawBaseTarget.lowercased()
                 let dashHost = LifeConfig.dashboardHost
                 let safeHost = LifeConfig.safeReturnHost
                 let isSafeExempt = cleanLower.isEmpty
@@ -1848,6 +2438,66 @@ final class AgentViewModel: ObservableObject {
                     return
                 }
 
+                let isMixedYT = HyperFocusRules.isMixedYouTubeHost(snap.domain)
+                let ytVid = isMixedYT ? HyperFocusRules.extractYouTubeVideoID(from: snap.url) : nil
+                let srvTarget = ((ft["blocked_target"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let srvDynKey = ((ft["dynamic_block_key"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let hasPerLinkServerEngine = (json["classification_source"] as? String) != nil || !srvTarget.isEmpty
+
+                let targetName: String
+                let dynKeyToInsert: String
+                if isMixedYT {
+                    var richMeta = YouTubeRichMetadata(title: "", author: "", genre: "", keywords: "")
+                    if let vid = ytVid {
+                        richMeta = YouTubeOEmbedResolver.shared.resolveRich(videoID: vid)
+                    }
+                    let localVerdict = HyperFocusRules.evaluateYouTubeLink(
+                        url: snap.url,
+                        domain: snap.domain,
+                        windowTitle: snap.window_title,
+                        oembedTitle: richMeta.title,
+                        oembedAuthor: richMeta.author,
+                        genre: richMeta.genre,
+                        keywords: richMeta.keywords
+                    )
+
+                    // Never block YouTube navigation or confirmed study videos (even if an older cloud server lacks per-link AI)
+                    switch localVerdict {
+                    case .allowNavigation, .allowStudy:
+                        return
+                    case .ambiguous:
+                        if !hasPerLinkServerEngine {
+                            if let vid = ytVid {
+                                self.inspectAmbiguousYouTubeVideoAsync(snap: snap, videoID: vid)
+                            }
+                            return
+                        }
+                    case .blockDistraction:
+                        break
+                    }
+
+                    if !srvTarget.isEmpty && !HyperFocusRules.isMixedYouTubeHost(srvTarget) {
+                        targetName = srvTarget
+                    } else if case .blockDistraction(let localTarget) = localVerdict {
+                        targetName = localTarget
+                    } else if let vid = ytVid {
+                        targetName = "youtube.com/watch?v=\(vid)"
+                    } else {
+                        targetName = "YouTube (Game / Giải trí)"
+                    }
+                    if !srvDynKey.isEmpty {
+                        dynKeyToInsert = srvDynKey
+                    } else if let vid = ytVid {
+                        dynKeyToInsert = "yt:v:\(vid.lowercased())"
+                    } else {
+                        let cleanT = snap.window_title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                        dynKeyToInsert = (!cleanT.isEmpty && cleanT != "youtube") ? "yt:t:\(cleanT)" : ""
+                    }
+                } else {
+                    targetName = !srvTarget.isEmpty ? srvTarget : rawBaseTarget
+                    dynKeyToInsert = cleanLower
+                }
+
                 let isBrowser = BrowserRegistry.allSupportedBundleIDs.contains(snap.bundle_id)
                 DispatchQueue.main.async {
                     guard self.focusTimeActive,
@@ -1856,13 +2506,16 @@ final class AgentViewModel: ObservableObject {
                           NSWorkspace.shared.frontmostApplication?.bundleIdentifier == snap.bundle_id else {
                         return
                     }
-                    self.dynamicBlockedTargets.insert(cleanLower)
+                    if !dynKeyToInsert.isEmpty && !HyperFocusRules.isMixedYouTubeHost(dynKeyToInsert) {
+                        self.dynamicBlockedTargets.insert(dynKeyToInsert)
+                    }
                     self.guardQueue.async {
                         var redirectSucceeded = false
                         if isBrowser && !snap.bundle_id.isEmpty {
                             redirectSucceeded = MacOSCollectorEngine.shared.redirectDistractingBrowserTab(
                                 bundleID: snap.bundle_id,
-                                blockedDomain: targetName
+                                blockedDomain: targetName,
+                                onlyIfURLContains: ytVid
                             )
                         }
                         DispatchQueue.main.async {
@@ -1877,6 +2530,18 @@ final class AgentViewModel: ObservableObject {
                             }
                             if isBrowser && redirectSucceeded {
                                 self.markShieldGraceCooldown(seconds: 1.2)
+                            } else if isBrowser && isMixedYT && ytVid != nil {
+                                // On YouTube, if redirect skipped because tab already switched to another study video, avoid stale shield
+                                let currentSnap = MacOSCollectorEngine.shared.captureSnapshot(enrichBrowser: true)
+                                if HyperFocusRules.extractYouTubeVideoID(from: currentSnap.url)?.lowercased() == ytVid?.lowercased()
+                                    && !HyperFocusShieldController.shared.isVisible {
+                                    HyperFocusShieldController.shared.presentShield(
+                                        blockedTarget: targetName,
+                                        offendingBundleID: snap.bundle_id,
+                                        offendingPID: snap.pid,
+                                        vm: self
+                                    )
+                                }
                             } else if !HyperFocusShieldController.shared.isVisible {
                                 HyperFocusShieldController.shared.presentShield(
                                     blockedTarget: targetName,
@@ -3275,6 +3940,98 @@ if CommandLine.arguments.contains("--verify-shield-self-test") {
     let escaped = MacOSCollectorEngine.shared.appleScriptEscaped(#"https://example.com/?q="a"\b"#)
     if escaped != #"https://example.com/?q=\"a\"\\b"# {
         fail("Unexpected AppleScript escape output: \(escaped)")
+    }
+
+    // Native YouTube Per-Link Study vs. Gaming Self-Tests
+    let ytHomeSnap = makeSnap(
+        app: "Google Chrome",
+        bundleID: "com.google.Chrome",
+        domain: "youtube.com",
+        title: "YouTube",
+        url: "https://www.youtube.com/"
+    )
+    if let hit = HyperFocusRules.matchBlockedTarget(
+        snap: ytHomeSnap,
+        blockLevel: 2,
+        extraDomains: ["youtube.com"],
+        extraApps: [],
+        dynamicTargets: ["youtube.com"]
+    ) {
+        fail("Expected YouTube Home not to be blocked, got \(hit)")
+    }
+
+    let ytDiscreteMathSnap = makeSnap(
+        app: "Google Chrome",
+        bundleID: "com.google.Chrome",
+        domain: "youtube.com",
+        title: "Làm Sao Dùng Vi Phân Toàn Phần Tính Ma Trận Jacobian? - YouTube",
+        url: "https://www.youtube.com/watch?v=STUDY123456"
+    )
+    if let hit = HyperFocusRules.matchBlockedTarget(
+        snap: ytDiscreteMathSnap,
+        blockLevel: 2,
+        extraDomains: ["youtube.com"],
+        extraApps: [],
+        dynamicTargets: ["youtube.com", "yt:v:game9998887"]
+    ) {
+        fail("Expected Jacobian Math YouTube study video not to be blocked, got \(hit)")
+    }
+
+    let ytFaptvComedySnap = makeSnap(
+        app: "Google Chrome",
+        bundleID: "com.google.Chrome",
+        domain: "youtube.com",
+        title: "Huỳnh Phương và đồng bọn FAPTV quậy tung sân khấu Thách Thức Danh Hài | SML - YouTube",
+        url: "https://www.youtube.com/watch?v=aXUi4NgAEDw"
+    )
+    let comedyHit = HyperFocusRules.matchBlockedTarget(
+        snap: ytFaptvComedySnap,
+        blockLevel: 1,
+        extraDomains: [],
+        extraApps: [],
+        dynamicTargets: []
+    )
+    if comedyHit != "youtube.com/watch?v=aXUi4NgAEDw" {
+        fail("Expected FAPTV Thách Thức Danh Hài YouTube link to be blocked, got \(String(describing: comedyHit))")
+    }
+
+    let genreEntVerdict = HyperFocusRules.evaluateYouTubeLink(
+        url: "https://www.youtube.com/watch?v=OBSCURE_SHOW",
+        domain: "youtube.com",
+        windowTitle: "Tập 18 Full HD | SML - YouTube",
+        genre: "Entertainment"
+    )
+    if genreEntVerdict != .blockDistraction("youtube.com/watch?v=OBSCURE_SHOW") {
+        fail("Expected YouTube Genre=Entertainment video without study signals to be blocked")
+    }
+
+    let ytValorantSnap = makeSnap(
+        app: "Google Chrome",
+        bundleID: "com.google.Chrome",
+        domain: "youtube.com",
+        title: "Valorant Highlight Leo Rank Thách Đấu - YouTube",
+        url: "https://www.youtube.com/watch?v=GAME9998887"
+    )
+    let valHit = HyperFocusRules.matchBlockedTarget(
+        snap: ytValorantSnap,
+        blockLevel: 1,
+        extraDomains: [],
+        extraApps: [],
+        dynamicTargets: []
+    )
+    if valHit != "youtube.com/watch?v=GAME9998887" {
+        fail("Expected Valorant YouTube link to be blocked per-video, got \(String(describing: valHit))")
+    }
+
+    let ytShortsSnap = makeSnap(
+        app: "Google Chrome",
+        bundleID: "com.google.Chrome",
+        domain: "youtube.com",
+        title: "Clip vui - YouTube",
+        url: "https://www.youtube.com/shorts/SHORT123456"
+    )
+    if HyperFocusRules.matchBlockedTarget(snap: ytShortsSnap, blockLevel: 1, extraDomains: [], extraApps: [], dynamicTargets: []) != "youtube.com/shorts" {
+        fail("Expected YouTube Shorts to be blocked")
     }
 
     let vm = AgentViewModel()
