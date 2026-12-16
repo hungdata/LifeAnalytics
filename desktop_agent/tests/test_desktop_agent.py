@@ -22,8 +22,16 @@ from desktop_agent.rescuetime_agent import (
 )
 from desktop_agent.win32_telemetry import (
     ALL_WINDOWS_BROWSER_EXES,
+    UIA_ButtonControlTypeId,
+    UIA_ComboBoxControlTypeId,
+    UIA_DocumentControlTypeId,
+    UIA_EditControlTypeId,
+    UIA_TabControlTypeId,
+    UIA_TabItemControlTypeId,
+    UIA_ToolBarControlTypeId,
     WINDOWS_CHROMIUM_BROWSERS,
     WINDOWS_GECKO_AND_OTHER_BROWSERS,
+    _priority_walk_omnibox,
     classify_windows_exe_category,
     clear_uia_address_cache,
     collect_windows_observation,
@@ -601,3 +609,133 @@ def test_collect_desktop_snapshot_and_agent_loop_on_win32(monkeypatch: pytest.Mo
     assert res_game["backend_delivered"] is True
     assert posted_payloads[-1]["app_category"] == "windows.category.games"
     assert game_adapter.minimized_hwnds == [9902]
+
+
+def test_priority_walk_omnibox_finds_deep_chrome_url_and_releases_refs() -> None:
+    class _Node:
+        def __init__(
+            self,
+            node_id: str,
+            ctrl_type: int,
+            meta: str = "",
+            value: str = "",
+            children: list[_Node] | None = None,
+        ) -> None:
+            self.node_id = node_id
+            self.ctrl_type = ctrl_type
+            self.meta = meta
+            self.value = value
+            self.children = list(children or [])
+
+    # Build a deep Chrome-like UIA tree (depth 10) with 45 tabs, 40 bookmarks,
+    # a Document DOM trap, and a placeholder ComboBox wrapper before the real Edit.
+    tabs = [
+        _Node(
+            f"tab_{i}",
+            UIA_TabItemControlTypeId,
+            meta=f"Tab {i}",
+            children=[_Node(f"tab_close_{i}", UIA_ButtonControlTypeId, meta="Close")],
+        )
+        for i in range(45)
+    ]
+    bookmarks = [
+        _Node(f"bm_{i}", UIA_ButtonControlTypeId, meta=f"Bookmark {i}") for i in range(40)
+    ]
+    dom_trap = _Node(
+        "web_dom",
+        UIA_DocumentControlTypeId,
+        meta="YouTube",
+        children=[
+            _Node(
+                "fake_dom_url",
+                UIA_EditControlTypeId,
+                meta="Address URL",
+                value="https://evil.example/fake",
+            )
+        ],
+    )
+    real_edit = _Node(
+        "real_omnibox",
+        UIA_EditControlTypeId,
+        meta="view_1012 Address and search bar OmniboxViewViews",
+        value="youtube.com/watch?v=dQw4w9WgXcQ",
+    )
+    combo_wrapper = _Node(
+        "combo_addr",
+        UIA_ComboBoxControlTypeId,
+        meta="Address and search bar",
+        value="Search Google or type a URL",
+        children=[real_edit],
+    )
+    # Place real_omnibox at depth 10 behind nested Chrome frame/layout panes
+    toolbar_chain: _Node = _Node("loc_bar", 50033, meta="LocationBarView", children=[combo_wrapper])
+    for lvl in range(6):
+        toolbar_chain = _Node(f"pane_{lvl}", 50033, meta="Pane", children=[toolbar_chain])
+    toolbar = _Node(
+        "toolbar_view",
+        UIA_ToolBarControlTypeId,
+        meta="ToolbarView",
+        children=[*bookmarks, toolbar_chain],
+    )
+    root = _Node(
+        "root",
+        50032,
+        meta="Chrome_WidgetWin_1",
+        children=[
+            _Node("tab_strip", UIA_TabControlTypeId, meta="TabStrip", children=tabs),
+            dom_trap,
+            toolbar,
+        ],
+    )
+
+    ref_counts: dict[str, int] = {}
+    visited_dom_children: list[str] = []
+    written: list[tuple[str, str]] = []
+
+    def _get_children(node: _Node, max_siblings: int) -> list[_Node]:
+        if node.node_id == "web_dom":
+            visited_dom_children.append(node.node_id)
+        out = node.children[:max_siblings]
+        for child in out:
+            ref_counts[child.node_id] = ref_counts.get(child.node_id, 0) + 1
+        return out
+
+    def _release(node: _Node) -> None:
+        ref_counts[node.node_id] = ref_counts.get(node.node_id, 0) - 1
+
+    # 1. Read mode resolves the real YouTube URL without touching Document DOM or leaking refs.
+    found, wrote = _priority_walk_omnibox(
+        root,
+        get_control_type=lambda n: n.ctrl_type,
+        get_meta=lambda n: n.meta,
+        read_value=lambda n: n.value,
+        get_children=_get_children,
+        release=_release,
+    )
+    assert found == "youtube.com/watch?v=dQw4w9WgXcQ"
+    assert wrote is False
+    assert normalize_omnibox_url(found) == (
+        "youtube.com",
+        "https://youtube.com/watch?v=dQw4w9WgXcQ",
+    )
+    assert visited_dom_children == []
+    assert all(count == 0 for count in ref_counts.values()), ref_counts
+
+    # 2. Redirect mode targets the Edit input directly, skipping the ComboBox wrapper.
+    ref_counts.clear()
+    target_shield = "https://deep-work-time.streamlit.app/?focustime_blocked=1&domain=youtube.com"
+    redir_val, redir_ok = _priority_walk_omnibox(
+        root,
+        get_control_type=lambda n: n.ctrl_type,
+        get_meta=lambda n: n.meta,
+        read_value=lambda n: n.value,
+        write_value=lambda n, u: (written.append((n.node_id, u)) or True),
+        get_children=_get_children,
+        release=_release,
+        set_new_url=target_shield,
+    )
+    assert redir_ok is True
+    assert redir_val == target_shield
+    assert written == [("real_omnibox", target_shield)]
+    assert all(count == 0 for count in ref_counts.values()), ref_counts
+

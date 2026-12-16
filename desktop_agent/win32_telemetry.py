@@ -806,6 +806,173 @@ def _cache_evict_hwnd(adapter_id: int, hwnd: int) -> None:
         _UIA_ADDRESS_CACHE.pop(k, None)
 
 
+UIA_ButtonControlTypeId = 50000
+UIA_ComboBoxControlTypeId = 50003
+UIA_EditControlTypeId = 50004
+UIA_HyperlinkControlTypeId = 50005
+UIA_ImageControlTypeId = 50006
+UIA_ListControlTypeId = 50008
+UIA_MenuItemControlTypeId = 50011
+UIA_ScrollBarControlTypeId = 50014
+UIA_TabControlTypeId = 50018
+UIA_TabItemControlTypeId = 50019
+UIA_TextControlTypeId = 50020
+UIA_ToolBarControlTypeId = 50021
+UIA_TreeControlTypeId = 50023
+UIA_DocumentControlTypeId = 50030
+UIA_SeparatorControlTypeId = 50038
+
+_SKIP_SUBTREE_CONTROL_TYPES: frozenset[int] = frozenset(
+    {
+        UIA_DocumentControlTypeId,  # Never descend into rendered web DOM
+        UIA_ButtonControlTypeId,
+        UIA_HyperlinkControlTypeId,
+        UIA_ImageControlTypeId,
+        UIA_MenuItemControlTypeId,
+        UIA_ScrollBarControlTypeId,
+        UIA_TabItemControlTypeId,
+        UIA_TextControlTypeId,
+        UIA_SeparatorControlTypeId,
+    }
+)
+_DEFER_SUBTREE_CONTROL_TYPES: frozenset[int] = frozenset(
+    {
+        UIA_TabControlTypeId,
+        UIA_ListControlTypeId,
+        UIA_TreeControlTypeId,
+    }
+)
+_ADDRESS_BAR_MARKERS: tuple[str, ...] = (
+    "urlbar-input",
+    "addresseditbox",
+    "omnibox",
+    "view_1012",
+    "address and search",
+    "address bar",
+    "search or enter",
+    "search or type",
+    "địa chỉ",
+    "url",
+)
+_HIGH_PRIORITY_CONTAINER_MARKERS: tuple[str, ...] = (
+    "toolbar",
+    "location",
+    "nav-bar",
+    "navigation",
+    "omnibox",
+    "urlbar",
+    "address",
+)
+
+
+def _priority_walk_omnibox(
+    root: Any,
+    *,
+    get_control_type: Any,
+    get_meta: Any,
+    read_value: Any,
+    get_children: Any,
+    release: Any,
+    write_value: Any | None = None,
+    set_new_url: str | None = None,
+    max_visited: int = 600,
+    max_depth: int = 14,
+    max_siblings: int = 128,
+    max_elapsed_sec: float = 0.08,
+) -> tuple[str, bool]:
+    """
+    Priority-ordered UIA ControlView traversal locating a browser address bar without
+    touching `UIA_DocumentControlTypeId` (web DOM) or using Win64-sensitive VARIANT calls.
+
+    Prioritizes toolbars / location containers ahead of generic panes and defers tab/list/tree
+    subtrees so deep Chromium windows (depth 8-12+) with many open tabs or bookmarks still
+    resolve the real omnibox URL within a strict time budget.
+
+    Returns `(found_value, write_ok)`. Every child element yielded by `get_children` is
+    released exactly once via `release`.
+    """
+    urgent_q: deque[tuple[Any, int, bool]] = deque([(root, 0, False)])
+    normal_q: deque[tuple[Any, int, bool]] = deque()
+    low_q: deque[tuple[Any, int, bool]] = deque()
+    visited = 0
+    fallback_url_val = ""
+    first_addr_val = ""
+    deadline = time.monotonic() + max(0.01, float(max_elapsed_sec))
+
+    try:
+        while (urgent_q or normal_q or low_q) and visited < max_visited:
+            if visited > 0 and time.monotonic() >= deadline:
+                break
+            if urgent_q:
+                cur_elem, depth, should_release = urgent_q.popleft()
+            elif normal_q:
+                cur_elem, depth, should_release = normal_q.popleft()
+            else:
+                cur_elem, depth, should_release = low_q.popleft()
+            visited += 1
+            try:
+                ctrl_type = get_control_type(cur_elem)
+                if ctrl_type is None or ctrl_type in _SKIP_SUBTREE_CONTROL_TYPES:
+                    continue
+
+                meta = ""
+                is_input = ctrl_type in (UIA_EditControlTypeId, UIA_ComboBoxControlTypeId)
+                if is_input or (
+                    depth < max_depth and ctrl_type not in _DEFER_SUBTREE_CONTROL_TYPES
+                ):
+                    meta = (get_meta(cur_elem) or "").lower()
+
+                if is_input:
+                    is_addr_box = any(m in meta for m in _ADDRESS_BAR_MARKERS)
+                    cur_val = str(read_value(cur_elem) or "").strip()
+
+                    if (
+                        set_new_url is not None
+                        and write_value is not None
+                        and is_addr_box
+                        and ctrl_type == UIA_EditControlTypeId
+                    ):
+                        if "focustime_blocked=1" in cur_val:
+                            return cur_val, True
+                        if write_value(cur_elem, set_new_url):
+                            return set_new_url, True
+
+                    if is_addr_box and cur_val:
+                        if normalize_omnibox_url(cur_val)[0]:
+                            return cur_val, False
+                        if not first_addr_val:
+                            first_addr_val = cur_val
+                    elif not fallback_url_val and cur_val and normalize_omnibox_url(cur_val)[0]:
+                        fallback_url_val = cur_val
+
+                    # Pure Edit inputs are leaves; ComboBox wrappers may still hold an inner Edit.
+                    if ctrl_type == UIA_EditControlTypeId:
+                        continue
+
+                if depth < max_depth:
+                    if ctrl_type in _DEFER_SUBTREE_CONTROL_TYPES:
+                        target_q = low_q
+                    elif ctrl_type == UIA_ToolBarControlTypeId or (
+                        meta and any(m in meta for m in _HIGH_PRIORITY_CONTAINER_MARKERS)
+                    ):
+                        target_q = urgent_q
+                    else:
+                        target_q = normal_q
+                    for child in get_children(cur_elem, max_siblings):
+                        target_q.append((child, depth + 1, True))
+            finally:
+                if should_release:
+                    release(cur_elem)
+
+        return (fallback_url_val or first_addr_val), False
+    finally:
+        for q in (urgent_q, normal_q, low_q):
+            while q:
+                rem_elem, _, rem_rel = q.popleft()
+                if rem_rel:
+                    release(rem_elem)
+
+
 if sys.platform == "win32":
 
     PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
@@ -823,8 +990,6 @@ if sys.platform == "win32":
     CLSCTX_ALL = 0x17
 
     UIA_ValuePatternId = 10002
-    UIA_EditControlTypeId = 50004
-    UIA_DocumentControlTypeId = 50030
 
     class _GUID(ctypes.Structure):
         _fields_ = [
@@ -1349,8 +1514,9 @@ if sys.platform == "win32":
             set_new_url: str | None = None,
         ) -> tuple[str, bool, bool]:
             """
-            Walk the top-level browser chrome via `IUIAutomationTreeWalker` (`ControlViewWalker`),
-            skipping `UIA_DocumentControlTypeId` (web DOM) for <3ms latency and strict web-form privacy.
+            Walk browser chrome via `IUIAutomationTreeWalker` (`ControlViewWalker`) using
+            priority traversal, skipping `UIA_DocumentControlTypeId` (web DOM) and pure leaf
+            controls so deep Chrome/Edge/Brave/Firefox windows resolve the real omnibox URL.
             Returns `(found_value, uia_ok, write_ok)`.
             """
             if hwnd <= 0:
@@ -1361,7 +1527,6 @@ if sys.platform == "win32":
             p_uia = ctypes.c_void_p()
             p_root = ctypes.c_void_p()
             p_walker = ctypes.c_void_p()
-            bfs: deque[tuple[ctypes.c_void_p, int, bool]] = deque()
             try:
                 hr = dll.ole32.CoCreateInstance(
                     ctypes.byref(CLSID_CUIAutomation),
@@ -1408,152 +1573,144 @@ if sys.platform == "win32":
                     ctypes.POINTER(ctypes.c_void_p),
                 )
 
-                # BFS queue over browser toolbar chrome: (element_ptr, depth, owns_ref)
-                bfs.append((p_root, 0, False))
-                visited = 0
-                fallback_url_val = ""
+                def _get_ctrl_type(cur_elem: ctypes.c_void_p) -> int | None:
+                    ctrl_type = ctypes.c_int(0)
+                    get_ctrl = _com_vtable_fn(
+                        cur_elem, 21, ctypes.c_long, ctypes.POINTER(ctypes.c_int)
+                    )
+                    if get_ctrl(cur_elem, ctypes.byref(ctrl_type)) < 0:
+                        return None
+                    return int(ctrl_type.value)
 
-                address_markers = (
-                    "urlbar-input",
-                    "addresseditbox",
-                    "omnibox",
-                    "address and search",
-                    "address bar",
-                    "search or enter",
-                    "địa chỉ",
-                    "url",
-                )
-
-                while bfs and visited < 110:
-                    cur_elem, depth, should_release = bfs.popleft()
-                    visited += 1
-                    try:
-                        ctrl_type = ctypes.c_int(0)
-                        get_ctrl = _com_vtable_fn(
-                            cur_elem, 21, ctypes.c_long, ctypes.POINTER(ctypes.c_int)
+                def _get_meta(cur_elem: ctypes.c_void_p) -> str:
+                    b_aid = ctypes.c_void_p()
+                    b_name = ctypes.c_void_p()
+                    b_cls = ctypes.c_void_p()
+                    _com_vtable_fn(
+                        cur_elem, 29, ctypes.c_long, ctypes.POINTER(ctypes.c_void_p)
+                    )(cur_elem, ctypes.byref(b_aid))
+                    _com_vtable_fn(
+                        cur_elem, 23, ctypes.c_long, ctypes.POINTER(ctypes.c_void_p)
+                    )(cur_elem, ctypes.byref(b_name))
+                    _com_vtable_fn(
+                        cur_elem, 30, ctypes.c_long, ctypes.POINTER(ctypes.c_void_p)
+                    )(cur_elem, ctypes.byref(b_cls))
+                    return " ".join(
+                        (
+                            self._bstr_to_str(b_aid),
+                            self._bstr_to_str(b_name),
+                            self._bstr_to_str(b_cls),
                         )
-                        if get_ctrl(cur_elem, ctypes.byref(ctrl_type)) < 0:
-                            continue
+                    )
 
-                        # Never descend into the rendered web document DOM
-                        if ctrl_type.value == UIA_DocumentControlTypeId:
-                            continue
+                def _get_val_pattern(cur_elem: ctypes.c_void_p) -> ctypes.c_void_p:
+                    p_val_pat = ctypes.c_void_p()
+                    get_pat_as = _com_vtable_fn(
+                        cur_elem,
+                        14,
+                        ctypes.c_long,
+                        ctypes.c_int,
+                        ctypes.POINTER(_GUID),
+                        ctypes.POINTER(ctypes.c_void_p),
+                    )
+                    if (
+                        get_pat_as(
+                            cur_elem,
+                            UIA_ValuePatternId,
+                            ctypes.byref(IID_IUIAutomationValuePattern),
+                            ctypes.byref(p_val_pat),
+                        )
+                        >= 0
+                        and p_val_pat.value
+                    ):
+                        return p_val_pat
+                    return ctypes.c_void_p()
 
-                        if ctrl_type.value == UIA_EditControlTypeId:
-                            b_aid = ctypes.c_void_p()
-                            b_name = ctypes.c_void_p()
-                            b_cls = ctypes.c_void_p()
-                            _com_vtable_fn(
-                                cur_elem, 29, ctypes.c_long, ctypes.POINTER(ctypes.c_void_p)
-                            )(cur_elem, ctypes.byref(b_aid))
-                            _com_vtable_fn(
-                                cur_elem, 23, ctypes.c_long, ctypes.POINTER(ctypes.c_void_p)
-                            )(cur_elem, ctypes.byref(b_name))
-                            _com_vtable_fn(
-                                cur_elem, 30, ctypes.c_long, ctypes.POINTER(ctypes.c_void_p)
-                            )(cur_elem, ctypes.byref(b_cls))
-                            meta = " ".join(
-                                (
-                                    self._bstr_to_str(b_aid),
-                                    self._bstr_to_str(b_name),
-                                    self._bstr_to_str(b_cls),
-                                )
-                            ).lower()
-                            is_addr_box = any(m in meta for m in address_markers)
-
-                            p_val_pat = ctypes.c_void_p()
-                            get_pat_as = _com_vtable_fn(
-                                cur_elem,
-                                14,
-                                ctypes.c_long,
-                                ctypes.c_int,
-                                ctypes.POINTER(_GUID),
-                                ctypes.POINTER(ctypes.c_void_p),
-                            )
-                            if (
-                                get_pat_as(
-                                    cur_elem,
-                                    UIA_ValuePatternId,
-                                    ctypes.byref(IID_IUIAutomationValuePattern),
-                                    ctypes.byref(p_val_pat),
-                                )
-                                >= 0
-                                and p_val_pat.value
-                            ):
-                                try:
-                                    b_val = ctypes.c_void_p()
-                                    get_val = _com_vtable_fn(
-                                        p_val_pat,
-                                        4,
-                                        ctypes.c_long,
-                                        ctypes.POINTER(ctypes.c_void_p),
-                                    )
-                                    cur_val = ""
-                                    if get_val(p_val_pat, ctypes.byref(b_val)) >= 0:
-                                        cur_val = self._bstr_to_str(b_val).strip()
-
-                                    if set_new_url is not None and is_addr_box:
-                                        if "focustime_blocked=1" in cur_val:
-                                            return cur_val, True, True
-                                        # Focus omnibox, set shield URL, and dispatch Enter
-                                        _com_vtable_fn(cur_elem, 3, ctypes.c_long)(cur_elem)
-                                        b_target = dll.oleaut32.SysAllocString(set_new_url)
-                                        if b_target:
-                                            try:
-                                                set_val = _com_vtable_fn(
-                                                    p_val_pat, 3, ctypes.c_long, ctypes.c_void_p
-                                                )
-                                                hr_set = set_val(p_val_pat, b_target)
-                                                if hr_set >= 0:
-                                                    dll.user32.PostMessageW(
-                                                        hwnd, WM_KEYDOWN, VK_RETURN, 0
-                                                    )
-                                                    dll.user32.PostMessageW(
-                                                        hwnd, WM_KEYUP, VK_RETURN, 0
-                                                    )
-                                                    return set_new_url, True, True
-                                            finally:
-                                                dll.oleaut32.SysFreeString(b_target)
-
-                                    if is_addr_box:
-                                        return cur_val, True, False
-                                    if not fallback_url_val and normalize_omnibox_url(cur_val)[0]:
-                                        fallback_url_val = cur_val
-                                finally:
-                                    _com_release(p_val_pat)
-
-                        if depth < 7:
-                            p_child = ctypes.c_void_p()
-                            if (
-                                first_child_fn(p_walker, cur_elem, ctypes.byref(p_child)) >= 0
-                                and p_child.value
-                            ):
-                                sib_count = 0
-                                cur_child = p_child
-                                while cur_child and cur_child.value and sib_count < 32:
-                                    bfs.append((cur_child, depth + 1, True))
-                                    sib_count += 1
-                                    p_next = ctypes.c_void_p()
-                                    if (
-                                        next_sibling_fn(p_walker, cur_child, ctypes.byref(p_next))
-                                        >= 0
-                                        and p_next.value
-                                    ):
-                                        cur_child = p_next
-                                    else:
-                                        break
+                def _read_value(cur_elem: ctypes.c_void_p) -> str:
+                    p_val_pat = _get_val_pattern(cur_elem)
+                    if not p_val_pat.value:
+                        return ""
+                    try:
+                        b_val = ctypes.c_void_p()
+                        get_val = _com_vtable_fn(
+                            p_val_pat,
+                            4,
+                            ctypes.c_long,
+                            ctypes.POINTER(ctypes.c_void_p),
+                        )
+                        if get_val(p_val_pat, ctypes.byref(b_val)) >= 0:
+                            return self._bstr_to_str(b_val).strip()
+                        return ""
                     finally:
-                        if should_release:
-                            _com_release(cur_elem)
+                        _com_release(p_val_pat)
 
-                return fallback_url_val, True, False
+                def _write_value(cur_elem: ctypes.c_void_p, target_url: str) -> bool:
+                    p_val_pat = _get_val_pattern(cur_elem)
+                    if not p_val_pat.value:
+                        return False
+                    try:
+                        # Focus omnibox, set shield URL, and dispatch Enter
+                        _com_vtable_fn(cur_elem, 3, ctypes.c_long)(cur_elem)
+                        b_target = dll.oleaut32.SysAllocString(target_url)
+                        if not b_target:
+                            return False
+                        try:
+                            set_val = _com_vtable_fn(
+                                p_val_pat, 3, ctypes.c_long, ctypes.c_void_p
+                            )
+                            if set_val(p_val_pat, b_target) >= 0:
+                                dll.user32.PostMessageW(hwnd, WM_KEYDOWN, VK_RETURN, 0)
+                                dll.user32.PostMessageW(hwnd, WM_KEYUP, VK_RETURN, 0)
+                                return True
+                            return False
+                        finally:
+                            dll.oleaut32.SysFreeString(b_target)
+                    finally:
+                        _com_release(p_val_pat)
+
+                def _get_children(
+                    cur_elem: ctypes.c_void_p,
+                    max_siblings: int,
+                ) -> list[ctypes.c_void_p]:
+                    children: list[ctypes.c_void_p] = []
+                    p_child = ctypes.c_void_p()
+                    try:
+                        if (
+                            first_child_fn(p_walker, cur_elem, ctypes.byref(p_child)) >= 0
+                            and p_child.value
+                        ):
+                            cur_child = p_child
+                            while cur_child and cur_child.value and len(children) < max_siblings:
+                                children.append(cur_child)
+                                p_next = ctypes.c_void_p()
+                                if (
+                                    next_sibling_fn(p_walker, cur_child, ctypes.byref(p_next))
+                                    >= 0
+                                    and p_next.value
+                                ):
+                                    cur_child = p_next
+                                else:
+                                    break
+                        return children
+                    except Exception:
+                        for child in children:
+                            _com_release(child)
+                        raise
+
+                found_val, write_ok = _priority_walk_omnibox(
+                    p_root,
+                    get_control_type=_get_ctrl_type,
+                    get_meta=_get_meta,
+                    read_value=_read_value,
+                    write_value=_write_value if set_new_url is not None else None,
+                    get_children=_get_children,
+                    release=_com_release,
+                    set_new_url=set_new_url,
+                )
+                return found_val, True, write_ok
             except (OSError, ValueError, ctypes.ArgumentError):
                 return "", False, False
             finally:
-                while bfs:
-                    rem_elem, _, rem_rel = bfs.popleft()
-                    if rem_rel:
-                        _com_release(rem_elem)
                 _com_release(p_walker)
                 _com_release(p_root)
                 _com_release(p_uia)
