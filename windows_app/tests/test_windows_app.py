@@ -11,6 +11,7 @@ import os
 import struct
 import subprocess
 import sys
+import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
@@ -1082,3 +1083,45 @@ def test_popover_refresh_updates_widgets_in_place(tmp_path: Path) -> None:
         assert "Đăng nhập bằng Google" in texts(app.popover_win)
     finally:
         root.destroy()
+
+
+def test_guard_blocks_the_same_site_again_after_a_redirect(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Regression: the shield URL stayed cached under the title "Facebook", so only the first visit was blocked."""
+    from desktop_agent import win32_telemetry as tel
+
+    class _Browser:
+        url = "https://www.facebook.com/"
+        redirects = 0
+
+        get_foreground_window = staticmethod(lambda: 888)
+        get_window_text = staticmethod(lambda _h: "Facebook - Google Chrome")  # the title lags behind the URL
+        get_window_pid = staticmethod(lambda _h: 4100)
+        get_process_image_path = staticmethod(lambda _p: r"C:\Program Files\Google\Chrome\Application\chrome.exe")
+
+        def read_browser_address_bar(self, *_a: Any) -> tuple[str, bool]:
+            return self.url, True
+
+        def redirect_browser_tab(self, _hwnd: int, _exe: str, shield_url: str) -> bool:
+            self.redirects += 1
+            self.url = shield_url
+            return True
+
+    monkeypatch.setattr(tel, "_UIA_CACHE_TTL_SEC", 0.05)
+    tel.clear_uia_address_cache()
+    browser, clock = _Browser(), [10.0]
+    vm = WindowsAgentViewModel(
+        config=WindowsAppConfig(config_dir=tmp_path, registry_sync=InMemoryConfigRegistrySync(), env={}),
+        http_client=lambda *_a: (200, {}),
+        telemetry_adapter=browser,
+        clock=lambda: clock[0],
+    )
+    vm.focus_time_active = True
+    for visit in range(1, 4):
+        browser.url = "https://www.facebook.com/"
+        time.sleep(0.06)
+        clock[0] += 5
+        assert vm.tick_fast_hyperfocus_guard() == "redirected_browser_tab", f"visit {visit}"
+        clock[0] += 5
+        time.sleep(0.06)
+        assert vm.tick_fast_hyperfocus_guard() is None
+    assert browser.redirects == 3
