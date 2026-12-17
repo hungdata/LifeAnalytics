@@ -59,6 +59,7 @@ from windows_app.tray_and_ui import (
     SHIELD_HEIGHT,
     SHIELD_WIDTH,
     ScreenBounds,
+    WindowsTrayApplication,
     compute_popover_anchor_rect,
     detect_taskbar_edge,
     verify_windows_shield_self_test,
@@ -600,7 +601,12 @@ def test_generated_app_icon_ico_multi_size_structure(tmp_path: Path) -> None:
 
 
 def test_contract_c_cli_headless_once_shield_self_test_and_ui_previews(tmp_path: Path) -> None:
-    env = {**os.environ, "PYTHONPATH": str(REPO_ROOT), "LIFE_ANALYTICS_CONFIG_DIR": str(tmp_path / "cfg")}
+    env = {
+        **os.environ,
+        "PYTHONPATH": str(REPO_ROOT),
+        "LIFE_ANALYTICS_CONFIG_DIR": str(tmp_path / "cfg"),
+        "LIFE_ANALYTICS_NO_REGISTRY": "1",
+    }
 
     # 1. `--headless-once` (including `--out` UTF-8 file emission for Windows --noconsole builds)
     head_out_file = tmp_path / "headless_out.json"
@@ -1031,3 +1037,48 @@ def test_openrouter_verdict_sends_entertainment_sites_to_the_shield(
     ).json()
     assert allowed["focustime"]["should_block"] is False
     repo.reset()
+
+
+def test_popover_refresh_updates_widgets_in_place(tmp_path: Path) -> None:
+    """The 2s status refresh must not recreate the panel: that made it flicker."""
+    tk = pytest.importorskip("tkinter")
+    try:
+        root = tk.Tk()
+    except tk.TclError:
+        pytest.skip("no display")
+    root.withdraw()
+    try:
+        cfg = WindowsAppConfig(
+            config_dir=tmp_path,
+            registry_sync=InMemoryConfigRegistrySync(),
+            env={"LIFE_ANALYTICS_DEVICE_TOKEN": "la_dev_flicker_01"},
+        )
+        app = WindowsTrayApplication(WindowsAgentViewModel(config=cfg))
+        app.root, app.popover_win = root, tk.Toplevel(root)
+
+        def texts(widget: Any) -> list[str]:
+            own = [str(widget.cget("text"))] if widget.winfo_class() in {"Label", "Button"} else []
+            return own + [t for child in widget.winfo_children() for t in texts(child)]
+
+        app._rebuild_popover_contents()
+        (panel,) = app.popover_win.winfo_children()
+        app.vm.pulse_score, app.vm.focus_time_active, app.vm.focus_time_remaining_sec = 73.0, True, 60
+        app._rebuild_popover_contents()
+        assert app.popover_win.winfo_children() == [panel]
+        assert "73" in texts(panel)
+        assert any(t.startswith("Dừng Hyper Focus") for t in texts(panel))
+
+        # Buttons still work after an in-place update, and signing out swaps in the login panel.
+        app.vm.focus_time_active = False
+        app._rebuild_popover_contents()
+        find = lambda w, t: [w] if w.winfo_class() == "Button" and w.cget("text") == t else [  # noqa: E731
+            hit for c in w.winfo_children() for hit in find(c, t)
+        ]
+        find(panel, "50 phút")[0].invoke()
+        assert app.vm.selected_minutes == 50
+        app.vm.is_authenticated = False
+        app._rebuild_popover_contents()
+        assert app.popover_win.winfo_children() != [panel]
+        assert "Đăng nhập bằng Google" in texts(app.popover_win)
+    finally:
+        root.destroy()
