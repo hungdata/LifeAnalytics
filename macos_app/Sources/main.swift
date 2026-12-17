@@ -409,6 +409,21 @@ struct HyperFocusRules {
         return vid
     }
 
+    /// Mirrors the backend's `is_target_snoozed`, so the local guard honours 2-minute exception passes.
+    static func isSnoozed(snap: NativeObservation, matchedTarget: String, activeKeys: Set<String>) -> Bool {
+        if activeKeys.isEmpty { return false }
+        let hosts = [snap.domain, matchedTarget].map { raw -> String in
+            let low = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return low.hasPrefix("www.") ? String(low.dropFirst(4)) : low
+        }
+        var names = Set(hosts + [snap.app_name.lowercased(), "__all__"])
+        if let vid = extractYouTubeVideoID(from: snap.url) {
+            names.insert("yt:v:\(vid.lowercased())")
+        }
+        return !names.isDisjoint(with: activeKeys)
+            || activeKeys.contains { key in key.contains(".") && hosts.contains { $0.hasSuffix("." + key) } }
+    }
+
     static func matchBlockedTarget(
         snap: NativeObservation,
         blockLevel: Int,
@@ -1802,6 +1817,12 @@ final class AgentViewModel: ObservableObject {
     private let guardQueue = DispatchQueue(label: "io.hungdata.LifeAnalytics.hyperfocus.guard")
     private var isGuardRunning: Bool = false
     private var graceCooldownUntil: Date = .distantPast
+    private var snoozedUntil: [String: Date] = [:]
+    private var lastHeartbeatAt: Date = .distantPast
+    private var activeSnoozeKeys: Set<String> {
+        let now = Date()
+        return Set(snoozedUntil.filter { $0.value > now }.keys)
+    }
 
     private static func randomFriendlyPairCode() -> String {
         let chars = Array("ABCDEFGHJKLMNPQRSTUVWXYZ23456789")
@@ -2067,21 +2088,26 @@ final class AgentViewModel: ObservableObject {
             let extraDoms = serverBlockedDomains
             let extraApps = serverBlockedApps
             let dynTargets = dynamicBlockedTargets
+            let snoozeKeys = activeSnoozeKeys
             guardQueue.async { [weak self] in
                 defer { self?.isGuardRunning = false }
                 guard let self = self else { return }
                 let snap = MacOSCollectorEngine.shared.captureSnapshot(enrichBrowser: true)
-                if snap.bundle_id != "io.hungdata.LifeAnalytics",
-                   HyperFocusRules.matchBlockedTarget(
-                       snap: snap,
-                       blockLevel: blkLevel,
-                       extraDomains: extraDoms,
-                       extraApps: extraApps,
-                       dynamicTargets: dynTargets
-                   ) == nil {
+                let matched = HyperFocusRules.matchBlockedTarget(
+                    snap: snap,
+                    blockLevel: blkLevel,
+                    extraDomains: extraDoms,
+                    extraApps: extraApps,
+                    dynamicTargets: dynTargets
+                )
+                let allowed = matched.map {
+                    HyperFocusRules.isSnoozed(snap: snap, matchedTarget: $0, activeKeys: snoozeKeys)
+                } ?? true
+                if snap.bundle_id != "io.hungdata.LifeAnalytics", allowed {
                     DispatchQueue.main.async {
                         HyperFocusShieldController.shared.dismissShield()
-                        if let front = NSWorkspace.shared.frontmostApplication,
+                        if matched == nil,
+                           let front = NSWorkspace.shared.frontmostApplication,
                            front.bundleIdentifier == snap.bundle_id,
                            !BrowserRegistry.allSupportedBundleIDs.contains(snap.bundle_id) {
                             self.lastProductiveApp = front
@@ -2102,6 +2128,7 @@ final class AgentViewModel: ObservableObject {
         let extraDoms = serverBlockedDomains
         let extraApps = serverBlockedApps
         let dynTargets = dynamicBlockedTargets
+        let snoozeKeys = activeSnoozeKeys
 
         guardQueue.async { [weak self] in
             defer { self?.isGuardRunning = false }
@@ -2115,6 +2142,9 @@ final class AgentViewModel: ObservableObject {
                 extraApps: extraApps,
                 dynamicTargets: dynTargets
             ) {
+                if HyperFocusRules.isSnoozed(snap: snap, matchedTarget: matchedTarget, activeKeys: snoozeKeys) {
+                    return
+                }
                 let isBrowser = BrowserRegistry.allSupportedBundleIDs.contains(snap.bundle_id)
                 var redirectSucceeded = false
                 if isBrowser && !snap.bundle_id.isEmpty {
@@ -2168,6 +2198,11 @@ final class AgentViewModel: ObservableObject {
                     }
                 }
                 DispatchQueue.main.async {
+                    // A pass is granted on the shield page: sync faster there than the 5s cloud cadence.
+                    if snap.url.lowercased().contains("focustime_blocked=1"),
+                       Date().timeIntervalSince(self.lastHeartbeatAt) >= 2.0 {
+                        self.tickHeartbeat()
+                    }
                     if let front = NSWorkspace.shared.frontmostApplication,
                        front.bundleIdentifier == snap.bundle_id && !BrowserRegistry.allSupportedBundleIDs.contains(snap.bundle_id) {
                         self.lastProductiveApp = front
@@ -2360,6 +2395,7 @@ final class AgentViewModel: ObservableObject {
             refreshMenuBarTitle()
             return
         }
+        lastHeartbeatAt = Date()
         DispatchQueue.global(qos: .utility).async {
             let snap = MacOSCollectorEngine.shared.captureSnapshot(enrichBrowser: true)
             DispatchQueue.main.async {
@@ -2628,6 +2664,8 @@ final class AgentViewModel: ObservableObject {
                 if let bapps = ft["blocked_apps"] as? [String], !bapps.isEmpty {
                     self.serverBlockedApps = bapps
                 }
+                self.snoozedUntil = ((ft["snoozed_targets"] as? [String: Int]) ?? [:])
+                    .mapValues { Date().addingTimeInterval(TimeInterval($0)) }
 
                 if !wasActive && self.focusTimeActive {
                     MacOSCollectorEngine.shared.prewarmSetURLPermissionsOnRunningBrowsers()
@@ -3884,6 +3922,11 @@ if CommandLine.arguments.contains("--verify-shield-self-test") {
         guard HyperFocusRules.matchBlockedTarget(snap: s, blockLevel: 1, extraDomains: [], extraApps: [], dynamicTargets: []) == fbDomain else {
             fail("Expected \(fbDomain) to be blocked")
         }
+        guard HyperFocusRules.isSnoozed(snap: s, matchedTarget: fbDomain, activeKeys: ["facebook.com"]),
+              !HyperFocusRules.isSnoozed(snap: s, matchedTarget: fbDomain, activeKeys: ["tiktok.com", "book.com"]),
+              !HyperFocusRules.isSnoozed(snap: s, matchedTarget: fbDomain, activeKeys: []) else {
+            fail("Expected only a facebook.com pass to open \(fbDomain)")
+        }
     }
 
     let chessSnap = makeSnap(app: "Chess", bundleID: "com.apple.Chess", domain: "", title: "Chess", category: "public.app-category.games")
@@ -4032,6 +4075,11 @@ if CommandLine.arguments.contains("--verify-shield-self-test") {
     )
     if HyperFocusRules.matchBlockedTarget(snap: ytShortsSnap, blockLevel: 1, extraDomains: [], extraApps: [], dynamicTargets: []) != "youtube.com/shorts" {
         fail("Expected YouTube Shorts to be blocked")
+    }
+    guard HyperFocusRules.isSnoozed(snap: ytShortsSnap, matchedTarget: "youtube.com/shorts", activeKeys: ["youtube.com/shorts"]),
+          HyperFocusRules.isSnoozed(snap: ytShortsSnap, matchedTarget: "youtube.com/shorts", activeKeys: ["yt:v:short123456"]),
+          !HyperFocusRules.isSnoozed(snap: ytShortsSnap, matchedTarget: "youtube.com/shorts", activeKeys: ["yt:v:other123456"]) else {
+        fail("Expected YouTube passes to open only the target they were granted for")
     }
 
     let vm = AgentViewModel()

@@ -154,6 +154,17 @@ def summarize_outcomes(entries: list[dict[str, Any]]) -> dict[str, dict[str, Any
     return summary
 
 
+def outcome_lines(summary: dict[str, dict[str, Any]]) -> list[str]:
+    """Vietnamese one-liners for the dashboard, one per mode that has blocked something."""
+    labels = {"hard": "Chặn cứng", "jitai": "Chặn mềm thích ứng"}
+    return [
+        f"{label}: chặn {row['blocked']} lần · quay lại làm việc {row['returned_rate']:.0%} · "
+        f"xin mở tạm {row['pass_rate']:.0%} · tắt khiên {row['shield_off_rate']:.0%}"
+        for mode, label in labels.items()
+        if (row := summary.get(mode)) and row["blocked"]
+    ]
+
+
 def public_state(ft: dict[str, Any] | None) -> dict[str, Any]:
     """JITAI fields merged into the FocusTime state returned by the API."""
     ft = ft or {}

@@ -424,6 +424,11 @@ def test_jitai_outcomes_compare_hard_and_soft_blocks() -> None:
     assert summary["jitai"]["pass"] == 1
     assert summary["jitai"]["shield_off"] == 0
     assert summary["jitai"]["returned_rate"] == 0.333
+    assert jitai.outcome_lines(summary) == [
+        "Chặn cứng: chặn 1 lần · quay lại làm việc 0% · xin mở tạm 0% · tắt khiên 100%",
+        "Chặn mềm thích ứng: chặn 3 lần · quay lại làm việc 33% · xin mở tạm 33% · tắt khiên 0%",
+    ]
+    assert jitai.outcome_lines({}) == []
 
 
 def test_exception_pass_api_unblocks_one_domain_for_two_minutes() -> None:

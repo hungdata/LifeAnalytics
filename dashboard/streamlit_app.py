@@ -51,7 +51,7 @@ from ml_engine.scoring.focus_score import (  # noqa: E402
     calculate_productivity_pulse,
 )
 from web_workspace.focus_room import build_focus_room_html  # noqa: E402
-from web_workspace.jitai import MIN_REASON_CHARS, nudge_message  # noqa: E402
+from web_workspace.jitai import MIN_REASON_CHARS, nudge_message, outcome_lines  # noqa: E402
 
 if "pytest" not in sys.modules:
     load_local_env_files()
@@ -2175,6 +2175,9 @@ def render_today_tab(
                 if res_n and res_n.get("quota_exceeded"):
                     st.toast("Đã hết lượt AI miễn phí hôm nay — đang dùng gợi ý thống kê.")
                 st.rerun()
+
+        for line in outcome_lines(ft.get("intervention_summary") or {}):
+            st.caption(line)
 
         # Show OS permission banner whenever attention is needed or Windows UIA is not yet verified
         perm_ui = build_desktop_permission_summary(cur, perms)
