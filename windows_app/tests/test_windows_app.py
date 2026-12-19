@@ -325,6 +325,27 @@ def test_all_24_windows_browsers_and_native_distractors_with_exemptions() -> Non
     assert "Microsoft" not in clean_t
     assert inf_d == "github.com"
 
+    # Facebook titles containing "- Search" on Edge must NOT be misclassified as Bing search
+    fb_edge_obs = _make_obs(
+        app_name="Microsoft Edge",
+        exe_name="msedge.exe",
+        domain="",
+        window_title="Groups - Search | Facebook - Microsoft\u200b Edge",
+        url="",
+    )
+    assert WindowsHyperFocusRules.match_blocked_target(fb_edge_obs, block_level=1) == "facebook.com"
+
+    # Facebook short/video domains (fb.com, fb.watch, fb.gg, m.facebook.com, web.facebook.com)
+    for fb_dom in ("facebook.com", "fb.com", "fb.watch", "fb.gg", "m.facebook.com", "web.facebook.com"):
+        fb_obs = _make_obs(
+            app_name="Google Chrome",
+            exe_name="chrome.exe",
+            domain=fb_dom,
+            window_title="Facebook",
+            url=f"https://{fb_dom}/",
+        )
+        assert WindowsHyperFocusRules.match_blocked_target(fb_obs, block_level=1) == fb_dom
+
     # Deterministic 5.0s grace cooldown gate
     fake_now = [10.0]
     gate = GraceCooldownGate(clock=lambda: fake_now[0])
@@ -742,6 +763,14 @@ def test_powershell_scripts_and_non_locking_safety_invariants() -> None:
     win32_src = (REPO_ROOT / "desktop_agent" / "win32_telemetry.py").read_text(encoding="utf-8")
     assert "get_ControlViewWalker" in win32_src
     assert "_com_vtable_fn(\n                    p_uia,\n                    14," in win32_src
+    # Verify Win64-safe SendInput union, WM_CHAR fallback, modifier guard & no stale shield cache write
+    assert "class _MOUSEINPUT(ctypes.Structure):" in win32_src
+    assert "class _KEYBDINPUT(ctypes.Structure):" in win32_src
+    assert "class _HARDWAREINPUT(ctypes.Structure):" in win32_src
+    assert "self.user32.SendInput" in win32_src
+    assert "WM_CHAR" in win32_src
+    assert "GetAsyncKeyState" in win32_src
+    assert "_cache_put_uia_url(id(self), target_hwnd, title, shield_url)" not in win32_src
 
     # Codebase directory invariants
     assert not (REPO_ROOT / "clients").exists()

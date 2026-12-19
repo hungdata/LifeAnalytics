@@ -32,6 +32,10 @@ from desktop_agent.win32_telemetry import (
     WINDOWS_CHROMIUM_BROWSERS,
     WINDOWS_GECKO_AND_OTHER_BROWSERS,
     _priority_walk_omnibox,
+    _build_key_lparam,
+    _is_address_bar_meta,
+    _is_shield_nav_pending_or_loaded,
+    _mark_pending_redirect,
     classify_windows_exe_category,
     clear_uia_address_cache,
     collect_windows_observation,
@@ -738,4 +742,148 @@ def test_priority_walk_omnibox_finds_deep_chrome_url_and_releases_refs() -> None
     assert redir_val == target_shield
     assert written == [("real_omnibox", target_shield)]
     assert all(count == 0 for count in ref_counts.values()), ref_counts
+
+
+def test_windows_facebook_redirect_stale_omnibox_retry_and_key_helpers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clear_uia_address_cache()
+    monkeypatch.delenv("LIFE_ANALYTICS_DASHBOARD_URL", raising=False)
+    monkeypatch.delenv("STREAMLIT_DASHBOARD_URL", raising=False)
+
+    # 1. Scan-code lParam layout for WM_KEYDOWN/WM_CHAR vs WM_KEYUP
+    assert _build_key_lparam(0x1C, is_keyup=False) == 0x001C0001
+    assert _build_key_lparam(0x1C, is_keyup=True) == 0xC01C0001
+
+    # 2. Word-boundary URL matching avoids false hits on words like "hourly" / "curly"
+    assert _is_address_bar_meta("hourly note input") is False
+    assert _is_address_bar_meta("enter url") is True
+    assert _is_address_bar_meta("thanh địa chỉ và tìm kiếm") is True
+    assert _is_address_bar_meta("urlbar-input") is True
+
+    # 3. Shield nav state differentiates stuck Facebook title vs loaded/pending Shield page
+    shield_url = "https://deep-work-time.streamlit.app/?focustime_blocked=1&domain=facebook.com"
+    assert _is_shield_nav_pending_or_loaded(99, 1001, shield_url, "LifeAnalytics - Google Chrome") is True
+    assert _is_shield_nav_pending_or_loaded(99, 1001, shield_url, "Streamlit - Google Chrome") is True
+    assert _is_shield_nav_pending_or_loaded(99, 1001, shield_url, "Đã giữ nhịp · facebook.com") is True
+    assert _is_shield_nav_pending_or_loaded(99, 1001, shield_url, "") is True
+    assert (
+        _is_shield_nav_pending_or_loaded(99, 1001, shield_url, "Facebook - Google Chrome", now_mono=10.0)
+        is False
+    )
+    _mark_pending_redirect(99, 1001, shield_url, attempt=1, now_mono=10.0)
+    assert (
+        _is_shield_nav_pending_or_loaded(99, 1001, shield_url, "Facebook - Google Chrome", now_mono=12.5)
+        is True
+    )
+    assert (
+        _is_shield_nav_pending_or_loaded(99, 1001, shield_url, "Facebook - Google Chrome", now_mono=14.1)
+        is False
+    )
+
+    # 4. End-to-end stale unsubmitted shield text recovery & attempt escalation
+    class _RetryingAdapter(_MockWin32Adapter):
+        def __init__(self) -> None:
+            super().__init__(
+                hwnd=8877,
+                window_title="Facebook - Google Chrome",
+                pid=5511,
+                process_paths={5511: r"C:\Program Files\Google\Chrome\Application\chrome.exe"},
+                omnibox_url="https://www.facebook.com/",
+            )
+            self.detailed_calls: list[tuple[int, str, str, bool, int]] = []
+
+        def redirect_browser_tab(
+            self,
+            hwnd: int,
+            exe_name: str,
+            shield_url_arg: str,
+            force_resubmit: bool = False,
+            attempt: int = 1,
+        ) -> bool:
+            self.detailed_calls.append((hwnd, exe_name, shield_url_arg, force_resubmit, attempt))
+            # Simulate SetValue leaving shield_url unsubmitted in the omnibox while title stays Facebook
+            self.omnibox_url = shield_url_arg
+            return True
+
+    fake_now = [100.0]
+    monkeypatch.setattr("desktop_agent.win32_telemetry.time.monotonic", lambda: fake_now[0])
+    adapter = _RetryingAdapter()
+
+    # Attempt 1 fires cleanly
+    assert redirect_windows_browser_tab("chrome.exe", "facebook.com", hwnd=8877, adapter=adapter) is True
+    assert len(adapter.detailed_calls) == 1
+    assert adapter.detailed_calls[0][3:] == (False, 1)
+
+    # Within 4.0s grace period: skip duplicate redirect and treat as pending navigation
+    fake_now[0] = 102.0
+    obs_pending = collect_windows_observation(enrich_browser=True, adapter=adapter)
+    assert "focustime_blocked=1" in obs_pending.url
+    assert redirect_windows_browser_tab("chrome.exe", "facebook.com", hwnd=8877, adapter=adapter) is True
+    assert len(adapter.detailed_calls) == 1
+
+    # After 4.0s if window title is still Facebook: re-detect facebook.com and escalate to attempt 2
+    fake_now[0] = 104.5
+    obs_stuck = collect_windows_observation(enrich_browser=True, adapter=adapter)
+    assert obs_stuck.domain == "facebook.com"
+    assert obs_stuck.url == ""
+    assert redirect_windows_browser_tab("chrome.exe", "facebook.com", hwnd=8877, adapter=adapter) is True
+    assert len(adapter.detailed_calls) == 2
+    assert adapter.detailed_calls[1][3:] == (True, 2)
+
+    # Once browser title changes to LifeAnalytics, stay settled forever even past grace window
+    fake_now[0] = 120.0
+    adapter.window_title = "LifeAnalytics - Google Chrome"
+    obs_done = collect_windows_observation(enrich_browser=True, adapter=adapter)
+    assert "focustime_blocked=1" in obs_done.url
+    assert redirect_windows_browser_tab("chrome.exe", "facebook.com", hwnd=8877, adapter=adapter) is True
+    assert len(adapter.detailed_calls) == 2
+
+    # 5. _priority_walk_omnibox skip_if_shielded=False allows resubmitting stuck omnibox
+    class _MiniNode:
+        def __init__(self, ctrl_type: int, meta: str, value: str, children: list[_MiniNode] | None = None):
+            self.ctrl_type = ctrl_type
+            self.meta = meta
+            self.value = value
+            self.children = list(children or [])
+
+    omnibox = _MiniNode(UIA_EditControlTypeId, "OmniboxViewViews", shield_url)
+    root = _MiniNode(UIA_ToolBarControlTypeId, "ToolbarView", "", [omnibox])
+    writes: list[str] = []
+
+    val_skip, wrote_skip = _priority_walk_omnibox(
+        root,
+        get_control_type=lambda n: n.ctrl_type,
+        get_meta=lambda n: n.meta,
+        read_value=lambda n: n.value,
+        write_value=lambda _n, u: (writes.append(u) or True),
+        get_children=lambda n, m: n.children[:m],
+        release=lambda _n: None,
+        set_new_url=shield_url,
+        skip_if_shielded=True,
+    )
+    assert val_skip == shield_url and wrote_skip is True and writes == []
+
+    val_force, wrote_force = _priority_walk_omnibox(
+        root,
+        get_control_type=lambda n: n.ctrl_type,
+        get_meta=lambda n: n.meta,
+        read_value=lambda n: n.value,
+        write_value=lambda _n, u: (writes.append(u) or True),
+        get_children=lambda n, m: n.children[:m],
+        release=lambda _n: None,
+        set_new_url=shield_url,
+        skip_if_shielded=False,
+    )
+    assert val_force == shield_url and wrote_force is True and writes == [shield_url]
+
+    # 6. Verify returning to Facebook clears pending redirect state (fresh attempt=1)
+    adapter.window_title = "Facebook - Google Chrome"
+    adapter.omnibox_url = "https://www.facebook.com/watch"
+    obs_back = collect_windows_observation(enrich_browser=True, adapter=adapter)
+    assert obs_back.domain == "facebook.com"
+    assert redirect_windows_browser_tab("chrome.exe", "facebook.com", hwnd=8877, adapter=adapter) is True
+    assert len(adapter.detailed_calls) == 3
+    assert adapter.detailed_calls[2][3:] == (False, 1)
+
 

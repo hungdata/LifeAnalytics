@@ -771,11 +771,136 @@ def compute_idle_seconds_from_ticks(last_input_tick_ms: int, current_tick64_ms: 
 _UIA_ADDRESS_CACHE: OrderedDict[tuple[int, int, str], str] = OrderedDict()
 _UIA_CACHE_MAX_SIZE = 128
 _REDIRECT_COOLDOWN_BY_TARGET: dict[str, float] = {}
+_STRATEGY2_COOLDOWN_BY_TARGET: dict[tuple[int, str], float] = {}
+_PENDING_REDIRECT_BY_HWND: dict[tuple[int, int], tuple[str, float, int]] = {}
+_REDIRECT_NAV_GRACE_SEC = 4.0
+_REDIRECT_STALE_TTL_SEC = 60.0
+_SHIELD_NAV_TITLE_MARKERS: tuple[str, ...] = (
+    "deep-work-time",
+    "hyper focus",
+    "focustime_blocked",
+    "đã giữ nhịp",
+    "đã giữ mạch",
+    "quay về phiên học",
+    "lifeanalytics",
+    "streamlit",
+)
+_URL_WORD_RE = re.compile(r"\burl\b")
 
 
 def clear_uia_address_cache() -> None:
-    """Clear the `(adapter_id, hwnd, window_title)` UIA address-bar lookup cache."""
+    """Clear the `(adapter_id, hwnd, window_title)` UIA address-bar lookup cache & pending redirect state."""
     _UIA_ADDRESS_CACHE.clear()
+    _PENDING_REDIRECT_BY_HWND.clear()
+    _STRATEGY2_COOLDOWN_BY_TARGET.clear()
+    _REDIRECT_COOLDOWN_BY_TARGET.clear()
+
+
+def _prune_pending_redirects(now_mono: float) -> None:
+    stale = [
+        k
+        for k, (_url, ts, _attempt) in _PENDING_REDIRECT_BY_HWND.items()
+        if (now_mono - ts) > _REDIRECT_STALE_TTL_SEC
+    ]
+    for k in stale:
+        _PENDING_REDIRECT_BY_HWND.pop(k, None)
+
+
+def _get_pending_redirect_attempt(
+    adapter_id: int,
+    hwnd: int,
+    *,
+    now_mono: float | None = None,
+) -> tuple[str, float, int] | None:
+    if hwnd <= 0:
+        return None
+    now = time.monotonic() if now_mono is None else float(now_mono)
+    _prune_pending_redirects(now)
+    return _PENDING_REDIRECT_BY_HWND.get((adapter_id, hwnd))
+
+
+def _mark_pending_redirect(
+    adapter_id: int,
+    hwnd: int,
+    shield_url: str,
+    *,
+    attempt: int | None = None,
+    now_mono: float | None = None,
+) -> int:
+    if hwnd <= 0:
+        return 0
+    now = time.monotonic() if now_mono is None else float(now_mono)
+    _prune_pending_redirects(now)
+    prev = _PENDING_REDIRECT_BY_HWND.get((adapter_id, hwnd))
+    next_attempt = int(attempt) if attempt is not None else ((prev[2] + 1) if prev else 1)
+    _PENDING_REDIRECT_BY_HWND[(adapter_id, hwnd)] = (shield_url, now, max(1, next_attempt))
+    return max(1, next_attempt)
+
+
+def _clear_pending_redirect(adapter_id: int, hwnd: int) -> None:
+    if hwnd <= 0:
+        return
+    _PENDING_REDIRECT_BY_HWND.pop((adapter_id, hwnd), None)
+
+
+def _build_key_lparam(scan_code: int, *, is_keyup: bool = False) -> int:
+    """Build a Win32 `WM_KEYDOWN`/`WM_CHAR`/`WM_KEYUP` `lParam` with hardware scan code & flags."""
+    lparam = 1 | ((int(scan_code) & 0xFF) << 16)
+    if is_keyup:
+        lparam |= (1 << 30) | (1 << 31)
+    return lparam
+
+
+def _is_shield_nav_pending_or_loaded(
+    adapter_id: int,
+    hwnd: int,
+    raw_url: str,
+    raw_title: str,
+    *,
+    dashboard_host: str = "deep-work-time.streamlit.app",
+    now_mono: float | None = None,
+) -> bool:
+    """
+    Return `True` only when `raw_url` has `focustime_blocked=1` AND either:
+    - the window title confirms the FocusTime Shield / safe dashboard / loading page, OR
+    - we actively dispatched a redirect on `(adapter_id, hwnd)` within `_REDIRECT_NAV_GRACE_SEC`.
+
+    Prevents an unsubmitted `focustime_blocked=1` string left inside the omnibox (while the tab
+    still displays e.g. `"Facebook - Google Chrome"`) from permanently disabling blocking.
+    """
+    if "focustime_blocked=1" not in (raw_url or "").lower():
+        return False
+
+    clean_title = _ZERO_WIDTH_RE.sub("", raw_title or "").strip()
+    if not clean_title:
+        return True
+
+    low = clean_title.lower()
+    if any(marker in low for marker in _SHIELD_NAV_TITLE_MARKERS):
+        return True
+
+    dash_clean = (dashboard_host or "deep-work-time.streamlit.app").strip().lower()
+    if "://" in dash_clean:
+        dash_clean = (urlparse(dash_clean).hostname or "deep-work-time.streamlit.app").lower()
+    dash_clean = dash_clean.removeprefix("www.").strip("/")
+
+    _clean_t, title_dom = infer_windows_browser_context_from_title(
+        clean_title,
+        dashboard_host=dash_clean or "deep-work-time.streamlit.app",
+    )
+    title_dom_low = (title_dom or "").lower().removeprefix("www.")
+    if title_dom_low and (
+        (dash_clean and (title_dom_low == dash_clean or title_dom_low.endswith(f".{dash_clean}")))
+        or title_dom_low in {"localhost:8501", "localhost", "127.0.0.1", "google.com", "bing.com", "duckduckgo.com"}
+    ):
+        return True
+
+    now = time.monotonic() if now_mono is None else float(now_mono)
+    pending = _get_pending_redirect_attempt(adapter_id, hwnd, now_mono=now)
+    if pending is not None and (now - pending[1]) < _REDIRECT_NAV_GRACE_SEC:
+        return True
+
+    return False
 
 
 def _cache_get_uia_url(adapter_id: int, hwnd: int, window_title: str) -> str | None:
@@ -852,8 +977,11 @@ _ADDRESS_BAR_MARKERS: tuple[str, ...] = (
     "search or enter",
     "search or type",
     "địa chỉ",
-    "url",
 )
+
+
+def _is_address_bar_meta(meta_low: str) -> bool:
+    return any(m in meta_low for m in _ADDRESS_BAR_MARKERS) or bool(_URL_WORD_RE.search(meta_low))
 _HIGH_PRIORITY_CONTAINER_MARKERS: tuple[str, ...] = (
     "toolbar",
     "location",
@@ -875,6 +1003,7 @@ def _priority_walk_omnibox(
     release: Any,
     write_value: Any | None = None,
     set_new_url: str | None = None,
+    skip_if_shielded: bool = True,
     max_visited: int = 600,
     max_depth: int = 14,
     max_siblings: int = 128,
@@ -923,7 +1052,7 @@ def _priority_walk_omnibox(
                     meta = (get_meta(cur_elem) or "").lower()
 
                 if is_input:
-                    is_addr_box = any(m in meta for m in _ADDRESS_BAR_MARKERS)
+                    is_addr_box = _is_address_bar_meta(meta)
                     cur_val = str(read_value(cur_elem) or "").strip()
 
                     if (
@@ -932,7 +1061,7 @@ def _priority_walk_omnibox(
                         and is_addr_box
                         and ctrl_type == UIA_EditControlTypeId
                     ):
-                        if "focustime_blocked=1" in cur_val:
+                        if skip_if_shielded and "focustime_blocked=1" in cur_val.lower():
                             return cur_val, True
                         if write_value(cur_elem, set_new_url):
                             return set_new_url, True
@@ -982,7 +1111,18 @@ if sys.platform == "win32":
     SW_MINIMIZE = 6
     WM_KEYDOWN = 0x0100
     WM_KEYUP = 0x0101
+    WM_CHAR = 0x0102
     VK_RETURN = 0x0D
+    VK_SHIFT = 0x10
+    VK_CONTROL = 0x11
+    VK_MENU = 0x12
+    VK_L = 0x4C
+    VK_LWIN = 0x5B
+    VK_RWIN = 0x5C
+    INPUT_KEYBOARD = 1
+    KEYEVENTF_KEYUP = 0x0002
+    KEYEVENTF_UNICODE = 0x0004
+    MAPVK_VK_TO_VSC = 0
 
     COINIT_MULTITHREADED = 0x0
     RPC_E_CHANGED_MODE = -2147417850  # 0x80010106
@@ -1013,6 +1153,45 @@ if sys.platform == "win32":
         _fields_ = [
             ("cbSize", wintypes.UINT),
             ("dwTime", wintypes.DWORD),
+        ]
+
+    class _MOUSEINPUT(ctypes.Structure):
+        _fields_ = [
+            ("dx", wintypes.LONG),
+            ("dy", wintypes.LONG),
+            ("mouseData", wintypes.DWORD),
+            ("dwFlags", wintypes.DWORD),
+            ("time", wintypes.DWORD),
+            ("dwExtraInfo", ctypes.c_size_t),
+        ]
+
+    class _KEYBDINPUT(ctypes.Structure):
+        _fields_ = [
+            ("wVk", wintypes.WORD),
+            ("wScan", wintypes.WORD),
+            ("dwFlags", wintypes.DWORD),
+            ("time", wintypes.DWORD),
+            ("dwExtraInfo", ctypes.c_size_t),
+        ]
+
+    class _HARDWAREINPUT(ctypes.Structure):
+        _fields_ = [
+            ("uMsg", wintypes.DWORD),
+            ("wParamL", wintypes.WORD),
+            ("wParamH", wintypes.WORD),
+        ]
+
+    class _INPUT_UNION(ctypes.Union):
+        _fields_ = [
+            ("mi", _MOUSEINPUT),
+            ("ki", _KEYBDINPUT),
+            ("hi", _HARDWAREINPUT),
+        ]
+
+    class _INPUT(ctypes.Structure):
+        _fields_ = [
+            ("type", wintypes.DWORD),
+            ("u", _INPUT_UNION),
         ]
 
     WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
@@ -1119,6 +1298,19 @@ if sys.platform == "win32":
             ]
             self.user32.PostMessageW.restype = wintypes.BOOL
 
+            self.user32.SendInput.argtypes = [
+                wintypes.UINT,
+                ctypes.POINTER(_INPUT),
+                ctypes.c_int,
+            ]
+            self.user32.SendInput.restype = wintypes.UINT
+
+            self.user32.MapVirtualKeyW.argtypes = [wintypes.UINT, wintypes.UINT]
+            self.user32.MapVirtualKeyW.restype = wintypes.UINT
+
+            self.user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+            self.user32.GetAsyncKeyState.restype = ctypes.c_short
+
             self.kernel32.GetTickCount64.argtypes = []
             self.kernel32.GetTickCount64.restype = ctypes.c_ulonglong
 
@@ -1190,6 +1382,103 @@ if sys.platform == "win32":
         if _DLLS is None:
             _DLLS = _Win32Bindings()
         return _DLLS
+
+    def _user_has_blocking_modifier_pressed() -> bool:
+        u32 = _dlls().user32
+        for vk in (VK_CONTROL, VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN):
+            if u32.GetAsyncKeyState(vk) & 0x8000:
+                return True
+        return False
+
+    def _make_vk_input(vk: int, scan: int, *, is_keyup: bool = False) -> _INPUT:
+        inp = _INPUT()
+        inp.type = INPUT_KEYBOARD
+        inp.u.ki.wVk = vk
+        inp.u.ki.wScan = scan
+        inp.u.ki.dwFlags = KEYEVENTF_KEYUP if is_keyup else 0
+        inp.u.ki.time = 0
+        inp.u.ki.dwExtraInfo = 0
+        return inp
+
+    def _make_unicode_input(code_unit: int, *, is_keyup: bool = False) -> _INPUT:
+        inp = _INPUT()
+        inp.type = INPUT_KEYBOARD
+        inp.u.ki.wVk = 0
+        inp.u.ki.wScan = code_unit
+        inp.u.ki.dwFlags = KEYEVENTF_UNICODE | (KEYEVENTF_KEYUP if is_keyup else 0)
+        inp.u.ki.time = 0
+        inp.u.ki.dwExtraInfo = 0
+        return inp
+
+    def _send_vk_return_via_sendinput(hwnd: int) -> bool:
+        u32 = _dlls().user32
+        if int(u32.GetForegroundWindow() or 0) != hwnd or _user_has_blocking_modifier_pressed():
+            return False
+        scan = int(u32.MapVirtualKeyW(VK_RETURN, MAPVK_VK_TO_VSC) or 0x1C)
+        events = (_INPUT * 2)(
+            _make_vk_input(VK_RETURN, scan, is_keyup=False),
+            _make_vk_input(VK_RETURN, scan, is_keyup=True),
+        )
+        return int(u32.SendInput(2, events, ctypes.sizeof(_INPUT))) == 2
+
+    def _post_vk_return_fallback(hwnd: int) -> bool:
+        u32 = _dlls().user32
+        scan = int(u32.MapVirtualKeyW(VK_RETURN, MAPVK_VK_TO_VSC) or 0x1C)
+        lp_down = _build_key_lparam(scan, is_keyup=False)
+        lp_up = _build_key_lparam(scan, is_keyup=True)
+        ok_down = bool(u32.PostMessageW(hwnd, WM_KEYDOWN, VK_RETURN, lp_down))
+        u32.PostMessageW(hwnd, WM_CHAR, VK_RETURN, lp_down)
+        ok_up = bool(u32.PostMessageW(hwnd, WM_KEYUP, VK_RETURN, lp_up))
+        return ok_down and ok_up
+
+    def _send_ctrl_l_via_sendinput(hwnd: int) -> bool:
+        u32 = _dlls().user32
+        if int(u32.GetForegroundWindow() or 0) != hwnd or _user_has_blocking_modifier_pressed():
+            return False
+        scan_ctrl = int(u32.MapVirtualKeyW(VK_CONTROL, MAPVK_VK_TO_VSC) or 0x1D)
+        scan_l = int(u32.MapVirtualKeyW(VK_L, MAPVK_VK_TO_VSC) or 0x26)
+        events = (_INPUT * 4)(
+            _make_vk_input(VK_CONTROL, scan_ctrl, is_keyup=False),
+            _make_vk_input(VK_L, scan_l, is_keyup=False),
+            _make_vk_input(VK_L, scan_l, is_keyup=True),
+            _make_vk_input(VK_CONTROL, scan_ctrl, is_keyup=True),
+        )
+        sent = int(u32.SendInput(4, events, ctypes.sizeof(_INPUT)))
+        if 0 < sent < 4:
+            rel_ctrl = (_INPUT * 1)(_make_vk_input(VK_CONTROL, scan_ctrl, is_keyup=True))
+            u32.SendInput(1, rel_ctrl, ctypes.sizeof(_INPUT))
+            return False
+        return sent == 4
+
+    def _send_ctrl_l_and_url_via_sendinput(hwnd: int, target_url: str) -> bool:
+        u32 = _dlls().user32
+        if not target_url or not _send_ctrl_l_via_sendinput(hwnd):
+            return False
+        time.sleep(0.05)
+        if int(u32.GetForegroundWindow() or 0) != hwnd or _user_has_blocking_modifier_pressed():
+            return False
+
+        raw_u16 = target_url.encode("utf-16-le")
+        code_units = [
+            int.from_bytes(raw_u16[idx : idx + 2], "little") for idx in range(0, len(raw_u16), 2)
+        ]
+        chunk_size = 16
+        for start in range(0, len(code_units), chunk_size):
+            if int(u32.GetForegroundWindow() or 0) != hwnd or _user_has_blocking_modifier_pressed():
+                return False
+            chunk = code_units[start : start + chunk_size]
+            ev_count = len(chunk) * 2
+            events = (_INPUT * ev_count)()
+            pos = 0
+            for cu in chunk:
+                events[pos] = _make_unicode_input(cu, is_keyup=False)
+                events[pos + 1] = _make_unicode_input(cu, is_keyup=True)
+                pos += 2
+            if int(u32.SendInput(ev_count, events, ctypes.sizeof(_INPUT))) != ev_count:
+                return False
+
+        time.sleep(0.03)
+        return _send_vk_return_via_sendinput(hwnd)
 
     @lru_cache(maxsize=512)
     def _cached_win32_version_metadata(exe_path: str) -> tuple[str, str]:
@@ -1512,6 +1801,9 @@ if sys.platform == "win32":
             self,
             hwnd: int,
             set_new_url: str | None = None,
+            *,
+            skip_if_shielded: bool = True,
+            max_elapsed_sec: float | None = None,
         ) -> tuple[str, bool, bool]:
             """
             Walk browser chrome via `IUIAutomationTreeWalker` (`ControlViewWalker`) using
@@ -1649,8 +1941,27 @@ if sys.platform == "win32":
                     if not p_val_pat.value:
                         return False
                     try:
-                        # Focus omnibox, set shield URL, and dispatch Enter
-                        _com_vtable_fn(cur_elem, 3, ctypes.c_long)(cur_elem)
+                        # Skip read-only ValuePatterns so Ctrl+L + SendInput fallback takes over
+                        is_ro = wintypes.BOOL(0)
+                        get_ro = _com_vtable_fn(
+                            p_val_pat, 5, ctypes.c_long, ctypes.POINTER(wintypes.BOOL)
+                        )
+                        if get_ro(p_val_pat, ctypes.byref(is_ro)) >= 0 and bool(is_ro.value):
+                            return False
+
+                        is_fg = int(dll.user32.GetForegroundWindow() or 0) == hwnd
+                        if is_fg and _user_has_blocking_modifier_pressed():
+                            return False
+
+                        # Enter real omnibox edit mode (Ctrl+L when foreground, else UIA SetFocus)
+                        # so Chromium/Edge/Brave/Firefox reliably commit navigation on Enter.
+                        used_ctrl_l = is_fg and _send_ctrl_l_via_sendinput(hwnd)
+                        if used_ctrl_l:
+                            time.sleep(0.04)
+                        else:
+                            _com_vtable_fn(cur_elem, 3, ctypes.c_long)(cur_elem)
+                            time.sleep(0.03)
+
                         b_target = dll.oleaut32.SysAllocString(target_url)
                         if not b_target:
                             return False
@@ -1658,13 +1969,21 @@ if sys.platform == "win32":
                             set_val = _com_vtable_fn(
                                 p_val_pat, 3, ctypes.c_long, ctypes.c_void_p
                             )
-                            if set_val(p_val_pat, b_target) >= 0:
-                                dll.user32.PostMessageW(hwnd, WM_KEYDOWN, VK_RETURN, 0)
-                                dll.user32.PostMessageW(hwnd, WM_KEYUP, VK_RETURN, 0)
-                                return True
-                            return False
+                            if set_val(p_val_pat, b_target) < 0:
+                                return False
+                            time.sleep(0.03)
+                            after_val = _read_value(cur_elem)
+                            if "focustime_blocked=1" not in after_val.lower():
+                                return False
                         finally:
                             dll.oleaut32.SysFreeString(b_target)
+
+                        if int(dll.user32.GetForegroundWindow() or 0) == hwnd:
+                            if _user_has_blocking_modifier_pressed():
+                                return False
+                            if _send_vk_return_via_sendinput(hwnd):
+                                return True
+                        return _post_vk_return_fallback(hwnd)
                     finally:
                         _com_release(p_val_pat)
 
@@ -1697,6 +2016,11 @@ if sys.platform == "win32":
                             _com_release(child)
                         raise
 
+                budget = (
+                    float(max_elapsed_sec)
+                    if max_elapsed_sec is not None
+                    else (0.25 if set_new_url is not None else 0.08)
+                )
                 found_val, write_ok = _priority_walk_omnibox(
                     p_root,
                     get_control_type=_get_ctrl_type,
@@ -1706,6 +2030,8 @@ if sys.platform == "win32":
                     get_children=_get_children,
                     release=_com_release,
                     set_new_url=set_new_url,
+                    skip_if_shielded=skip_if_shielded,
+                    max_elapsed_sec=budget,
                 )
                 return found_val, True, write_ok
             except (OSError, ValueError, ctypes.ArgumentError):
@@ -1729,41 +2055,80 @@ if sys.platform == "win32":
             if cached is not None:
                 return cached, True
             raw_val, uia_ok, _ = self._walk_browser_toolbar_omnibox(hwnd, set_new_url=None)
-            if uia_ok and window_title and raw_val:
+            if uia_ok and window_title and raw_val and (
+                "focustime_blocked=1" not in raw_val.lower()
+                or _is_shield_nav_pending_or_loaded(id(self), hwnd, raw_val, window_title)
+            ):
                 _cache_put_uia_url(id(self), hwnd, window_title, raw_val)
             return raw_val, uia_ok
 
-        def redirect_browser_tab(self, hwnd: int, exe_name: str, shield_url: str) -> bool:
+        def redirect_browser_tab(
+            self,
+            hwnd: int,
+            exe_name: str,
+            shield_url: str,
+            force_resubmit: bool = False,
+            attempt: int = 1,
+        ) -> bool:
             target_hwnd = hwnd or self.get_foreground_window()
-            if target_hwnd > 0:
+            if target_hwnd <= 0:
+                return False
+
+            fg_hwnd = self.get_foreground_window()
+            is_fg = fg_hwnd == target_hwnd
+            pid = self.get_window_pid(target_hwnd)
+            exe_path = self.get_process_image_path(pid)
+            exe_low = _basename_lower(exe_name)
+            exe_matches = bool(
+                exe_path
+                and _basename_lower(exe_path) == exe_low
+                and exe_low in ALL_WINDOWS_BROWSER_EXES
+            )
+
+            # Strategy 1: UIA omnibox walk (Ctrl+L/SetFocus + SetValue + read-back verify + SendInput Enter)
+            if not force_resubmit or attempt <= 1:
                 _, _, wrote = self._walk_browser_toolbar_omnibox(
-                    target_hwnd, set_new_url=shield_url
+                    target_hwnd,
+                    set_new_url=shield_url,
+                    skip_if_shielded=not force_resubmit,
+                    max_elapsed_sec=0.25,
                 )
                 if wrote:
+                    # Evict pre-navigation cache ONLY; never poison cache with shield_url under old title
                     _cache_evict_hwnd(id(self), target_hwnd)
-                    title = self.get_window_text(target_hwnd)
-                    if title:
-                        _cache_put_uia_url(id(self), target_hwnd, title, shield_url)
+                    _mark_pending_redirect(id(self), target_hwnd, shield_url, attempt=attempt)
                     return True
 
-                # Fallback when browser omnibox ValuePattern is read-only: open shield URL in active browser exe
-                pid = self.get_window_pid(target_hwnd)
-                exe_path = self.get_process_image_path(pid)
-                if exe_path and _basename_lower(exe_path) == _basename_lower(exe_name):
-                    now_mono = time.monotonic()
-                    last_ts = _REDIRECT_COOLDOWN_BY_TARGET.get(shield_url, 0.0)
-                    if now_mono - last_ts < 3.0:
+            # Strategy 2: In-place Ctrl+L + KEYEVENTF_UNICODE + VK_RETURN via SendInput
+            if is_fg and exe_matches and attempt <= 2 and not _user_has_blocking_modifier_pressed():
+                now_mono = time.monotonic()
+                s2_key = (target_hwnd, shield_url)
+                last_s2 = _STRATEGY2_COOLDOWN_BY_TARGET.get(s2_key, 0.0)
+                if force_resubmit or (now_mono - last_s2) >= 2.0:
+                    _STRATEGY2_COOLDOWN_BY_TARGET[s2_key] = now_mono
+                    if _send_ctrl_l_and_url_via_sendinput(target_hwnd, shield_url):
+                        _cache_evict_hwnd(id(self), target_hwnd)
+                        _mark_pending_redirect(id(self), target_hwnd, shield_url, attempt=attempt)
                         return True
-                    try:
-                        subprocess.Popen(  # noqa: S603
-                            [exe_path, shield_url],
-                            stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL,
-                        )
-                        _REDIRECT_COOLDOWN_BY_TARGET[shield_url] = now_mono
-                        return True
-                    except OSError:
-                        return False
+
+            # Strategy 3: Launch shield URL directly in the same browser exe only when still foreground
+            if is_fg and exe_matches:
+                now_mono = time.monotonic()
+                last_ts = _REDIRECT_COOLDOWN_BY_TARGET.get(shield_url, 0.0)
+                if now_mono - last_ts < 3.0:
+                    return True
+                try:
+                    subprocess.Popen(  # noqa: S603
+                        [exe_path, shield_url],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                    _REDIRECT_COOLDOWN_BY_TARGET[shield_url] = now_mono
+                    _cache_evict_hwnd(id(self), target_hwnd)
+                    _mark_pending_redirect(id(self), target_hwnd, shield_url, attempt=attempt)
+                    return True
+                except OSError:
+                    return False
             return False
 
         def minimize_window(self, hwnd: int) -> bool:
@@ -1954,15 +2319,40 @@ def collect_windows_observation(
                         uia_ok = bool(bar_res[1])
                     else:
                         raw_omnibox = str(bar_res or "").strip()
-                    if uia_ok and raw_title and raw_omnibox:
+                    if uia_ok and raw_title and raw_omnibox and (
+                        "focustime_blocked=1" not in raw_omnibox.lower()
+                        or _is_shield_nav_pending_or_loaded(
+                            id(active_adapter),
+                            hwnd,
+                            raw_omnibox,
+                            raw_title,
+                            dashboard_host=dash_env,
+                        )
+                    ):
                         _cache_put_uia_url(id(active_adapter), hwnd, raw_title, raw_omnibox)
             uia_available = uia_ok
 
             if raw_omnibox:
                 norm_domain, norm_url = normalize_omnibox_url(raw_omnibox)
                 if norm_domain:
-                    domain = norm_domain
-                    url = norm_url
+                    if "focustime_blocked=1" in norm_url.lower():
+                        if title_domain and not _is_shield_nav_pending_or_loaded(
+                            id(active_adapter),
+                            hwnd,
+                            norm_url,
+                            raw_title,
+                            dashboard_host=dash_env,
+                        ):
+                            # Stale unsubmitted shield URL left in omnibox while tab is still e.g. Facebook
+                            domain = title_domain
+                            url = ""
+                        else:
+                            domain = norm_domain
+                            url = norm_url
+                    else:
+                        _clear_pending_redirect(id(active_adapter), hwnd)
+                        domain = norm_domain
+                        url = norm_url
 
             if domain:
                 automation_status = "granted"
@@ -2027,8 +2417,11 @@ def redirect_windows_browser_tab(
         return False
 
     target_hwnd = int(hwnd or getattr(active_adapter, "get_foreground_window", lambda: 0)() or 0)
+    adapter_id = id(active_adapter)
+    force_resubmit = False
+    attempt = 1
 
-    # Guard against re-redirecting an already shielded tab
+    # Guard against re-redirecting a loaded/navigating shield tab, while retrying stale unsubmitted URLs
     read_bar_fn = getattr(active_adapter, "read_browser_address_bar", None)
     if callable(read_bar_fn) and target_hwnd > 0:
         win_title = str(
@@ -2036,14 +2429,39 @@ def redirect_windows_browser_tab(
         )
         bar_res = read_bar_fn(target_hwnd, exe_low, win_title)
         cur_raw = str(bar_res[0] if isinstance(bar_res, tuple) else bar_res or "")
-        if "focustime_blocked=1" in cur_raw:
-            return True
+        if "focustime_blocked=1" in cur_raw.lower():
+            if _is_shield_nav_pending_or_loaded(
+                adapter_id,
+                target_hwnd,
+                cur_raw,
+                win_title,
+                dashboard_host=resolved_dash,
+            ):
+                return True
+            prev = _get_pending_redirect_attempt(adapter_id, target_hwnd)
+            attempt = (prev[2] + 1) if prev is not None else 2
+            force_resubmit = True
 
     redirect_fn = getattr(active_adapter, "redirect_browser_tab", None)
     if callable(redirect_fn):
-        ok = bool(redirect_fn(target_hwnd, exe_low, shield_url))
+        if force_resubmit or attempt > 1:
+            try:
+                ok = bool(
+                    redirect_fn(
+                        target_hwnd,
+                        exe_low,
+                        shield_url,
+                        force_resubmit=force_resubmit,
+                        attempt=attempt,
+                    )
+                )
+            except TypeError:
+                ok = bool(redirect_fn(target_hwnd, exe_low, shield_url))
+        else:
+            ok = bool(redirect_fn(target_hwnd, exe_low, shield_url))
         if ok:
-            _cache_evict_hwnd(id(active_adapter), target_hwnd)
+            _cache_evict_hwnd(adapter_id, target_hwnd)
+            _mark_pending_redirect(adapter_id, target_hwnd, shield_url, attempt=attempt)
         return ok
     return False
 
