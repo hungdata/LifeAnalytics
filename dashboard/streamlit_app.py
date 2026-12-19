@@ -91,6 +91,9 @@ EXTENSION_DOWNLOAD_URL = resolve_config_value(
     "https://github.com/hungdata/LifeAnalytics/releases/latest/download/LifeAnalytics-Chrome-Extension.zip",
 )
 DEFAULT_SAFE_RETURN_URL = "https://www.google.com"
+DASHBOARD_ASSETS_DIR = REPO_ROOT / "dashboard" / "assets"
+PROMO_VIDEO_PATH = DASHBOARD_ASSETS_DIR / "lifeanalytics_promo.mp4"
+PROMO_POSTER_PATH = DASHBOARD_ASSETS_DIR / "lifeanalytics_promo_poster.jpg"
 
 LEVEL_ACCENT: dict[int, tuple[str, str, str]] = {
     2: ("#1D63ED", "#EDF4FF", "#1549B8"),
@@ -799,6 +802,54 @@ def inject_deepwork_studio_css() -> None:
             flex-wrap: wrap;
             gap: 12px;
           }
+          div[data-testid="stVideo"] {
+            width: 100% !important;
+          }
+          div[data-testid="stVideo"] video {
+            display: block !important;
+            width: 100% !important;
+            aspect-ratio: 16 / 9;
+            object-fit: cover;
+            border-radius: 10px !important;
+            border: 1px solid var(--dw-line) !important;
+            background: #0E1E2E !important;
+          }
+          .dw-video-copy {
+            display: flex;
+            flex-direction: column;
+            gap: 8px;
+            justify-content: center;
+            height: 100%;
+          }
+          .stApp [data-testid="stMarkdownContainer"] .dw-video-title,
+          .dw-video-title {
+            font-family: var(--dw-sans) !important;
+            font-size: 17px !important;
+            font-weight: 600 !important;
+            letter-spacing: -0.015em !important;
+            color: var(--dw-ink) !important;
+            margin: 0 !important;
+            padding: 0 !important;
+            line-height: 1.3 !important;
+          }
+          .dw-video-desc {
+            font-size: 13.5px;
+            color: var(--dw-muted);
+            margin: 0;
+            max-width: 62ch;
+            line-height: 1.58;
+          }
+          @media (max-width: 1024px) {
+            div[data-testid="stHorizontalBlock"]:has(> div[data-testid="stColumn"] .dw-video-copy) {
+              flex-wrap: wrap !important;
+              gap: 14px !important;
+            }
+            div[data-testid="stHorizontalBlock"]:has(> div[data-testid="stColumn"] .dw-video-copy) > div[data-testid="stColumn"] {
+              flex: 1 1 100% !important;
+              width: 100% !important;
+              min-width: 100% !important;
+            }
+          }
           @media (max-width: 900px) {
             .dw-ledger {
               grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -1314,6 +1365,47 @@ def resolve_active_auth(backend_url: str, admin_key: str) -> dict[str, Any] | No
     return None
 
 
+def render_intro_video_showcase(
+    *,
+    badge: str = "So sánh trực quan",
+    title: str = "Khác biệt khi bật Khiên Hyper Focus",
+    description: str = (
+        "Đặt cạnh hai ngày làm việc trên cùng một khung hình: một bên bật Khiên Hyper Focus "
+        "chặn Facebook, YouTube, TikTok, Zalo để giữ nhịp 92 điểm; một bên liên tục đứt mạch "
+        "với 24 tab mở và chỉ còn 38 điểm."
+    ),
+    side_by_side: bool = False,
+    section_heading: str = "",
+) -> bool:
+    """Render the featured LifeAnalytics 30s comparison promo video card."""
+    if not PROMO_VIDEO_PATH.is_file():
+        return False
+
+    copy_markup = (
+        f'<div class="dw-video-copy">'
+        f'<div><span class="dw-sanctuary-tag">{html.escape(badge)}</span></div>'
+        f'<h3 class="dw-video-title">{html.escape(title)}</h3>'
+        f'<p class="dw-video-desc">{html.escape(description)}</p>'
+        f"</div>"
+    )
+
+    if section_heading:
+        st.markdown(f'<h3 class="dw-section-heading">{html.escape(section_heading)}</h3>', unsafe_allow_html=True)
+
+    with st.container(border=True):
+        if side_by_side:
+            vid_col, copy_col = st.columns([1.38, 1.0], gap="large")
+            with vid_col:
+                st.video(str(PROMO_VIDEO_PATH), format="video/mp4")
+            with copy_col:
+                render_html(copy_markup)
+        else:
+            st.video(str(PROMO_VIDEO_PATH), format="video/mp4")
+            st.markdown("<div style='height:8px;'></div>", unsafe_allow_html=True)
+            render_html(copy_markup)
+    return True
+
+
 def render_login_gate(backend_url: str, admin_key: str) -> None:
     provider = get_google_oidc_provider()
     is_local_host = not _is_remote_backend(backend_url)
@@ -1340,7 +1432,12 @@ def render_login_gate(backend_url: str, admin_key: str) -> None:
     )
 
     client_os = detect_client_os()
-    _, center_col, _ = st.columns([1.0, 1.45, 1.0])
+    if PROMO_VIDEO_PATH.is_file():
+        hero_col, center_col = st.columns([1.35, 1.0], gap="large")
+        with hero_col:
+            render_intro_video_showcase(side_by_side=False)
+    else:
+        _, center_col, _ = st.columns([1.0, 1.45, 1.0])
     with center_col:
         with st.container(border=True):
             st.markdown("### Đăng nhập để bắt đầu")
@@ -2193,6 +2290,10 @@ def render_today_tab(
             st.caption("Chưa có hoạt động nào được ghi nhận trong hôm nay.")
 
     _live_panel()
+    render_intro_video_showcase(
+        section_heading="Video giới thiệu ứng dụng",
+        side_by_side=True,
+    )
 
 
 # ---------------------------------------------------------------------- Tab 2: Phân tích & Cố vấn AI

@@ -366,3 +366,51 @@ def test_streamlit_windows_downloads_localization_and_adaptive_permissions(
     monkeypatch.setattr(st_app._http, "post", _post_network_err)
     assert st_app.trigger_desktop_permissions("http://127.0.0.1:8000", user_id="u_err", os_platform="windows") is False
 
+
+def test_intro_video_showcase_and_portal_embed(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    import dashboard.streamlit_app as st_app
+
+    assert st_app.PROMO_VIDEO_PATH.is_file()
+    assert st_app.PROMO_POSTER_PATH.is_file()
+    assert not (st_app.DASHBOARD_ASSETS_DIR / "lifeanalytics_intro.mp4").exists()
+    assert not (st_app.DASHBOARD_ASSETS_DIR / "lifeanalytics_intro_poster.jpg").exists()
+
+    video_calls: list[tuple[str, str]] = []
+    markdown_calls: list[str] = []
+
+    class _DummyCtx:
+        def __enter__(self) -> "_DummyCtx":
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+    monkeypatch.setattr(st_app.st, "container", lambda **kwargs: _DummyCtx())
+    monkeypatch.setattr(st_app.st, "columns", lambda spec, **kwargs: [_DummyCtx() for _ in spec])
+    monkeypatch.setattr(st_app.st, "markdown", lambda body, **kwargs: markdown_calls.append(str(body)))
+    monkeypatch.setattr(
+        st_app.st,
+        "video",
+        lambda data, format="video/mp4", **kwargs: video_calls.append((str(data), format)),
+    )
+
+    assert st_app.render_intro_video_showcase(side_by_side=True, section_heading="Video giới thiệu ứng dụng") is True
+    assert video_calls == [(str(st_app.PROMO_VIDEO_PATH), "video/mp4")]
+    assert any("Video giới thiệu ứng dụng" in m for m in markdown_calls)
+
+    # Graceful skip when promo video asset is missing
+    monkeypatch.setattr(st_app, "PROMO_VIDEO_PATH", tmp_path / "missing_promo.mp4")
+    assert st_app.render_intro_video_showcase() is False
+
+    # Portal HTML includes escaped promo video & poster URLs without legacy switcher
+    portal = build_deepwork_portal_html(
+        streamlit_url="http://127.0.0.1:8501",
+        promo_video_url='/assets/promo.mp4"onerror="alert(1)',
+        promo_poster_url='/assets/promo.jpg"onload="alert(1)',
+    )
+    assert "<video" in portal
+    assert '&quot;onerror=&quot;alert(1)' in portal
+    assert '&quot;onload=&quot;alert(1)' in portal
+    assert "Tổng quan 24 giây" not in portal
+    assert " — " not in portal
+

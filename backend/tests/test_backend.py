@@ -241,6 +241,24 @@ def test_root_deepwork_portal_renders_bright_html() -> None:
     assert "/health" in resp.text
     assert "Mở bảng điều khiển chính" in resp.text
     assert "macOS, Windows" in resp.text
+    assert "/assets/lifeanalytics_promo.mp4" in resp.text
+    assert "/assets/lifeanalytics_intro.mp4" not in resp.text
+
+
+def test_portal_intro_video_assets_endpoint() -> None:
+    vid = client.get("/assets/lifeanalytics_promo.mp4")
+    assert vid.status_code == 200
+    assert vid.headers.get("content-type", "").startswith("video/mp4")
+    assert len(vid.content) > 1000
+
+    poster = client.get("/assets/lifeanalytics_promo_poster.jpg")
+    assert poster.status_code == 200
+    assert poster.headers.get("content-type", "").startswith("image/jpeg")
+
+    assert client.get("/assets/lifeanalytics_intro.mp4").status_code == 404
+    assert client.get("/assets/lifeanalytics_intro_poster.jpg").status_code == 404
+    assert client.get("/assets/unknown.mp4").status_code == 404
+    assert client.get("/assets/..%2F..%2F.env").status_code == 404
 
 
 def test_api_key_guard_only_when_configured(monkeypatch) -> None:

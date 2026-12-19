@@ -25,13 +25,14 @@ import threading
 import time
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
 
 from fastapi import FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 
 from backend.app.auth import (
     AuthContext,
@@ -764,6 +765,24 @@ def _schedule_live_ai_suggestion(
                 threading.Thread(target=_bg_worker, daemon=True).start()
 
     return {k: v for k, v in repo.live_ai_suggestions[user_id].items() if k != "mono_ts"}
+
+
+_DASHBOARD_ASSETS_DIR = Path(__file__).resolve().parents[2] / "dashboard" / "assets"
+_PORTAL_VIDEO_ASSETS: dict[str, str] = {
+    "lifeanalytics_promo.mp4": "video/mp4",
+    "lifeanalytics_promo_poster.jpg": "image/jpeg",
+}
+
+
+@app.get("/assets/{asset_name}", include_in_schema=False)
+def serve_portal_asset(asset_name: str) -> FileResponse:
+    media_type = _PORTAL_VIDEO_ASSETS.get(asset_name)
+    if not media_type:
+        raise HTTPException(status_code=404, detail="Asset not found")
+    target = _DASHBOARD_ASSETS_DIR / asset_name
+    if not target.is_file():
+        raise HTTPException(status_code=404, detail="Asset not found")
+    return FileResponse(path=target, media_type=media_type)
 
 
 @app.get("/", response_class=HTMLResponse, include_in_schema=False)

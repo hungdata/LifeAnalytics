@@ -634,18 +634,28 @@ def build_focus_room_html(
 """
 
 
-def build_deepwork_portal_html(streamlit_url: str = "http://127.0.0.1:8501") -> str:
+def build_deepwork_portal_html(
+    streamlit_url: str = "http://127.0.0.1:8501",
+    promo_video_url: str = "/assets/lifeanalytics_promo.mp4",
+    promo_poster_url: str = "/assets/lifeanalytics_promo_poster.jpg",
+) -> str:
     """
     Lightweight Daylight Porcelain API Status & Dashboard Redirect Gateway served at `GET /`.
     Eliminates duplicate frontend logic while keeping `/health` and Streamlit access 1-click away.
     """
     safe_streamlit = html.escape(streamlit_url.rstrip("/"), quote=True)
+    safe_promo_video = html.escape(promo_video_url, quote=True)
+    safe_promo_poster = html.escape(promo_poster_url, quote=True)
+    promo_desc = (
+        "Đặt cạnh hai ngày làm việc trên cùng một khung hình: một bên bật Khiên Hyper Focus "
+        "và giữ nhịp 92 điểm, một bên liên tục đứt mạch với 24 tab mở và chỉ còn 38 điểm."
+    )
     return f"""<!DOCTYPE html>
 <html lang="vi">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>LifeAnalytics · Máy chủ đồng bộ</title>
+  <title>LifeAnalytics</title>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700&display=swap" rel="stylesheet" />
@@ -656,31 +666,43 @@ def build_deepwork_portal_html(streamlit_url: str = "http://127.0.0.1:8501") -> 
       min-height: 100vh;
       display: grid;
       place-items: center;
-      padding: 24px;
+      padding: 24px 16px;
       background: #F7FBFF;
       color: #0E1E2E;
       font-family: "Be Vietnam Pro", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
     }}
     .card {{
       width: 100%;
-      max-width: 520px;
+      max-width: 820px;
       background: #FFFFFF;
       border: 1px solid #E1EAF3;
       border-radius: 16px;
-      padding: 32px 30px;
+      padding: 32px 32px 28px;
       box-shadow: 0 8px 28px rgba(14, 30, 46, 0.04);
+    }}
+    .head {{
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
+      margin-bottom: 14px;
+    }}
+    .brand {{
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
     }}
     .pill {{
       display: inline-flex;
       align-items: center;
       gap: 7px;
-      padding: 4px 11px;
+      padding: 5px 12px;
       border-radius: 999px;
       background: #E8F7F1;
       color: #0B6B4C;
       font-size: 12px;
       font-weight: 600;
-      margin-bottom: 14px;
     }}
     .dot {{
       width: 7px;
@@ -689,21 +711,54 @@ def build_deepwork_portal_html(streamlit_url: str = "http://127.0.0.1:8501") -> 
       background: #138A63;
     }}
     h1 {{
-      margin: 0 0 8px;
-      font-size: 22px;
+      margin: 0;
+      font-size: 24px;
       font-weight: 600;
       letter-spacing: -0.02em;
     }}
-    p {{
-      margin: 0 0 22px;
+    h2 {{
+      margin: 0 0 6px;
+      font-size: 17px;
+      font-weight: 600;
+      letter-spacing: -0.015em;
+    }}
+    .lead {{
+      margin: 0 0 18px;
       color: #5B6E82;
       font-size: 14px;
       line-height: 1.6;
+      max-width: 68ch;
+    }}
+    a.btn-primary:focus-visible,
+    a.btn-secondary:focus-visible {{
+      outline: 2px solid #1D63ED;
+      outline-offset: 2px;
+    }}
+    .video-wrap {{
+      margin: 0 0 14px;
+      border-radius: 12px;
+      overflow: hidden;
+      border: 1px solid #E1EAF3;
+      background: #0E1E2E;
+    }}
+    .video-wrap video {{
+      display: block;
+      width: 100%;
+      aspect-ratio: 16 / 9;
+      background: #0E1E2E;
+    }}
+    .video-caption {{
+      margin: 0 0 22px;
+      color: #5B6E82;
+      font-size: 13.5px;
+      line-height: 1.6;
+      max-width: 72ch;
     }}
     .actions {{
       display: flex;
       gap: 10px;
       flex-wrap: wrap;
+      align-items: center;
     }}
     a.btn-primary {{
       display: inline-flex;
@@ -732,15 +787,34 @@ def build_deepwork_portal_html(streamlit_url: str = "http://127.0.0.1:8501") -> 
       text-decoration: none;
     }}
     a.btn-secondary:hover {{ background: #EEF4FA; }}
+    @media (max-width: 600px) {{
+      .card {{ padding: 22px 18px 20px; }}
+      .actions a {{ flex: 1 1 auto; }}
+    }}
   </style>
 </head>
 <body>
   <main class="card">
-    <div class="pill"><span class="dot"></span><span id="healthState">Máy chủ đồng bộ đang hoạt động</span></div>
-    <h1>LifeAnalytics</h1>
-    <p>
-      Dịch vụ nền đang sẵn sàng nhận dữ liệu tập trung theo thời gian thực từ ứng dụng macOS, Windows và trình duyệt.
+    <div class="head">
+      <div class="brand">
+        <svg width="24" height="24" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <circle cx="12" cy="12" r="9.5" stroke="#0E1E2E" stroke-width="1.8" />
+          <circle cx="12" cy="12" r="3.5" fill="#1D63ED" />
+        </svg>
+        <h1>LifeAnalytics</h1>
+      </div>
+      <div class="pill"><span class="dot"></span><span id="healthState">Máy chủ đồng bộ đang hoạt động</span></div>
+    </div>
+    <p class="lead">
+      Giữ mạch làm việc sâu trên macOS, Windows và trình duyệt nhờ Khiên Hyper Focus 2 lớp và thống kê tập trung theo thời gian thực.
     </p>
+    <div class="video-wrap">
+      <video controls playsinline preload="metadata" poster="{safe_promo_poster}">
+        <source src="{safe_promo_video}" type="video/mp4" />
+      </video>
+    </div>
+    <h2>Khác biệt khi bật Khiên Hyper Focus</h2>
+    <p class="video-caption">{html.escape(promo_desc)}</p>
     <div class="actions">
       <a class="btn-primary" href="{safe_streamlit}">Mở bảng điều khiển chính</a>
       <a class="btn-secondary" href="/health">Kiểm tra trạng thái</a>
