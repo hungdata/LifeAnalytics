@@ -190,7 +190,9 @@ class WindowsAppConfig:
         else:
             self.config_dir = Path(self.config_dir)
         if self.registry_sync is None:
-            self.registry_sync = _Win32ConfigRegistrySync()
+            # CLI tests run the real entry point: without this they leave a fake sign-in in the user's HKCU.
+            no_registry = self._environ().get("LIFE_ANALYTICS_NO_REGISTRY", "").strip() == "1"
+            self.registry_sync = InMemoryConfigRegistrySync() if no_registry else _Win32ConfigRegistrySync()
         self.load()
 
     @property

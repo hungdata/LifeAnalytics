@@ -1780,6 +1780,26 @@ class Win32SystemTrayIcon:
             self._ready.set()
 
 
+def same_widget_shape(old: Any, new: Any) -> bool:
+    """True when two Tk widget trees hold the same widget classes in the same order."""
+    a, b = old.winfo_children(), new.winfo_children()
+    return (
+        old.winfo_class() == new.winfo_class()
+        and len(a) == len(b)
+        and all(same_widget_shape(x, y) for x, y in zip(a, b))
+    )
+
+
+def copy_widget_options(old: Any, new: Any) -> None:
+    """Update `old` in place to look like `new`, touching only the options that differ."""
+    for opt in new.keys():
+        # Tk callbacks die with the widget that registered them, so `old` keeps its own command.
+        if opt != "command" and str(old.cget(opt)) != str(new.cget(opt)):
+            old.configure({opt: new.cget(opt)})
+    for x, y in zip(old.winfo_children(), new.winfo_children()):
+        copy_widget_options(x, y)
+
+
 class WindowsTrayApplication:
     """
     Full Windows 10/11 System Tray Application combining:
@@ -2013,11 +2033,8 @@ class WindowsTrayApplication:
 
         if self.popover_win is None:
             return
-        for child in self.popover_win.winfo_children():
-            child.destroy()
-
+        previous = self.popover_win.winfo_children()
         outer = tk.Frame(self.popover_win, bg=DaylightPorcelainTheme.SURFACE, padx=0, pady=0)
-        outer.pack(fill="both", expand=True, padx=1, pady=1)
 
         # 1. Masthead
         mast = tk.Frame(outer, bg=DaylightPorcelainTheme.SURFACE, padx=16, pady=11)
@@ -2422,6 +2439,15 @@ class WindowsTrayApplication:
             bg=DaylightPorcelainTheme.WELL,
             anchor="w",
         ).pack(fill="x", pady=(4, 0))
+
+        # Built off screen: the status refreshes every 2s and redrawing the whole panel made it flicker.
+        if len(previous) == 1 and same_widget_shape(previous[0], outer):
+            copy_widget_options(previous[0], outer)
+            outer.destroy()
+            return
+        for child in previous:
+            child.destroy()
+        outer.pack(fill="both", expand=True, padx=1, pady=1)
 
     def _toggle_manual_token(self) -> None:
         self._show_manual_token = not self._show_manual_token

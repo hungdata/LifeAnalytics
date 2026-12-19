@@ -11,6 +11,7 @@ import os
 import struct
 import subprocess
 import sys
+import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
@@ -59,6 +60,7 @@ from windows_app.tray_and_ui import (
     SHIELD_HEIGHT,
     SHIELD_WIDTH,
     ScreenBounds,
+    WindowsTrayApplication,
     compute_popover_anchor_rect,
     detect_taskbar_edge,
     verify_windows_shield_self_test,
@@ -621,7 +623,12 @@ def test_generated_app_icon_ico_multi_size_structure(tmp_path: Path) -> None:
 
 
 def test_contract_c_cli_headless_once_shield_self_test_and_ui_previews(tmp_path: Path) -> None:
-    env = {**os.environ, "PYTHONPATH": str(REPO_ROOT), "LIFE_ANALYTICS_CONFIG_DIR": str(tmp_path / "cfg")}
+    env = {
+        **os.environ,
+        "PYTHONPATH": str(REPO_ROOT),
+        "LIFE_ANALYTICS_CONFIG_DIR": str(tmp_path / "cfg"),
+        "LIFE_ANALYTICS_NO_REGISTRY": "1",
+    }
 
     # 1. `--headless-once` (including `--out` UTF-8 file emission for Windows --noconsole builds)
     head_out_file = tmp_path / "headless_out.json"
@@ -859,3 +866,291 @@ def test_windows_youtube_per_video_blocking_never_poisons_study_links(
         )
         is None
     )
+
+
+def test_guard_lets_a_jitai_pass_through_until_it_expires(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Agent + real backend: block -> pass granted on the shield page -> open -> blocked again."""
+    from urllib.parse import urlsplit
+
+    from fastapi.testclient import TestClient
+
+    from backend.app.main import app, repo
+
+    monkeypatch.setattr("windows_app.agent_vm._load_win32_telemetry_module", lambda: None)
+    repo.reset()
+    client = TestClient(app)
+
+    def _http(method: str, url: str, headers: dict, body: dict | None, timeout: float) -> tuple[int, dict]:
+        parts = urlsplit(url)
+        path = parts.path + (f"?{parts.query}" if parts.query else "")
+        resp = client.request(method, path, json=body)
+        return resp.status_code, resp.json()
+
+    def _tab(domain: str, url: str = "", title: str = "") -> NativeWindowsObservation:
+        return _make_obs(
+            app_name="Google Chrome", exe_name="chrome.exe", app_category="", hwnd=888,
+            domain=domain, url=url or f"https://{domain}/", window_title=title or domain,
+        )
+
+    clock = [0.0]
+    adapter = _MockWinAdapter(_tab("github.com"))
+    adapter.redirect_succeeds = True
+    cfg = WindowsAppConfig(
+        config_dir=tmp_path,
+        registry_sync=InMemoryConfigRegistrySync(),
+        env={"LIFE_API_KEY": "unit-test-key", "LIFE_BACKEND_URL": "https://api.example.com"},
+    )
+    vm = WindowsAgentViewModel(
+        config=cfg, http_client=_http, telemetry_adapter=adapter,
+        browser_opener=lambda _u: None, settings_opener=lambda _u: True, clock=lambda: clock[0],
+    )
+    assert vm.is_authenticated and vm.heartbeat_interval_sec == 5.0
+    uid = cfg.user_id
+    client.post(
+        "/api/v1/focustime/start",
+        json={"user_id": uid, "target_minutes": 30, "intervention_mode": "jitai"},
+    )
+    vm.tick_heartbeat()
+    assert vm.focus_time_active
+
+    clock[0] = 10.0
+    adapter.obs = _tab("facebook.com")
+    assert vm.tick_fast_hyperfocus_guard() == "redirected_browser_tab"
+
+    # The pass is granted while the shield page is in front, 1s after the last cloud sync.
+    vm.tick_heartbeat()
+    clock[0] = 11.0
+    adapter.obs = _tab(
+        "deep-work-time.streamlit.app",
+        "https://deep-work-time.streamlit.app/?focustime_blocked=1&domain=facebook.com",
+    )
+    granted = client.post(
+        "/api/v1/focustime/exception",
+        json={"user_id": uid, "domain": "facebook.com", "reason": "xem tin nhắn nhóm"},
+    )
+    assert granted.status_code == 200
+    vm.tick_heartbeat()
+
+    clock[0] = 13.0
+    vm.last_productive_hwnd = 501
+    for host in ("facebook.com", "m.facebook.com"):
+        adapter.obs = _tab(host)
+        assert vm.tick_fast_hyperfocus_guard() == "snoozed"
+    assert vm.last_productive_hwnd == 501  # an opened distraction is still not "work"
+    adapter.obs = _tab("tiktok.com")
+    assert vm.tick_fast_hyperfocus_guard() == "redirected_browser_tab"
+
+    clock[0] = 11.0 + 121.0
+    adapter.obs = _tab("facebook.com")
+    assert vm.tick_fast_hyperfocus_guard() == "redirected_browser_tab"
+
+    # Per-video YouTube keys follow the backend's `yt:v:<id>` form.
+    vm.snoozed_until = {"yt:v:dqw4w9wgxcq": clock[0] + 60}
+    video = _tab("youtube.com", "https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+    assert vm._is_snoozed(video, "youtube.com/watch?v=dQw4w9WgXcQ")
+    assert not vm._is_snoozed(_tab("youtube.com", "https://www.youtube.com/watch?v=aaaaaaaaaaa"), "YouTube")
+    repo.reset()
+
+
+def test_openrouter_verdict_sends_entertainment_sites_to_the_shield(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Unknown site -> backend asks OpenRouter -> the agent redirects entertainment, leaves the rest alone."""
+    from urllib.parse import urlsplit
+
+    import requests
+    from fastapi.testclient import TestClient
+
+    from backend.app.main import app, repo
+    from ml_engine.openai_service import OpenAIStudyCoach
+
+    monkeypatch.setattr("windows_app.agent_vm._load_win32_telemetry_module", lambda: None)
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-v1-unit-test")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-openai-must-not-be-used")
+    monkeypatch.setenv("OPENAI_MODEL", "gpt-4o-mini")
+    monkeypatch.setattr(OpenAIStudyCoach, "_shared_cache", {})
+    repo.reset()
+    calls: list[str] = []
+
+    class _Resp:
+        def __init__(self, content: str) -> None:
+            self.content = content
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict:
+            return {"choices": [{"message": {"content": self.content}}]}
+
+    def _ai(url: str, headers: dict, json: dict, timeout: float) -> _Resp:  # noqa: A002, ARG001
+        assert url == "https://openrouter.ai/api/v1/chat/completions"
+        assert headers["Authorization"] == "Bearer sk-or-v1-unit-test"
+        assert json["model"] == "openai/gpt-4o-mini"
+        prompt = json["messages"][1]["content"]
+        if "CẢ WEBSITE" not in prompt:  # background live nudge, not a site verdict
+            return _Resp('{"headline": "h", "suggestion": "s", "recommended_action": "keep_going"}')
+        calls.append(prompt)
+        # -1 on purpose: an entertainment verdict blocks even when the model is mild about the level.
+        if "CẢ WEBSITE rophim-demo.vn" in prompt:
+            return _Resp('{"category": "Entertainment", "productivity_level": -1, "confidence": 0.95}')
+        return _Resp('{"category": "Other", "productivity_level": 0, "confidence": 0.9}')
+
+    monkeypatch.setattr(requests, "post", _ai)
+    client = TestClient(app)
+
+    def _http(method: str, url: str, headers: dict, body: dict | None, timeout: float) -> tuple[int, dict]:
+        parts = urlsplit(url)
+        resp = client.request(method, parts.path + (f"?{parts.query}" if parts.query else ""), json=body)
+        return resp.status_code, resp.json()
+
+    def _tab(domain: str, page: str) -> NativeWindowsObservation:
+        return _make_obs(
+            app_name="Google Chrome", exe_name="chrome.exe", app_category="", hwnd=888,
+            domain=domain, url=f"https://{domain}/{page}", window_title=page,
+        )
+
+    clock = [0.0]
+    adapter = _MockWinAdapter(_tab("github.com", "repo"))
+    adapter.redirect_succeeds = True
+    cfg = WindowsAppConfig(
+        config_dir=tmp_path,
+        registry_sync=InMemoryConfigRegistrySync(),
+        env={"LIFE_API_KEY": "unit-test-key", "LIFE_BACKEND_URL": "https://api.example.com"},
+    )
+    vm = WindowsAgentViewModel(
+        config=cfg, http_client=_http, telemetry_adapter=adapter,
+        browser_opener=lambda _u: None, settings_opener=lambda _u: True, clock=lambda: clock[0],
+    )
+
+    # Hyper Focus off: the site is judged but never blocked.
+    adapter.obs = _tab("rophim-demo.vn", "tap-1")
+    vm.tick_heartbeat()
+    assert len(calls) == 1 and not vm.dynamic_blocked_targets
+
+    client.post("/api/v1/focustime/start", json={"user_id": cfg.user_id, "target_minutes": 30})
+    clock[0] = 10.0
+    adapter.obs = _tab("github.com", "repo")
+    vm.tick_heartbeat()
+    assert vm.focus_time_active
+
+    # A neutral site stays open, and its other pages cost no further AI call.
+    for second, page in ((12.0, "trang-a"), (18.0, "trang-b")):
+        clock[0] = second
+        adapter.obs = _tab("baochi-demo.vn", page)
+        vm.tick_heartbeat()
+        assert vm.tick_fast_hyperfocus_guard() is None
+    assert len(calls) == 2
+
+    # 2s after the last sync (the cloud cadence is 5s) a newly opened site is still checked at once.
+    clock[0] = 20.0
+    adapter.obs = _tab("rophim-demo.vn", "tap-2")
+    vm.tick_heartbeat()
+    assert "rophim-demo.vn" in vm.dynamic_blocked_targets
+    assert adapter.redirect_calls == [("chrome.exe", "rophim-demo.vn", 888)]
+    assert len(calls) == 2
+
+    # Background nudges stop at half the daily quota, so site verdicts still have calls left.
+    half = repo.get_ai_quota_status(cfg.user_id)["daily_limit"] // 2
+    repo.ai_quota_by_user[cfg.user_id]["used"] = half
+    repo.live_ai_suggestions.pop(cfg.user_id, None)
+    vm.fetch_live_status()
+    assert cfg.user_id not in repo.ai_in_flight
+    assert repo.can_use_server_openai(cfg.user_id)
+
+    # The user's own rule beats the AI.
+    repo.rule_overrides[cfg.user_id] = {"rophim-demo.vn": {"productivity_level": 1, "category": "Entertainment"}}
+    allowed = client.post(
+        "/api/v1/live/heartbeat",
+        json=adapter.obs.to_heartbeat_payload(user_id=cfg.user_id),
+    ).json()
+    assert allowed["focustime"]["should_block"] is False
+    repo.reset()
+
+
+def test_popover_refresh_updates_widgets_in_place(tmp_path: Path) -> None:
+    """The 2s status refresh must not recreate the panel: that made it flicker."""
+    tk = pytest.importorskip("tkinter")
+    try:
+        root = tk.Tk()
+    except tk.TclError:
+        pytest.skip("no display")
+    root.withdraw()
+    try:
+        cfg = WindowsAppConfig(
+            config_dir=tmp_path,
+            registry_sync=InMemoryConfigRegistrySync(),
+            env={"LIFE_ANALYTICS_DEVICE_TOKEN": "la_dev_flicker_01"},
+        )
+        app = WindowsTrayApplication(WindowsAgentViewModel(config=cfg))
+        app.root, app.popover_win = root, tk.Toplevel(root)
+
+        def texts(widget: Any) -> list[str]:
+            own = [str(widget.cget("text"))] if widget.winfo_class() in {"Label", "Button"} else []
+            return own + [t for child in widget.winfo_children() for t in texts(child)]
+
+        app._rebuild_popover_contents()
+        (panel,) = app.popover_win.winfo_children()
+        app.vm.pulse_score, app.vm.focus_time_active, app.vm.focus_time_remaining_sec = 73.0, True, 60
+        app._rebuild_popover_contents()
+        assert app.popover_win.winfo_children() == [panel]
+        assert "73" in texts(panel)
+        assert any(t.startswith("Dừng Hyper Focus") for t in texts(panel))
+
+        # Buttons still work after an in-place update, and signing out swaps in the login panel.
+        app.vm.focus_time_active = False
+        app._rebuild_popover_contents()
+        find = lambda w, t: [w] if w.winfo_class() == "Button" and w.cget("text") == t else [  # noqa: E731
+            hit for c in w.winfo_children() for hit in find(c, t)
+        ]
+        find(panel, "50 phút")[0].invoke()
+        assert app.vm.selected_minutes == 50
+        app.vm.is_authenticated = False
+        app._rebuild_popover_contents()
+        assert app.popover_win.winfo_children() != [panel]
+        assert "Đăng nhập bằng Google" in texts(app.popover_win)
+    finally:
+        root.destroy()
+
+
+def test_guard_blocks_the_same_site_again_after_a_redirect(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Regression: the shield URL stayed cached under the title "Facebook", so only the first visit was blocked."""
+    from desktop_agent import win32_telemetry as tel
+
+    class _Browser:
+        url = "https://www.facebook.com/"
+        redirects = 0
+
+        get_foreground_window = staticmethod(lambda: 888)
+        get_window_text = staticmethod(lambda _h: "Facebook - Google Chrome")  # the title lags behind the URL
+        get_window_pid = staticmethod(lambda _h: 4100)
+        get_process_image_path = staticmethod(lambda _p: r"C:\Program Files\Google\Chrome\Application\chrome.exe")
+
+        def read_browser_address_bar(self, *_a: Any) -> tuple[str, bool]:
+            return self.url, True
+
+        def redirect_browser_tab(self, _hwnd: int, _exe: str, shield_url: str) -> bool:
+            self.redirects += 1
+            self.url = shield_url
+            return True
+
+    monkeypatch.setattr(tel, "_UIA_CACHE_TTL_SEC", 0.05)
+    tel.clear_uia_address_cache()
+    browser, clock = _Browser(), [10.0]
+    vm = WindowsAgentViewModel(
+        config=WindowsAppConfig(config_dir=tmp_path, registry_sync=InMemoryConfigRegistrySync(), env={}),
+        http_client=lambda *_a: (200, {}),
+        telemetry_adapter=browser,
+        clock=lambda: clock[0],
+    )
+    vm.focus_time_active = True
+    for visit in range(1, 4):
+        browser.url = "https://www.facebook.com/"
+        time.sleep(0.06)
+        clock[0] += 5
+        assert vm.tick_fast_hyperfocus_guard() == "redirected_browser_tab", f"visit {visit}"
+        clock[0] += 5
+        time.sleep(0.06)
+        assert vm.tick_fast_hyperfocus_guard() is None
+    assert browser.redirects == 3

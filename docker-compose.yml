@@ -32,6 +32,7 @@ services:
     restart: unless-stopped
     environment:
       TIMEZONE: ${TIMEZONE:-Asia/Ho_Chi_Minh}
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       OPENAI_MODEL: ${OPENAI_MODEL:-gpt-4o-mini}
       DATABASE_URL: postgresql://${POSTGRES_USER:-lifeanalytics}:${POSTGRES_PASSWORD:-change_me_local_dev_only}@postgres:5432/${POSTGRES_DB:-lifeanalytics_web}
@@ -55,6 +56,7 @@ services:
     restart: unless-stopped
     environment:
       TIMEZONE: ${TIMEZONE:-Asia/Ho_Chi_Minh}
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       OPENAI_MODEL: ${OPENAI_MODEL:-gpt-4o-mini}
       BACKEND_URL: http://backend:8000

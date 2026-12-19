@@ -768,8 +768,11 @@ def compute_idle_seconds_from_ticks(last_input_tick_ms: int, current_tick64_ms: 
 # 6. Native Win32 / COM / WASAPI / UI Automation Implementation (`win32` only)
 # =============================================================================
 
-_UIA_ADDRESS_CACHE: OrderedDict[tuple[int, int, str], str] = OrderedDict()
+_UIA_ADDRESS_CACHE: OrderedDict[tuple[int, int, str], tuple[str, float]] = OrderedDict()
 _UIA_CACHE_MAX_SIZE = 128
+# A tab title does not identify its URL: right after a redirect the tab is still titled "Facebook" while
+# the address bar shows the shield page, so without an expiry every later Facebook tab passed as the shield.
+_UIA_CACHE_TTL_SEC = 1.0
 _REDIRECT_COOLDOWN_BY_TARGET: dict[str, float] = {}
 _STRATEGY2_COOLDOWN_BY_TARGET: dict[tuple[int, str], float] = {}
 _PENDING_REDIRECT_BY_HWND: dict[tuple[int, int], tuple[str, float, int]] = {}
@@ -907,17 +910,17 @@ def _cache_get_uia_url(adapter_id: int, hwnd: int, window_title: str) -> str | N
     if hwnd <= 0 or not window_title:
         return None
     key = (adapter_id, hwnd, window_title)
-    if key in _UIA_ADDRESS_CACHE:
-        _UIA_ADDRESS_CACHE.move_to_end(key)
-        return _UIA_ADDRESS_CACHE[key]
-    return None
+    entry = _UIA_ADDRESS_CACHE.get(key)
+    if entry is None or time.monotonic() - entry[1] >= _UIA_CACHE_TTL_SEC:
+        return None
+    return entry[0]
 
 
 def _cache_put_uia_url(adapter_id: int, hwnd: int, window_title: str, raw_url: str) -> None:
     if hwnd <= 0 or not window_title:
         return
     key = (adapter_id, hwnd, window_title)
-    _UIA_ADDRESS_CACHE[key] = raw_url
+    _UIA_ADDRESS_CACHE[key] = (raw_url, time.monotonic())
     _UIA_ADDRESS_CACHE.move_to_end(key)
     while len(_UIA_ADDRESS_CACHE) > _UIA_CACHE_MAX_SIZE:
         _UIA_ADDRESS_CACHE.popitem(last=False)

@@ -225,3 +225,10 @@ def test_swift_youtube_per_video_isolation_invariants() -> None:
     assert "subtracting(mixedYouTubeHosts)" in swift_src
     assert "onlyIfURLContains: ytVid" in swift_src
     assert '"yt:v:\\(vid.lowercased())"' in swift_src
+
+
+def test_swift_guard_honours_exception_passes() -> None:
+    # Behaviour is covered by `--verify-shield-self-test` on macOS; this keeps the wiring in place elsewhere.
+    swift_src = (MACOS_DIR / "Sources" / "main.swift").read_text(encoding="utf-8")
+    assert 'ft["snoozed_targets"] as? [String: Int]' in swift_src
+    assert swift_src.count("activeKeys: snoozeKeys") == 2

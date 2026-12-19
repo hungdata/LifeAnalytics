@@ -51,6 +51,7 @@ from ml_engine.scoring.focus_score import (  # noqa: E402
     calculate_productivity_pulse,
 )
 from web_workspace.focus_room import build_focus_room_html  # noqa: E402
+from web_workspace.jitai import MIN_REASON_CHARS, nudge_message, outcome_lines  # noqa: E402
 
 if "pytest" not in sys.modules:
     load_local_env_files()
@@ -891,7 +892,7 @@ def live_fragment(run_every_sec: int = 2) -> Callable[[Callable[..., Any]], Call
 
 
 def resolve_server_openai_key() -> str:
-    return resolve_config_value("OPENAI_API_KEY", "")
+    return resolve_config_value("OPENROUTER_API_KEY", "") or resolve_config_value("OPENAI_API_KEY", "")
 
 
 def fmt_duration(seconds: float) -> str:
@@ -1431,10 +1432,16 @@ def trigger_focustime(
     minutes: int = 30,
     block_level: int = 1,
     user_id: str = "local_user",
+    intervention_mode: str = "hard",
 ) -> None:
     path = "/api/v1/focustime/start" if start else "/api/v1/focustime/stop"
     payload = (
-        {"user_id": user_id, "target_minutes": minutes, "block_level": block_level}
+        {
+            "user_id": user_id,
+            "target_minutes": minutes,
+            "block_level": block_level,
+            "intervention_mode": intervention_mode,
+        }
         if start
         else {"user_id": user_id}
     )
@@ -1678,7 +1685,57 @@ def _resolve_safe_return_url(raw_url: str) -> str:
     return candidate
 
 
-def render_focustime_shield_banner_if_redirected(backend_url: str, goal_hours: float = 4.0) -> bool:
+def render_jitai_soft_gate(
+    backend_url: str, domain: str, ft: Mapping[str, Any], user_id: str = "local_user"
+) -> None:
+    """JITAI soft block: thinking countdown first, then a reasoned 2-minute exception pass."""
+    gate_key = f"jitai_gate_opened_{domain}"
+    opened_at = st.session_state.setdefault(gate_key, time.time())
+    countdown = int(ft.get("countdown_sec") or 0)
+    st.markdown(
+        f"**{nudge_message(domain, float(ft.get('remaining_sec') or 0), int(ft.get('block_episodes') or 0))}**"
+    )
+
+    if time.time() - opened_at < countdown:
+
+        @st.fragment(run_every=1.0)
+        def _countdown() -> None:
+            left = countdown - int(time.time() - opened_at)
+            if left <= 0:
+                st.rerun()
+            st.info(f"Hãy dành {left} giây để cân nhắc trước khi quyết định.")
+
+        _countdown()
+        return
+
+    st.caption(f"Phiên này còn {int(ft.get('passes_left') or 0)} thẻ ngoại lệ, mỗi thẻ mở trang trong 2 phút.")
+    reason = st.text_input(f"Lý do cần mở trang (ít nhất {MIN_REASON_CHARS} ký tự)", max_chars=200, key=f"jitai_reason_{domain}")
+    if not st.button("Mở 2 phút", key=f"jitai_pass_{domain}"):
+        return
+    try:
+        resp = _http.post(
+            f"{backend_url}/api/v1/focustime/exception",
+            json={"user_id": user_id, "domain": domain, "reason": reason},
+            timeout=4.0,
+        )
+        body = resp.json()
+        detail = body.get("detail") if not resp.ok else ""
+    except (requests.RequestException, ValueError):
+        st.error("Không kết nối được máy chủ để cấp thẻ ngoại lệ.")
+        return
+    if not resp.ok:
+        st.warning(str(detail or "Không cấp được thẻ ngoại lệ."))
+        return
+    st.session_state.pop(gate_key, None)
+    left = int((body.get("focustime") or {}).get("passes_left") or 0)
+    st.success(f"Đã cấp thẻ 2 phút. Sau thẻ này phiên còn {left} thẻ.")
+    if "." in domain:  # native apps are blocked by name and have no link
+        st.link_button(f"Mở {domain}", f"https://{quote(domain, safe='.-/?=')}")
+
+
+def render_focustime_shield_banner_if_redirected(
+    backend_url: str, goal_hours: float = 4.0, admin_key: str = ""
+) -> bool:
     """Render dedicated full-page Daylight Shield Gate when redirected via `?focustime_blocked=1`."""
     try:
         qp = st.query_params
@@ -1693,7 +1750,12 @@ def render_focustime_shield_banner_if_redirected(backend_url: str, goal_hours: f
         safe_return_url = _resolve_safe_return_url(raw_return)
         escaped_return_url = html.escape(safe_return_url, quote=True)
 
-        status = fetch_live_status(backend_url, goal_hours, timeout=1.0)
+        # Desktop apps sync the signed-in account, so a pass must be granted to that same account.
+        auth = exchange_google_session(backend_url, admin_key) if is_google_logged_in() else None
+        user_id = str((auth or {}).get("user_id") or "local_user")
+        if auth:
+            _sync_http_api_key(admin_key, bearer_token=str(auth.get("session_token") or ""))
+        status = fetch_live_status(backend_url, goal_hours, user_id=user_id, timeout=1.0)
         ft = (status or {}).get("focustime") or {}
         today = (status or {}).get("today") or {}
 
@@ -1734,6 +1796,11 @@ def render_focustime_shield_banner_if_redirected(backend_url: str, goal_hours: f
             </div>
             """
         )
+        jitai_session = ft.get("intervention_mode") == "jitai" and bool(ft.get("is_active"))
+        if sanitized_dom and ft.get("friction_tier") == "soft":
+            render_jitai_soft_gate(backend_url, sanitized_dom, ft, user_id)
+        elif jitai_session:
+            st.info("Phiên này đã dùng hết thẻ ngoại lệ. Trang sẽ mở lại khi phiên kết thúc.")
         _, dash_col, snooze_col = st.columns([1.0, 1.4, 1.4])
         if dash_col.button("Mở bảng điều khiển", key="dw_shield_open_dash", use_container_width=True):
             try:
@@ -1741,11 +1808,11 @@ def render_focustime_shield_banner_if_redirected(backend_url: str, goal_hours: f
             except Exception:
                 pass
             st.rerun()
-        if snooze_col.button("Mở tạm 2 phút (chờ 5s)", key="dw_shield_snooze_2m", use_container_width=True):
+        if not jitai_session and snooze_col.button("Mở tạm 2 phút (chờ 5s)", key="dw_shield_snooze_2m", use_container_width=True):
             snooze_target = sanitized_dom or "facebook.com"
             with st.spinner("Đang xác nhận mở tạm 2 phút (vui lòng đợi 5 giây)..."):
                 time.sleep(5.0)
-            if request_snooze_2min(backend_url, "local_user", snooze_target, duration_sec=120):
+            if request_snooze_2min(backend_url, user_id, snooze_target, duration_sec=120):
                 st.success(f"Đã mở tạm `{snooze_target}` trong 2 phút. Bạn có thể mở lại tab ngay bây giờ.")
             else:
                 st.warning("Chưa kết nối được máy chủ — hãy mở tạm trực tiếp từ ứng dụng trên thanh menu.")
@@ -1813,6 +1880,12 @@ def render_today_tab(
             key="dw_focus_level_sel",
         )
         st.session_state["dw_block_level"] = int(lvl_choice)
+        soft_block = st.checkbox(
+            "Chặn mềm thích ứng (JITAI): đếm ngược suy nghĩ và thẻ ngoại lệ 2 phút có lý do",
+            value=False,
+            key="dw_jitai_mode",
+        )
+        intervention_mode = "jitai" if soft_block else "hard"
 
         with fc4:
             st.markdown("<div style='height:28px;'></div>", unsafe_allow_html=True)
@@ -1823,6 +1896,7 @@ def render_today_tab(
                     minutes=int(dur_choice),
                     block_level=int(lvl_choice),
                     user_id=active_user_id,
+                    intervention_mode=intervention_mode,
                 )
                 st.rerun()
 
@@ -1861,6 +1935,7 @@ def render_today_tab(
                     api_key=active_token,
                     user_id=active_user_id,
                     block_level=int(lvl_choice),
+                    intervention_mode=intervention_mode,
                 ),
                 height=224,
             )
@@ -2100,6 +2175,9 @@ def render_today_tab(
                 if res_n and res_n.get("quota_exceeded"):
                     st.toast("Đã hết lượt AI miễn phí hôm nay — đang dùng gợi ý thống kê.")
                 st.rerun()
+
+        for line in outcome_lines(ft.get("intervention_summary") or {}):
+            st.caption(line)
 
         # Show OS permission banner whenever attention is needed or Windows UIA is not yet verified
         perm_ui = build_desktop_permission_summary(cur, perms)
@@ -2819,7 +2897,7 @@ def main() -> None:
     dashboard_public_url = resolve_config_value("STREAMLIT_DASHBOARD_URL", "https://deep-work-time.streamlit.app").rstrip("/")
     _sync_http_api_key(server_life_key)
 
-    if render_focustime_shield_banner_if_redirected(backend_url=default_backend):
+    if render_focustime_shield_banner_if_redirected(backend_url=default_backend, admin_key=server_life_key):
         return
 
     server_key = resolve_server_openai_key()
@@ -2834,7 +2912,7 @@ def main() -> None:
         with st.expander("Cài đặt nâng cao & Khóa AI riêng", expanded=False):
             backend_url = st.text_input("Địa chỉ máy chủ", value=default_backend).rstrip("/")
             user_life_key = st.text_input("Mã kết nối dự phòng", value="", type="password").strip()
-            user_key = st.text_input("Khóa OpenAI riêng (tuỳ chọn)", value="", type="password").strip()
+            user_key = st.text_input("Khóa OpenRouter / OpenAI riêng (tuỳ chọn)", value="", type="password").strip()
             openai_model = st.selectbox("Mô hình AI", options=[DEFAULT_OPENAI_MODEL, "gpt-4o"], index=0)
 
     effective_admin_key = user_life_key or server_life_key

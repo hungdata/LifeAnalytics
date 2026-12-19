@@ -59,6 +59,7 @@ from backend.app.schemas import (
     FeedbackRequest,
     FocusTimeBlocklistAddRequest,
     FocusTimeBlocklistRemoveRequest,
+    FocusTimeExceptionRequest,
     FocusTimeRecordBlockRequest,
     FocusTimeSnoozeRequest,
     FocusTimeStartRequest,
@@ -83,8 +84,10 @@ from ml_engine.openai_service import (
     OpenAIStudyCoach,
     classify_rescuetime_activity,
     parse_youtube_link,
+    resolve_default_ai_key,
 )
 from ml_engine.scoring.focus_score import calculate_focus_score, calculate_productivity_pulse
+from web_workspace import jitai
 from web_workspace.focus_room import build_deepwork_portal_html
 
 # Load `.env.local` (Neon `neon env pull`) then `.env` when running outside pytest.
@@ -475,6 +478,7 @@ class RescueTimeStateRepository:
 
         if not ft or not ft.get("is_active"):
             return {
+                **jitai.public_state(ft),
                 "is_active": False,
                 "remaining_sec": 0,
                 "target_minutes": int(ft.get("target_minutes", 30)) if ft else 30,
@@ -485,6 +489,7 @@ class RescueTimeStateRepository:
         if rem <= 0:
             ft["is_active"] = False
             return {
+                **jitai.public_state(ft),
                 "is_active": False,
                 "remaining_sec": 0,
                 "target_minutes": ft["target_minutes"],
@@ -492,6 +497,7 @@ class RescueTimeStateRepository:
                 **base_payload,
             }
         return {
+            **jitai.public_state(ft),
             "is_active": True,
             "remaining_sec": rem,
             "target_minutes": ft["target_minutes"],
@@ -711,7 +717,10 @@ def _schedule_live_ai_suggestion(
         return {k: v for k, v in existing.items() if k != "mono_ts"}
 
     coach = OpenAIStudyCoach()
-    quota_ok = repo.can_use_server_openai(user_id)
+    # Nudges refresh every 90s and would use up the day's calls within an hour, which silently stops
+    # the website classifier that Hyper Focus relies on: they may only spend the first half.
+    quota = repo.get_ai_quota_status(user_id)
+    quota_ok = quota["remaining"] > quota["daily_limit"] // 2
     elapsed = now_mono - float(existing.get("mono_ts", 0.0))
     context_changed = existing.get("context_key") != ctx_key
     needs_upgrade = existing.get("provider") == "rule_fallback" and coach.is_configured and quota_ok and elapsed >= 4.0
@@ -1324,7 +1333,9 @@ def ingest_live_heartbeat(hb: LiveHeartbeatRequest, request: Request) -> dict[st
                 or "youtube.com/shorts" in url_lower
                 or "#shorts" in title_lower
             )
-            if prod_level == -2 or domain_matched or app_matched or os_game_cat or shorts_matched:
+            # A user's own rule wins; otherwise "Entertainment" is blocked even when the AI rates it only -1.
+            is_entertainment = category == "Entertainment" and cls_info.get("source") != "user_override"
+            if prod_level == -2 or is_entertainment or domain_matched or app_matched or os_game_cat or shorts_matched:
                 should_block = True
             elif block_lvl >= 2 and (prod_level <= -1 or is_comm):
                 should_block = True
@@ -1360,6 +1371,10 @@ def ingest_live_heartbeat(hb: LiveHeartbeatRequest, request: Request) -> dict[st
                 int(repo.focustime_by_user[uid].get("blocked_attempts", 0)) + 1
             )
             ft_state["blocked_attempts"] = repo.focustime_by_user[uid]["blocked_attempts"]
+            jitai.record_block(repo.focustime_by_user[uid], blocked_target, now_utc)
+            ft_state.update(jitai.public_state(repo.focustime_by_user[uid]))
+        elif prod_level >= 1:
+            jitai.record_productive(repo.focustime_by_user.get(uid), now_utc)
 
         repo.last_heartbeat_meta[uid] = {
             "seen_at": now_utc,
@@ -1948,8 +1963,12 @@ def start_focustime(req: FocusTimeStartRequest, request: Request) -> dict[str, A
         if d.strip()
     ]
     with repo.lock_for_user(uid):
-        prev_attempts = int(repo.focustime_by_user.get(uid, {}).get("blocked_attempts", 0))
+        prev = repo.focustime_by_user.get(uid, {})
+        prev_attempts = int(prev.get("blocked_attempts", 0))
         repo.focustime_by_user[uid] = {
+            "intervention_mode": req.intervention_mode,
+            # The outcome log outlives one session so hard and JITAI sessions can be compared.
+            "interventions": list(prev.get("interventions") or []),
             "is_active": True,
             "target_minutes": req.target_minutes,
             "block_level": req.block_level,
@@ -2162,6 +2181,33 @@ def remove_focustime_blocklist_delete(
     return _remove_focustime_blocklist_item(uid, target_app_or_domain)
 
 
+@app.post("/api/v1/focustime/exception")
+def grant_focustime_exception(req: FocusTimeExceptionRequest, request: Request) -> dict[str, Any]:
+    """JITAI soft block: grant a short exception pass for one domain, with a stated reason."""
+    uid = resolve_effective_user_id(req.user_id, _auth_for(request))
+    repo.ensure_user_loaded(uid, persistence_store)
+    now_utc = datetime.now(timezone.utc)
+    with repo.lock_for_user(uid):
+        state = repo.get_focustime_state(uid, now_utc)  # expires a finished session first
+        ft = repo.focustime_by_user.get(uid)
+        if ft is None or not state["is_active"]:
+            raise HTTPException(status_code=409, detail="Khiên Hyper Focus hiện không bật.")
+        key = repo._normalize_target_key(req.domain)
+        try:
+            expires = jitai.grant_pass(ft, key, sanitize_text(req.reason), now_utc)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        repo.snoozed_targets.setdefault(uid, {})[key] = expires
+        state = repo.get_focustime_state(uid, now_utc)
+    _flush_user_best_effort(uid)
+    return {
+        "status": "granted",
+        "user_id": uid,
+        "expires_at": expires.isoformat(),
+        "focustime": state,
+    }
+
+
 @app.post("/api/v1/focustime/snooze")
 def snooze_focustime_target(req: FocusTimeSnoozeRequest, request: Request) -> dict[str, Any]:
     uid = resolve_effective_user_id(req.user_id, _auth_for(request))
@@ -2172,6 +2218,11 @@ def snooze_focustime_target(req: FocusTimeSnoozeRequest, request: Request) -> di
         raise HTTPException(status_code=400, detail="target must not be empty")
     expires_at = now_utc + timedelta(seconds=req.duration_sec)
     with repo.lock_for_user(uid):
+        if repo.get_focustime_state(uid, now_utc)["is_active"]:
+            ft = repo.focustime_by_user[uid]
+            if ft.get("intervention_mode") == "jitai":
+                raise HTTPException(status_code=409, detail="Phiên JITAI cần thẻ ngoại lệ kèm lý do.")
+            jitai.record_pass(ft, key, now_utc)
         repo.snoozed_targets.setdefault(uid, {})[key] = expires_at
         state = repo.get_focustime_state(uid, now_utc=now_utc)
     return {
@@ -2213,6 +2264,7 @@ def stop_focustime(req: FocusTimeStopRequest, request: Request) -> dict[str, Any
     repo.ensure_user_loaded(uid, persistence_store)
     with repo.lock_for_user(uid):
         if uid in repo.focustime_by_user:
+            jitai.record_stop(repo.focustime_by_user[uid], datetime.now(timezone.utc))
             repo.focustime_by_user[uid]["is_active"] = False
         state = repo.get_focustime_state(uid)
     _flush_user_best_effort(uid)
@@ -2490,7 +2542,7 @@ def create_ai_study_insights(
     if custom_supplied:
         effective_key = custom_key
     elif quota_ok:
-        effective_key = os.getenv("OPENAI_API_KEY", "").strip()
+        effective_key = resolve_default_ai_key()
     else:
         effective_key = ""
 
