@@ -238,9 +238,10 @@ def infer_windows_browser_context_from_title(
         )
     ) or low.endswith(" - google"):
         return cleaned, "google.com"
-    if any(m in low for m in ("- bing", "- tìm trên bing", "- microsoft bing", "- search")) and (
-        "bing" in raw_title.lower() or "edge" in raw_title.lower()
-    ):
+    if (
+        any(m in low for m in ("- bing", "- tìm trên bing", "- microsoft bing", "- search -"))
+        or low.endswith("- search")
+    ) and ("bing" in raw_title.lower() or "edge" in raw_title.lower()):
         return cleaned, "bing.com"
     if any(m in low for m in ("at duckduckgo", "- duckduckgo")):
         return cleaned, "duckduckgo.com"
@@ -319,6 +320,8 @@ class WindowsHyperFocusRules:
     LEVEL1_DOMAINS: tuple[str, ...] = (
         "facebook.com",
         "fb.com",
+        "fb.watch",
+        "fb.gg",
         "m.facebook.com",
         "web.facebook.com",
         "tiktok.com",

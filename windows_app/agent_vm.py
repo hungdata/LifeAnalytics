@@ -727,6 +727,8 @@ class WindowsAgentViewModel:
             for d in (
                 "facebook.com",
                 "fb.com",
+                "fb.watch",
+                "fb.gg",
                 "tiktok.com",
                 "instagram.com",
                 "threads.net",
