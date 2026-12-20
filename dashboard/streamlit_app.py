@@ -183,6 +183,72 @@ def vi_provider(raw: Any) -> str:
     return "Gợi ý từ Trợ lý AI" if s.startswith("openai") else "Ghi chú nhịp làm việc"
 
 
+AI_QUOTA_BUCKET_SPECS: tuple[tuple[str, str, int], ...] = (
+    ("live_nudge", "Gợi ý live", 40),
+    ("heartbeat_classify", "Phân loại heartbeat", 100),
+    ("insights", "Insights tổng quan", 100),
+    ("youtube_classify", "Phân loại YouTube", 100),
+)
+
+
+def _safe_quota_int(value: Any, fallback: int) -> int:
+    if value is None:
+        return fallback
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return fallback
+
+
+def _quota_bucket_counts(
+    q_info: dict[str, Any] | None,
+    bucket: str,
+    default_limit: int = 100,
+    legacy_default_limit: int = 40,
+) -> tuple[int, int] | None:
+    if not isinstance(q_info, dict) or not q_info:
+        return None
+    buckets = q_info.get("buckets")
+    if isinstance(buckets, dict):
+        entry = buckets.get(bucket)
+        if isinstance(entry, dict):
+            return (
+                _safe_quota_int(entry.get("remaining"), 0),
+                _safe_quota_int(entry.get("daily_limit"), default_limit),
+            )
+    return (
+        _safe_quota_int(q_info.get("remaining"), 0),
+        _safe_quota_int(q_info.get("daily_limit"), legacy_default_limit),
+    )
+
+
+def get_ai_quota_sidebar_rows(q_info: dict[str, Any] | None) -> list[tuple[str, int, int]]:
+    if not isinstance(q_info, dict) or not q_info:
+        return []
+    buckets = q_info.get("buckets")
+    if not isinstance(buckets, dict):
+        return []
+    rows: list[tuple[str, int, int]] = []
+    for key, label, default_limit in AI_QUOTA_BUCKET_SPECS:
+        entry = buckets.get(key)
+        if isinstance(entry, dict):
+            rows.append(
+                (
+                    label,
+                    _safe_quota_int(entry.get("remaining"), 0),
+                    _safe_quota_int(entry.get("daily_limit"), default_limit),
+                )
+            )
+    return rows
+
+
+def render_insights_quota_caption(slot: Any, q_info: dict[str, Any] | None) -> None:
+    counts = _quota_bucket_counts(q_info, "insights", default_limit=100, legacy_default_limit=40)
+    if counts is not None:
+        rem, lim = counts
+        slot.caption(f"Còn **{rem}/{lim}** lượt phân tích hôm nay.")
+
+
 def render_html(markup: str) -> None:
     """Render raw HTML/CSS in Streamlit without CommonMark 4-space code-block or blank-line splits."""
     compact = "\n".join(line.lstrip() for line in markup.splitlines() if line.strip())
@@ -2463,9 +2529,9 @@ def render_analytics_and_coach_tab(
         with ai_cta_col:
             run_ai_btn = st.button("Tạo nhận xét cá nhân hóa từ AI", type="primary", use_container_width=True)
         with ai_quota_col:
+            ai_quota_slot = st.empty()
             q_info = (live_status or {}).get("ai_quota") or st.session_state.get("last_ai_quota")
-            if isinstance(q_info, dict) and q_info:
-                st.caption(f"Hạn mức AI hôm nay: còn **{q_info.get('remaining', 0)}/{q_info.get('daily_limit', 40)}** lượt.")
+            render_insights_quota_caption(ai_quota_slot, q_info)
         if run_ai_btn:
             with st.spinner("Đang tổng hợp nhận xét cá nhân hóa..."):
                 headers_ai: dict[str, str] = {}
@@ -2492,10 +2558,11 @@ def render_analytics_and_coach_tab(
                     if r_ai.ok:
                         body_ai = r_ai.json()
                         api_ins = body_ai.get("insight")
-                        if body_ai.get("ai_quota"):
+                        if isinstance(body_ai.get("ai_quota"), dict) and body_ai["ai_quota"]:
                             st.session_state["last_ai_quota"] = body_ai["ai_quota"]
+                            render_insights_quota_caption(ai_quota_slot, body_ai["ai_quota"])
                         if body_ai.get("quota_exceeded"):
-                            st.info("Đã hết lượt AI dùng chung hôm nay — đang hiển thị phân tích thống kê.")
+                            st.info("Đã hết lượt Insights AI dùng chung hôm nay — đang hiển thị phân tích thống kê.")
                 except requests.RequestException:
                     api_ins = None
 
@@ -3005,8 +3072,30 @@ def main() -> None:
         if disp_email:
             st.caption(disp_email)
         q_info = st.session_state.get("last_ai_quota") or active_auth.get("ai_quota")
-        if isinstance(q_info, dict) and q_info:
-            st.caption(f"Lượt AI hôm nay: còn {q_info.get('remaining', 0)}/{q_info.get('daily_limit', 40)}")
+        quota_rows = get_ai_quota_sidebar_rows(q_info)
+        if quota_rows:
+            rows_html = "".join(
+                (
+                    '<div style="display:flex;justify-content:space-between;align-items:baseline;'
+                    'font-size:12px;line-height:1.55;color:var(--dw-muted);">'
+                    f"<span>{html.escape(label)}</span>"
+                    '<span style="font-variant-numeric:tabular-nums;color:var(--dw-ink);'
+                    f'font-weight:600;">{rem}/{lim}</span>'
+                    "</div>"
+                )
+                for label, rem, lim in quota_rows
+            )
+            render_html(
+                '<div style="margin:4px 0 8px;padding:8px 10px;border:1px solid var(--dw-line);'
+                'border-radius:8px;background:var(--dw-surface);">'
+                '<div style="font-size:11px;font-weight:600;color:var(--dw-muted);margin-bottom:4px;">'
+                "Lượt AI còn lại hôm nay</div>"
+                f"{rows_html}</div>"
+            )
+        else:
+            legacy_counts = _quota_bucket_counts(q_info, "live_nudge", default_limit=40, legacy_default_limit=40)
+            if legacy_counts is not None:
+                st.caption(f"Lượt AI hôm nay: còn {legacy_counts[0]}/{legacy_counts[1]}")
         if st.button("Đăng xuất", use_container_width=True):
             for k in (
                 "auth_session",

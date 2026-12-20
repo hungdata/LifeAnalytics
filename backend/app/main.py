@@ -5,7 +5,8 @@ Provides:
 - Multi-user authentication: trusted BFF `X-API-Key`, scoped per-user session tokens
   (`Bearer la_sess_...`), and revocable per-user Device Tokens (`Bearer la_dev_...`)
 - Strict per-user isolation across Neon Postgres (`la_users`, `la_device_tokens`, `la_user_state`,
-  `la_events`) with bounded RAM cache and per-user daily OpenAI quota (`OPENAI_DAILY_LIMIT_PER_USER`)
+  `la_events`) with bounded RAM cache and 4 independent per-user daily OpenAI quota buckets
+  (`live_nudge`, `heartbeat_classify`, `insights`, `youtube_classify`)
 - `POST /api/v1/live/heartbeat`: Real-time Continuous Interval Merger (zero 300s lag)
 - `GET  /api/v1/live/status`: Live Now banner, Productivity Pulse (0–100), 5-level breakdown,
   Daily Review metrics, Top Apps/Sites, FocusTime state & OpenAI quota
@@ -131,12 +132,40 @@ logger = logging.getLogger("lifeanalytics.backend")
 persistence_store = build_store_from_env()
 
 
-def _openai_daily_limit() -> int:
-    raw = os.getenv("OPENAI_DAILY_LIMIT_PER_USER", "40").strip()
+AI_QUOTA_BUCKETS: tuple[str, ...] = (
+    "live_nudge",
+    "heartbeat_classify",
+    "insights",
+    "youtube_classify",
+)
+
+# Maps bucket -> (primary_env_var, default_limit, legacy_fallback_env_var)
+_AI_QUOTA_ENV_CONFIG: dict[str, tuple[str, int, str | None]] = {
+    "live_nudge": ("OPENAI_DAILY_LIMIT_LIVE_NUDGE", 40, "OPENAI_DAILY_LIMIT_PER_USER"),
+    "heartbeat_classify": ("OPENAI_DAILY_LIMIT_HEARTBEAT_CLASSIFY", 100, None),
+    "insights": ("OPENAI_DAILY_LIMIT_INSIGHTS", 100, None),
+    "youtube_classify": ("OPENAI_DAILY_LIMIT_YOUTUBE_CLASSIFY", 100, None),
+}
+
+
+def _validate_quota_feature(feature: str) -> str:
+    if feature not in _AI_QUOTA_ENV_CONFIG:
+        raise ValueError(f"Unknown AI quota feature: {feature!r}")
+    return feature
+
+
+def _openai_daily_limit(feature: str = "live_nudge") -> int:
+    feat = _validate_quota_feature(feature)
+    env_name, default_limit, legacy_env = _AI_QUOTA_ENV_CONFIG[feat]
+    raw = os.getenv(env_name, "").strip()
+    if not raw and legacy_env:
+        raw = os.getenv(legacy_env, "").strip()
+    if not raw:
+        return default_limit
     try:
         return max(0, int(raw))
     except ValueError:
-        return 40
+        return default_limit
 
 
 class RescueTimeStateRepository:
@@ -215,6 +244,13 @@ class RescueTimeStateRepository:
         device_token_cache.clear()
 
     def export_user_state_dict(self, user_id: str) -> dict[str, Any]:
+        raw_quota = self.ai_quota_by_user.get(user_id)
+        if isinstance(raw_quota, dict) and raw_quota:
+            quota_copy = dict(raw_quota)
+            if isinstance(raw_quota.get("buckets"), dict):
+                quota_copy["buckets"] = dict(raw_quota["buckets"])
+        else:
+            quota_copy = {}
         return {
             "open_session": self.open_sessions.get(user_id),
             "focustime": self.focustime_by_user.get(user_id),
@@ -228,7 +264,7 @@ class RescueTimeStateRepository:
             "rule_overrides": dict(self.rule_overrides.get(user_id, {})),
             "goals": [g for g in self.goals if g.get("user_id") == user_id],
             "feedback": [f for f in self.feedback if f.get("user_id") == user_id],
-            "ai_quota": dict(self.ai_quota_by_user.get(user_id, {})),
+            "ai_quota": quota_copy,
         }
 
     def apply_user_state_dict(self, user_id: str, data: dict[str, Any]) -> None:
@@ -253,8 +289,12 @@ class RescueTimeStateRepository:
             self.unblocked_defaults[user_id] = list(data["unblocked_defaults"])
         if data.get("rule_overrides"):
             self.rule_overrides[user_id] = dict(data["rule_overrides"])
-        if data.get("ai_quota"):
-            self.ai_quota_by_user[user_id] = dict(data["ai_quota"])
+        raw_quota = data.get("ai_quota")
+        if isinstance(raw_quota, dict) and raw_quota:
+            quota_copy = dict(raw_quota)
+            if isinstance(raw_quota.get("buckets"), dict):
+                quota_copy["buckets"] = dict(raw_quota["buckets"])
+            self.ai_quota_by_user[user_id] = quota_copy
         self.goals = [g for g in self.goals if g.get("user_id") != user_id] + list(data.get("goals") or [])
         self.feedback = [f for f in self.feedback if f.get("user_id") != user_id] + list(data.get("feedback") or [])
 
@@ -322,32 +362,78 @@ class RescueTimeStateRepository:
             self.comm_shifts[user_id] = 0
             self.shifts_date[user_id] = today_str
 
-    def get_ai_quota_status(self, user_id: str) -> dict[str, Any]:
-        limit = _openai_daily_limit()
-        today_str = datetime.now(DEFAULT_TZ).date().isoformat()
+    def _read_quota_buckets(self, user_id: str, today_str: str) -> dict[str, int]:
         rec = self.ai_quota_by_user.get(user_id)
-        used = int(rec.get("used", 0)) if rec and rec.get("date") == today_str else 0
-        return {
-            "daily_limit": limit,
-            "used_today": used,
-            "remaining": max(0, limit - used),
-            "date": today_str,
-        }
+        buckets = {name: 0 for name in AI_QUOTA_BUCKETS}
+        if not isinstance(rec, dict) or rec.get("date") != today_str:
+            return buckets
+        raw_buckets = rec.get("buckets")
+        if isinstance(raw_buckets, dict):
+            for name in AI_QUOTA_BUCKETS:
+                try:
+                    buckets[name] = max(0, int(raw_buckets.get(name, 0) or 0))
+                except (TypeError, ValueError):
+                    buckets[name] = 0
+        elif "used" in rec:
+            # Legacy migration: single {"date": today, "used": N} maps to live_nudge.
+            try:
+                buckets["live_nudge"] = max(0, int(rec.get("used", 0) or 0))
+            except (TypeError, ValueError):
+                buckets["live_nudge"] = 0
+        return buckets
 
-    def can_use_server_openai(self, user_id: str, *, custom_key_supplied: bool = False) -> bool:
-        if custom_key_supplied:
-            return True
-        return self.get_ai_quota_status(user_id)["remaining"] > 0
-
-    def record_server_openai_call(self, user_id: str, *, custom_key_supplied: bool = False) -> dict[str, Any]:
+    def get_ai_quota_status(self, user_id: str, feature: str = "live_nudge") -> dict[str, Any]:
+        feat = _validate_quota_feature(feature)
         today_str = datetime.now(DEFAULT_TZ).date().isoformat()
         with self.lock_for_user(user_id):
-            rec = self.ai_quota_by_user.get(user_id)
-            used = int(rec.get("used", 0)) if rec and rec.get("date") == today_str else 0
-            if not custom_key_supplied:
-                used += 1
-            self.ai_quota_by_user[user_id] = {"date": today_str, "used": used}
-        return self.get_ai_quota_status(user_id)
+            used_by_bucket = self._read_quota_buckets(user_id, today_str)
+        buckets_status: dict[str, dict[str, int]] = {}
+        for name in AI_QUOTA_BUCKETS:
+            lim = _openai_daily_limit(name)
+            used = used_by_bucket[name]
+            buckets_status[name] = {
+                "daily_limit": lim,
+                "used_today": used,
+                "remaining": max(0, lim - used),
+            }
+        active = buckets_status[feat]
+        return {
+            "feature": feat,
+            "daily_limit": active["daily_limit"],
+            "used_today": active["used_today"],
+            "remaining": active["remaining"],
+            "date": today_str,
+            "buckets": buckets_status,
+        }
+
+    def can_use_server_openai(
+        self,
+        user_id: str,
+        feature: str = "live_nudge",
+        *,
+        custom_key_supplied: bool = False,
+    ) -> bool:
+        feat = _validate_quota_feature(feature)
+        if custom_key_supplied:
+            return True
+        return self.get_ai_quota_status(user_id, feature=feat)["remaining"] > 0
+
+    def record_server_openai_call(
+        self,
+        user_id: str,
+        feature: str = "live_nudge",
+        *,
+        custom_key_supplied: bool = False,
+    ) -> dict[str, Any]:
+        feat = _validate_quota_feature(feature)
+        if custom_key_supplied:
+            return self.get_ai_quota_status(user_id, feature=feat)
+        today_str = datetime.now(DEFAULT_TZ).date().isoformat()
+        with self.lock_for_user(user_id):
+            buckets = self._read_quota_buckets(user_id, today_str)
+            buckets[feat] = buckets.get(feat, 0) + 1
+            self.ai_quota_by_user[user_id] = {"date": today_str, "buckets": buckets}
+        return self.get_ai_quota_status(user_id, feature=feat)
 
     def finalize_open_session(self, user_id: str) -> dict[str, Any] | None:
         sess = self.open_sessions.pop(user_id, None)
@@ -712,7 +798,7 @@ def _schedule_live_ai_suggestion(
         return {k: v for k, v in existing.items() if k != "mono_ts"}
 
     coach = OpenAIStudyCoach()
-    quota_ok = repo.can_use_server_openai(user_id)
+    quota_ok = repo.can_use_server_openai(user_id, feature="live_nudge")
     elapsed = now_mono - float(existing.get("mono_ts", 0.0))
     context_changed = existing.get("context_key") != ctx_key
     needs_upgrade = existing.get("provider") == "rule_fallback" and coach.is_configured and quota_ok and elapsed >= 4.0
@@ -752,7 +838,7 @@ def _schedule_live_ai_suggestion(
                             focustime=ft_copy,
                         )
                         if worker_coach.last_used_remote_call:
-                            repo.record_server_openai_call(user_id)
+                            repo.record_server_openai_call(user_id, feature="live_nudge")
                         repo.live_ai_suggestions[user_id] = {
                             **fresh,
                             "context_key": ctx_key,
@@ -797,7 +883,8 @@ def health_check() -> dict[str, Any]:
         "status": "ok",
         "edition": "rescuetime-ai-v7-multiuser",
         "openai_server_key_configured": OpenAIStudyCoach().is_configured,
-        "openai_daily_limit_per_user": _openai_daily_limit(),
+        "openai_daily_limit_per_user": _openai_daily_limit("live_nudge"),
+        "openai_daily_limits": {name: _openai_daily_limit(name) for name in AI_QUOTA_BUCKETS},
         "persistence": "postgres" if persistence_store is not None else "memory",
         "persistence_direct_migrations": bool(persistence_store and persistence_store.has_separate_unpooled),
         "api_key_required": is_cloud_auth_enforced(),
@@ -852,7 +939,7 @@ def exchange_user_session(req: AuthSessionExchangeRequest, request: Request) -> 
         **profile,
         "session_token": token,
         "expires_at": expires_at,
-        "ai_quota": repo.get_ai_quota_status(user_id),
+        "ai_quota": repo.get_ai_quota_status(user_id, feature="live_nudge"),
     }
 
 
@@ -873,7 +960,7 @@ def get_current_user(request: Request, user_id: str = Query(default="local_user"
         "email": (profile or {}).get("email") or auth.email,
         "display_name": (profile or {}).get("display_name") or auth.display_name or uid,
         "avatar_url": (profile or {}).get("avatar_url", ""),
-        "ai_quota": repo.get_ai_quota_status(uid),
+        "ai_quota": repo.get_ai_quota_status(uid, feature="live_nudge"),
     }
 
 
@@ -1267,11 +1354,11 @@ def ingest_live_heartbeat(hb: LiveHeartbeatRequest, request: Request) -> dict[st
             domain=clean_domain,
             app_category=clean_app_cat,
             custom_overrides=user_overrides,
-            allow_remote=repo.can_use_server_openai(uid),
+            allow_remote=repo.can_use_server_openai(uid, feature="heartbeat_classify"),
             url=clean_url,
         )
         if coach.last_used_remote_call:
-            repo.record_server_openai_call(uid)
+            repo.record_server_openai_call(uid, feature="heartbeat_classify")
 
         prod_level = int(cls_info["productivity_level"])
         category = str(cls_info["category"])
@@ -1767,7 +1854,7 @@ def _build_live_status_payload(user_id: str, goal_hours: float, schedule_ai: boo
         "today": today_payload,
         "focustime": ft_now,
         "live_ai_suggestion": live_nudge,
-        "ai_quota": repo.get_ai_quota_status(user_id),
+        "ai_quota": repo.get_ai_quota_status(user_id, feature="live_nudge"),
         "permissions": {
             "os_platform": status_os,
             "ax_trusted": perms.get("ax_trusted"),
@@ -1805,7 +1892,7 @@ def refresh_live_ai_suggestion(
     snapshot = _build_live_status_payload(user_id=uid, goal_hours=req.goal_hours, schedule_ai=False)
     custom_key = (x_openai_api_key or "").strip() or None
     custom_supplied = bool(custom_key)
-    quota_ok = repo.can_use_server_openai(uid, custom_key_supplied=custom_supplied)
+    quota_ok = repo.can_use_server_openai(uid, feature="live_nudge", custom_key_supplied=custom_supplied)
 
     if custom_supplied:
         coach = OpenAIStudyCoach(api_key=custom_key)
@@ -1821,7 +1908,7 @@ def refresh_live_ai_suggestion(
         force_refresh=True,
     )
     if coach.last_used_remote_call:
-        repo.record_server_openai_call(uid, custom_key_supplied=custom_supplied)
+        repo.record_server_openai_call(uid, feature="live_nudge", custom_key_supplied=custom_supplied)
         _flush_user_best_effort(uid)
 
     cur = snapshot["current_activity"]
@@ -1839,7 +1926,7 @@ def refresh_live_ai_suggestion(
     return {
         "status": "refreshed",
         "quota_exceeded": bool(not quota_ok and not custom_supplied),
-        "ai_quota": repo.get_ai_quota_status(uid),
+        "ai_quota": repo.get_ai_quota_status(uid, feature="live_nudge"),
         "live_ai_suggestion": fresh,
     }
 
@@ -2019,7 +2106,7 @@ def classify_youtube_link_endpoint(
 
     custom_key = (x_openai_api_key or "").strip() or None
     custom_supplied = bool(custom_key)
-    quota_ok = repo.can_use_server_openai(uid, custom_key_supplied=custom_supplied)
+    quota_ok = repo.can_use_server_openai(uid, feature="youtube_classify", custom_key_supplied=custom_supplied)
 
     if custom_supplied:
         coach = OpenAIStudyCoach(api_key=custom_key)
@@ -2037,14 +2124,14 @@ def classify_youtube_link_endpoint(
         prefer_ai=req.prefer_ai,
     )
     if coach.last_used_remote_call:
-        repo.record_server_openai_call(uid, custom_key_supplied=custom_supplied)
+        repo.record_server_openai_call(uid, feature="youtube_classify", custom_key_supplied=custom_supplied)
         _flush_user_best_effort(uid)
 
     return {
         "user_id": uid,
         **verdict,
         "quota_exceeded": bool(not quota_ok and not custom_supplied),
-        "ai_quota": repo.get_ai_quota_status(uid),
+        "ai_quota": repo.get_ai_quota_status(uid, feature="youtube_classify"),
     }
 
 
@@ -2504,7 +2591,7 @@ def create_ai_study_insights(
     )
     custom_key = (x_openai_api_key or "").strip()
     custom_supplied = bool(custom_key)
-    quota_ok = repo.can_use_server_openai(uid, custom_key_supplied=custom_supplied)
+    quota_ok = repo.can_use_server_openai(uid, feature="insights", custom_key_supplied=custom_supplied)
 
     if custom_supplied:
         effective_key = custom_key
@@ -2527,14 +2614,14 @@ def create_ai_study_insights(
     )
     used_remote = bool(insight.pop("used_remote_call", False))
     if used_remote:
-        repo.record_server_openai_call(uid, custom_key_supplied=custom_supplied)
+        repo.record_server_openai_call(uid, feature="insights", custom_key_supplied=custom_supplied)
         _flush_user_best_effort(uid)
 
     return {
         "focus_score": score.to_dict(),
         "insight": insight,
         "quota_exceeded": bool(not quota_ok and not custom_supplied),
-        "ai_quota": repo.get_ai_quota_status(uid),
+        "ai_quota": repo.get_ai_quota_status(uid, feature="insights"),
     }
 
 

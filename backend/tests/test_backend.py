@@ -569,6 +569,10 @@ def test_openai_daily_quota_per_user_and_custom_key_bypass(monkeypatch) -> None:
     repo.reset()
     monkeypatch.setenv("LIFE_API_KEY", "bff-admin-secret")
     monkeypatch.setenv("OPENAI_API_KEY", "sk-shared-server-test")
+    monkeypatch.delenv("OPENAI_DAILY_LIMIT_LIVE_NUDGE", raising=False)
+    monkeypatch.delenv("OPENAI_DAILY_LIMIT_HEARTBEAT_CLASSIFY", raising=False)
+    monkeypatch.delenv("OPENAI_DAILY_LIMIT_INSIGHTS", raising=False)
+    monkeypatch.delenv("OPENAI_DAILY_LIMIT_YOUTUBE_CLASSIFY", raising=False)
     monkeypatch.setenv("OPENAI_DAILY_LIMIT_PER_USER", "1")
     admin_hdr = {"X-API-Key": "bff-admin-secret"}
 
@@ -613,21 +617,29 @@ def test_openai_daily_quota_per_user_and_custom_key_bypass(monkeypatch) -> None:
 
     monkeypatch.setattr(req_mod, "post", fake_post)
 
-    # 1st call for Alice uses shared key -> consumes 1/1 quota
+    # 1st call for Alice uses shared key -> consumes 1/1 live_nudge quota only
     r1 = client.post("/api/v1/ai/refresh-live-suggestion", headers=alice_hdr, json={"goal_hours": 4.0})
     assert r1.status_code == 200
     assert r1.json()["quota_exceeded"] is False
-    assert r1.json()["ai_quota"]["remaining"] == 0
+    q1 = r1.json()["ai_quota"]
+    assert q1["feature"] == "live_nudge"
+    assert q1["daily_limit"] == 1
+    assert q1["used_today"] == 1
+    assert q1["remaining"] == 0
+    assert q1["buckets"]["live_nudge"] == {"daily_limit": 1, "used_today": 1, "remaining": 0}
+    assert q1["buckets"]["heartbeat_classify"] == {"daily_limit": 100, "used_today": 0, "remaining": 100}
+    assert q1["buckets"]["insights"] == {"daily_limit": 100, "used_today": 0, "remaining": 100}
+    assert q1["buckets"]["youtube_classify"] == {"daily_limit": 100, "used_today": 0, "remaining": 100}
     assert len(calls) == 1
 
-    # 2nd call for Alice without own key -> quota exceeded, falls back without calling OpenAI
+    # 2nd call for Alice without own key -> live_nudge quota exceeded, falls back without calling OpenAI
     r2 = client.post("/api/v1/ai/refresh-live-suggestion", headers=alice_hdr, json={"goal_hours": 4.0})
     assert r2.status_code == 200
     assert r2.json()["quota_exceeded"] is True
     assert r2.json()["live_ai_suggestion"]["provider"] == "rule_fallback"
     assert len(calls) == 1
 
-    # Alice bringing her own X-OpenAI-Api-Key bypasses shared quota
+    # Alice bringing her own X-OpenAI-Api-Key bypasses shared quota and deducts zero buckets
     r3 = client.post(
         "/api/v1/ai/refresh-live-suggestion",
         headers={**alice_hdr, "X-OpenAI-Api-Key": "sk-alice-own-key"},
@@ -635,12 +647,17 @@ def test_openai_daily_quota_per_user_and_custom_key_bypass(monkeypatch) -> None:
     )
     assert r3.status_code == 200
     assert r3.json()["quota_exceeded"] is False
+    assert r3.json()["ai_quota"]["buckets"]["live_nudge"]["used_today"] == 1
+    assert r3.json()["ai_quota"]["buckets"]["heartbeat_classify"]["used_today"] == 0
+    assert r3.json()["ai_quota"]["buckets"]["insights"]["used_today"] == 0
+    assert r3.json()["ai_quota"]["buckets"]["youtube_classify"]["used_today"] == 0
     assert calls[-1] == "Bearer sk-alice-own-key"
 
-    # Bob still has his own independent 1/1 quota
+    # Bob still has his own independent 1/1 live_nudge quota
     rb = client.post("/api/v1/ai/refresh-live-suggestion", headers=bob_hdr, json={"goal_hours": 4.0})
     assert rb.status_code == 200
     assert rb.json()["quota_exceeded"] is False
+    assert rb.json()["ai_quota"]["feature"] == "live_nudge"
     assert rb.json()["ai_quota"]["remaining"] == 0
 
 
@@ -1131,3 +1148,359 @@ def test_focustime_youtube_per_link_study_allowed_and_gaming_blocked() -> None:
     assert cls_game.status_code == 200
     assert cls_game.json()["should_block_in_focustime"] is True
     assert cls_game.json()["verdict"] == "block_distraction"
+
+
+def test_ai_quota_default_limits_and_endpoint_features(monkeypatch) -> None:
+    repo.reset()
+    monkeypatch.setenv("LIFE_API_KEY", "bff-admin-secret")
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    for var in (
+        "OPENAI_DAILY_LIMIT_PER_USER",
+        "OPENAI_DAILY_LIMIT_LIVE_NUDGE",
+        "OPENAI_DAILY_LIMIT_HEARTBEAT_CLASSIFY",
+        "OPENAI_DAILY_LIMIT_INSIGHTS",
+        "OPENAI_DAILY_LIMIT_YOUTUBE_CLASSIFY",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    health = client.get("/health").json()
+    assert health["openai_daily_limit_per_user"] == 40
+    assert health["openai_daily_limits"] == {
+        "live_nudge": 40,
+        "heartbeat_classify": 100,
+        "insights": 100,
+        "youtube_classify": 100,
+    }
+
+    sess = client.post(
+        "/api/v1/auth/session",
+        headers={"X-API-Key": "bff-admin-secret"},
+        json={"provider": "google", "subject": "defaults_user", "email": "defaults@example.com"},
+    ).json()
+    hdr = {"Authorization": f"Bearer {sess['session_token']}"}
+    expected_buckets = {
+        "live_nudge": {"daily_limit": 40, "used_today": 0, "remaining": 40},
+        "heartbeat_classify": {"daily_limit": 100, "used_today": 0, "remaining": 100},
+        "insights": {"daily_limit": 100, "used_today": 0, "remaining": 100},
+        "youtube_classify": {"daily_limit": 100, "used_today": 0, "remaining": 100},
+    }
+    assert sess["ai_quota"]["feature"] == "live_nudge"
+    assert sess["ai_quota"]["daily_limit"] == 40
+    assert sess["ai_quota"]["buckets"] == expected_buckets
+
+    me_q = client.get("/api/v1/auth/me", headers=hdr).json()["ai_quota"]
+    assert me_q["feature"] == "live_nudge"
+    assert me_q["buckets"] == expected_buckets
+
+    live_q = client.get("/api/v1/live/status", headers=hdr).json()["ai_quota"]
+    assert live_q["feature"] == "live_nudge"
+    assert live_q["buckets"] == expected_buckets
+
+    ins_q = client.post(
+        "/api/v1/ai/insights",
+        headers=hdr,
+        json={"study_hours": 2.0, "study_goal_hours": 4.0, "avg_session_min": 30.0},
+    ).json()["ai_quota"]
+    assert ins_q["feature"] == "insights"
+    assert ins_q["daily_limit"] == 100
+    assert ins_q["remaining"] == 100
+
+    yt_q = client.post(
+        "/api/v1/ai/classify-youtube",
+        headers=hdr,
+        json={"url": "https://www.youtube.com/watch?v=DEFAULT1234", "window_title": "Bài giảng toán"},
+    ).json()["ai_quota"]
+    assert yt_q["feature"] == "youtube_classify"
+    assert yt_q["daily_limit"] == 100
+    assert yt_q["remaining"] == 100
+
+    # Explicit OPENAI_DAILY_LIMIT_LIVE_NUDGE overrides legacy OPENAI_DAILY_LIMIT_PER_USER
+    monkeypatch.setenv("OPENAI_DAILY_LIMIT_PER_USER", "5")
+    monkeypatch.setenv("OPENAI_DAILY_LIMIT_LIVE_NUDGE", "12")
+    monkeypatch.setenv("OPENAI_DAILY_LIMIT_HEARTBEAT_CLASSIFY", "55")
+    monkeypatch.setenv("OPENAI_DAILY_LIMIT_INSIGHTS", "66")
+    monkeypatch.setenv("OPENAI_DAILY_LIMIT_YOUTUBE_CLASSIFY", "77")
+    status = repo.get_ai_quota_status(sess["user_id"], feature="live_nudge")
+    assert status["buckets"]["live_nudge"]["daily_limit"] == 12
+    assert status["buckets"]["heartbeat_classify"]["daily_limit"] == 55
+    assert status["buckets"]["insights"]["daily_limit"] == 66
+    assert status["buckets"]["youtube_classify"]["daily_limit"] == 77
+
+
+def test_ai_quota_bucket_isolation_across_endpoints(monkeypatch) -> None:
+    import json as json_mod
+    import requests as req_mod
+    from ml_engine.openai_service import OpenAIStudyCoach
+
+    repo.reset()
+    OpenAIStudyCoach._shared_cache.clear()
+    monkeypatch.setenv("LIFE_API_KEY", "bff-admin-secret")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-shared-server-test")
+    monkeypatch.setenv("OPENAI_DAILY_LIMIT_LIVE_NUDGE", "1")
+    monkeypatch.setenv("OPENAI_DAILY_LIMIT_HEARTBEAT_CLASSIFY", "1")
+    monkeypatch.setenv("OPENAI_DAILY_LIMIT_INSIGHTS", "2")
+    monkeypatch.setenv("OPENAI_DAILY_LIMIT_YOUTUBE_CLASSIFY", "2")
+
+    sess = client.post(
+        "/api/v1/auth/session",
+        headers={"X-API-Key": "bff-admin-secret"},
+        json={"provider": "google", "subject": "iso_user", "email": "iso@example.com"},
+    ).json()
+    uid = sess["user_id"]
+    hdr = {"Authorization": f"Bearer {sess['session_token']}"}
+    remote_calls: list[str] = []
+
+    class FakeResp:
+        def __init__(self, content: str) -> None:
+            self._content = content
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict:
+            return {"choices": [{"message": {"content": self._content}}]}
+
+    def fake_post(url, headers=None, json=None, timeout=None):  # noqa: A002
+        auth_val = (headers or {}).get("Authorization", "")
+        sys_msg = ((json or {}).get("messages") or [{}])[0].get("content", "")
+        user_msg = ((json or {}).get("messages") or [{}, {}])[-1].get("content", "")
+        remote_calls.append(auth_val)
+        if "AI Coach thời gian thực" in sys_msg:
+            return FakeResp(
+                json_mod.dumps(
+                    {"headline": "Đang học", "suggestion": "Giữ nhịp 25p.", "recommended_action": "keep_going"}
+                )
+            )
+        if "Cố vấn Hiệu suất Cá nhân" in sys_msg:
+            return FakeResp("1. Duy trì nhịp tập trung tốt. Correlation != Causation.")
+        if "kiểm duyệt đường link YouTube" in user_msg:
+            return FakeResp(
+                json_mod.dumps(
+                    {
+                        "category": "Education",
+                        "productivity_level": 2,
+                        "confidence": 0.93,
+                        "reason": "Video bài giảng học thuật.",
+                    }
+                )
+            )
+        return FakeResp(
+            json_mod.dumps(
+                {
+                    "category": "Productivity",
+                    "productivity_level": 1,
+                    "confidence": 0.85,
+                    "reason": "Phân loại kiểm thử.",
+                }
+            )
+        )
+
+    monkeypatch.setattr(req_mod, "post", fake_post)
+
+    # 1. Exhaust live_nudge (1/1)
+    r_nudge = client.post("/api/v1/ai/refresh-live-suggestion", headers=hdr, json={"goal_hours": 4.0}).json()
+    assert r_nudge["quota_exceeded"] is False
+    assert r_nudge["ai_quota"]["remaining"] == 0
+    assert len(remote_calls) == 1
+
+    # 2. Exhaust heartbeat_classify (1/1) with idle_seconds>=120 so live_nudge bg thread does not fire
+    t0 = datetime(2026, 12, 20, 3, 0, 0, tzinfo=timezone.utc)
+    hb1 = client.post(
+        "/api/v1/live/heartbeat",
+        headers=hdr,
+        json={
+            "source": "macos_native_app",
+            "app_name": "MysteryToolX",
+            "domain": "mystery-portal-one.example",
+            "window_title": "Project ZYX Overview",
+            "idle_seconds": 180.0,
+            "timestamp": t0.isoformat(),
+        },
+    )
+    assert hb1.status_code == 200
+    assert len(remote_calls) == 2
+    assert repo.get_ai_quota_status(uid, feature="heartbeat_classify")["remaining"] == 0
+
+    # 2nd uncached heartbeat must NOT call OpenAI remotely
+    hb2 = client.post(
+        "/api/v1/live/heartbeat",
+        headers=hdr,
+        json={
+            "source": "macos_native_app",
+            "app_name": "MysteryToolY",
+            "domain": "mystery-portal-two.example",
+            "window_title": "Project ABC Notes",
+            "idle_seconds": 180.0,
+            "timestamp": (t0 + timedelta(seconds=5)).isoformat(),
+        },
+    )
+    assert hb2.status_code == 200
+    assert len(remote_calls) == 2
+
+    # 3. Exhausting live_nudge & heartbeat_classify must NOT block insights
+    ins_payload = {
+        "study_hours": 3.2,
+        "study_goal_hours": 4.0,
+        "avg_session_min": 42.0,
+        "social_media_hours": 0.4,
+        "tab_switches": 12,
+        "productivity_pulse": 82.0,
+        "sessions": [{"app": "VS Code", "minutes": 90}],
+    }
+    ins1 = client.post("/api/v1/ai/insights", headers=hdr, json=ins_payload).json()
+    assert ins1["quota_exceeded"] is False
+    assert ins1["insight"]["provider"] == "openai"
+    assert ins1["ai_quota"]["feature"] == "insights"
+    assert ins1["ai_quota"]["used_today"] == 1
+    assert ins1["ai_quota"]["remaining"] == 1
+    assert len(remote_calls) == 3
+
+    # SHA-256 cache hit on identical insights payload must NOT deduct quota
+    ins_cached = client.post("/api/v1/ai/insights", headers=hdr, json=ins_payload).json()
+    assert ins_cached["ai_quota"]["used_today"] == 1
+    assert len(remote_calls) == 3
+
+    # 4. Exhausting live_nudge & heartbeat_classify must NOT block youtube_classify
+    yt_payload = {
+        "url": "https://www.youtube.com/watch?v=QUOTAISO123",
+        "window_title": "Session 04 Overview",
+        "prefer_ai": True,
+    }
+    yt1 = client.post("/api/v1/ai/classify-youtube", headers=hdr, json=yt_payload).json()
+    assert yt1["quota_exceeded"] is False
+    assert yt1["ai_quota"]["feature"] == "youtube_classify"
+    assert yt1["ai_quota"]["used_today"] == 1
+    assert yt1["ai_quota"]["remaining"] == 1
+    assert len(remote_calls) == 4
+
+    # Cache hit on same video must NOT deduct youtube_classify
+    yt_cached = client.post("/api/v1/ai/classify-youtube", headers=hdr, json=yt_payload).json()
+    assert yt_cached["ai_quota"]["used_today"] == 1
+    assert len(remote_calls) == 4
+
+    # Custom user key on /ai/insights and /ai/classify-youtube must NOT deduct any bucket
+    ins_custom = client.post(
+        "/api/v1/ai/insights",
+        headers={**hdr, "X-OpenAI-Api-Key": "sk-custom-insights"},
+        json={**ins_payload, "study_hours": 3.8},
+    ).json()
+    assert ins_custom["quota_exceeded"] is False
+    assert ins_custom["ai_quota"]["buckets"]["insights"]["used_today"] == 1
+    assert remote_calls[-1] == "Bearer sk-custom-insights"
+
+    yt_custom = client.post(
+        "/api/v1/ai/classify-youtube",
+        headers={**hdr, "X-OpenAI-Api-Key": "sk-custom-yt"},
+        json={"url": "https://www.youtube.com/watch?v=CUSTOMKEY99", "window_title": "Session 09", "prefer_ai": True},
+    ).json()
+    assert yt_custom["quota_exceeded"] is False
+    assert yt_custom["ai_quota"]["buckets"]["youtube_classify"]["used_today"] == 1
+    assert remote_calls[-1] == "Bearer sk-custom-yt"
+
+    # Stored shape uses {"date": ..., "buckets": {...}}
+    stored = repo.ai_quota_by_user[uid]
+    assert set(stored.keys()) == {"date", "buckets"}
+    assert stored["buckets"] == {
+        "live_nudge": 1,
+        "heartbeat_classify": 1,
+        "insights": 1,
+        "youtube_classify": 1,
+    }
+
+
+def test_ai_quota_legacy_migration_custom_key_and_rollover(monkeypatch) -> None:
+    import backend.app.main as main_mod
+
+    repo.reset()
+    for var in (
+        "OPENAI_DAILY_LIMIT_PER_USER",
+        "OPENAI_DAILY_LIMIT_LIVE_NUDGE",
+        "OPENAI_DAILY_LIMIT_HEARTBEAT_CLASSIFY",
+        "OPENAI_DAILY_LIMIT_INSIGHTS",
+        "OPENAI_DAILY_LIMIT_YOUTUBE_CLASSIFY",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    tz = main_mod.DEFAULT_TZ
+    uid = "legacy_rollover_user"
+    today_dt = datetime(2026, 12, 20, 23, 50, 0, tzinfo=tz)
+    next_day_dt = datetime(2026, 12, 21, 0, 5, 0, tzinfo=tz)
+
+    class FakeDateTime(datetime):
+        current = today_dt
+
+        @classmethod
+        def now(cls, tz=None):  # noqa: A002
+            if tz is None:
+                return cls.current
+            return cls.current.astimezone(tz)
+
+    monkeypatch.setattr(main_mod, "datetime", FakeDateTime)
+
+    # Legacy {"date": today, "used": 7} migrates cleanly to live_nudge without crashing
+    repo.apply_user_state_dict(uid, {"ai_quota": {"date": "2026-12-20", "used": 7}})
+    status = repo.get_ai_quota_status(uid, feature="live_nudge")
+    assert status["used_today"] == 7
+    assert status["remaining"] == 33
+    assert status["buckets"]["heartbeat_classify"] == {"daily_limit": 100, "used_today": 0, "remaining": 100}
+    assert status["buckets"]["insights"] == {"daily_limit": 100, "used_today": 0, "remaining": 100}
+    assert status["buckets"]["youtube_classify"] == {"daily_limit": 100, "used_today": 0, "remaining": 100}
+
+    # custom_key_supplied=True never deducts any bucket and always returns True
+    assert repo.can_use_server_openai(uid, feature="live_nudge", custom_key_supplied=True) is True
+    after_custom = repo.record_server_openai_call(uid, feature="insights", custom_key_supplied=True)
+    assert after_custom["buckets"]["live_nudge"]["used_today"] == 7
+    assert after_custom["buckets"]["insights"]["used_today"] == 0
+    # Legacy record was not silently clobbered by custom-key call
+    assert repo.ai_quota_by_user[uid] == {"date": "2026-12-20", "used": 7}
+
+    # Recording a real server call in insights normalizes storage while preserving legacy live_nudge count
+    after_ins = repo.record_server_openai_call(uid, feature="insights")
+    assert after_ins["buckets"]["live_nudge"]["used_today"] == 7
+    assert after_ins["buckets"]["insights"]["used_today"] == 1
+    assert repo.ai_quota_by_user[uid] == {
+        "date": "2026-12-20",
+        "buckets": {
+            "live_nudge": 7,
+            "heartbeat_classify": 0,
+            "insights": 1,
+            "youtube_classify": 0,
+        },
+    }
+
+    # Max out all 4 buckets and verify Asia/Ho_Chi_Minh date rollover resets all 4
+    repo.ai_quota_by_user[uid] = {
+        "date": "2026-12-20",
+        "buckets": {
+            "live_nudge": 40,
+            "heartbeat_classify": 100,
+            "insights": 100,
+            "youtube_classify": 100,
+        },
+    }
+    assert repo.can_use_server_openai(uid, feature="live_nudge") is False
+    assert repo.can_use_server_openai(uid, feature="live_nudge", custom_key_supplied=True) is True
+    assert repo.can_use_server_openai(uid, feature="heartbeat_classify") is False
+    assert repo.can_use_server_openai(uid, feature="insights") is False
+    assert repo.can_use_server_openai(uid, feature="youtube_classify") is False
+
+    FakeDateTime.current = next_day_dt
+    rolled = repo.get_ai_quota_status(uid, feature="live_nudge")
+    assert rolled["date"] == "2026-12-21"
+    assert rolled["buckets"] == {
+        "live_nudge": {"daily_limit": 40, "used_today": 0, "remaining": 40},
+        "heartbeat_classify": {"daily_limit": 100, "used_today": 0, "remaining": 100},
+        "insights": {"daily_limit": 100, "used_today": 0, "remaining": 100},
+        "youtube_classify": {"daily_limit": 100, "used_today": 0, "remaining": 100},
+    }
+    after_rollover_call = repo.record_server_openai_call(uid, feature="youtube_classify")
+    assert after_rollover_call["buckets"]["youtube_classify"]["used_today"] == 1
+    assert repo.ai_quota_by_user[uid] == {
+        "date": "2026-12-21",
+        "buckets": {
+            "live_nudge": 0,
+            "heartbeat_classify": 0,
+            "insights": 0,
+            "youtube_classify": 1,
+        },
+    }

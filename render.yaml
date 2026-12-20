@@ -21,8 +21,18 @@ services:
         value: Asia/Ho_Chi_Minh
       - key: OPENAI_MODEL
         value: gpt-4o-mini
+      # Hạn mức gọi OpenAI mỗi ngày/người dùng (4 nhóm độc lập, reset theo Asia/Ho_Chi_Minh)
+      # Giữ OPENAI_DAILY_LIMIT_PER_USER để tương thích ngược (fallback cho live_nudge)
       - key: OPENAI_DAILY_LIMIT_PER_USER
         value: "40"
+      - key: OPENAI_DAILY_LIMIT_LIVE_NUDGE
+        value: "40"
+      - key: OPENAI_DAILY_LIMIT_HEARTBEAT_CLASSIFY
+        value: "100"
+      - key: OPENAI_DAILY_LIMIT_INSIGHTS
+        value: "100"
+      - key: OPENAI_DAILY_LIMIT_YOUTUBE_CLASSIFY
+        value: "100"
       # Mã bí mật bảo vệ /api/* — Render tự sinh ngẫu nhiên, copy sang Streamlit/app/extension
       - key: LIFE_API_KEY
         generateValue: true
