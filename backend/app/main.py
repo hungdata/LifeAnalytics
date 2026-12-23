@@ -76,6 +76,13 @@ from backend.app.schemas import (
     UserGoalRequest,
     YouTubeClassifyRequest,
 )
+from ml_engine.analytics.behavioral_analytics import (
+    aggregate_hourly_buckets_for_date,
+    build_multiday_trend,
+    compute_adaptive_goal_pace,
+    compute_real_avg_session_min,
+    extract_context_transitions,
+)
 from ml_engine.insights.insight_generator import generate_non_causal_insights
 from ml_engine.openai_service import (
     DEFAULT_BLOCKED_APPS,
@@ -1629,34 +1636,37 @@ def _build_live_status_payload(user_id: str, goal_hours: float, schedule_ai: boo
             repo.finalize_open_session(user_id)
             open_sess = None
 
+        user_all_events: list[dict[str, Any]] = []
         today_events: list[dict[str, Any]] = []
         for ev in list(repo.events_by_key.values()):
             if ev["user_id"] != user_id:
                 continue
+            ev_copy = dict(ev)
+            user_all_events.append(ev_copy)
             try:
                 ev_dt = datetime.fromisoformat(ev["start_time"].replace("Z", "+00:00")).astimezone(DEFAULT_TZ)
                 if ev_dt.date() == today_local:
-                    today_events.append(dict(ev))
+                    today_events.append(ev_copy)
             except ValueError:
                 continue
 
         if open_sess is not None:
-            today_events.append(
-                {
-                    "idempotency_key": open_sess["idempotency_key"],
-                    "user_id": user_id,
-                    "source": open_sess["source"],
-                    "app_name": open_sess["app_name"],
-                    "domain": open_sess["domain"],
-                    "title": open_sess["title"],
-                    "category": open_sess["category"],
-                    "productivity_level": open_sess["productivity_level"],
-                    "start_time": open_sess["start_dt"].isoformat(),
-                    "end_time": open_sess["end_dt"].isoformat(),
-                    "duration_sec": round(float(open_sess["duration_sec"]), 2),
-                    "tab_switches": 0,
-                }
-            )
+            open_ev = {
+                "idempotency_key": open_sess["idempotency_key"],
+                "user_id": user_id,
+                "source": open_sess["source"],
+                "app_name": open_sess["app_name"],
+                "domain": open_sess["domain"],
+                "title": open_sess["title"],
+                "category": open_sess["category"],
+                "productivity_level": open_sess["productivity_level"],
+                "start_time": open_sess["start_dt"].isoformat(),
+                "end_time": open_sess["end_dt"].isoformat(),
+                "duration_sec": round(float(open_sess["duration_sec"]), 2),
+                "tab_switches": 0,
+            }
+            user_all_events.append(open_ev)
+            today_events.append(open_ev)
 
         pulse_info = calculate_productivity_pulse(today_events)
         switches = repo.context_switches.get(user_id, 0) + sum(int(e.get("tab_switches", 0)) for e in today_events)
@@ -1670,21 +1680,23 @@ def _build_live_status_payload(user_id: str, goal_hours: float, schedule_ai: boo
 
         focus_work_hours = pulse_info["focus_work_sec"] / 3600.0
         distracting_hours = pulse_info["distracting_sec"] / 3600.0
-        avg_sess_min = (pulse_info["focus_work_sec"] / 60.0 / len(prod_events)) if prod_events else 0.0
+        avg_info = compute_real_avg_session_min(today_events)
+        avg_sess_min = avg_info["avg_session_min"]
 
-        if focus_work_hours >= goal_hours:
-            goal_pace_message = "Goal met!"
-        else:
-            day_fraction = max(0.05, min(1.0, (now_local.hour - 7) / 14.0))
-            if focus_work_hours >= goal_hours * day_fraction * 0.85:
-                goal_pace_message = "On pace"
-            else:
-                goal_pace_message = "Tight pace"
+        tz_name = getattr(DEFAULT_TZ, "key", "Asia/Ho_Chi_Minh") or "Asia/Ho_Chi_Minh"
+        pace_info = compute_adaptive_goal_pace(
+            now_local=now_local,
+            focus_work_hours=focus_work_hours,
+            goal_hours=goal_hours,
+            historical_events=user_all_events,
+            tz_name=tz_name,
+        )
+        goal_pace_message = pace_info["goal_pace_message"]
 
         fscore = calculate_focus_score(
             study_hours=focus_work_hours,
             study_goal_hours=goal_hours,
-            avg_session_min=max(avg_sess_min, min(focus_work_hours * 60.0, 45.0)),
+            avg_session_min=avg_sess_min,
             social_media_hours=distracting_hours,
             tab_switches=switches,
             completed_goals=1 if focus_work_hours >= goal_hours else 0,
@@ -1692,10 +1704,6 @@ def _build_live_status_payload(user_id: str, goal_hours: float, schedule_ai: boo
         )
 
         grouped: dict[tuple[str, str, str, int], float] = {}
-        hourly_map: dict[int, dict[str, float]] = {
-            h: {"focus_min": 0.0, "neutral_min": 0.0, "distracting_min": 0.0} for h in range(24)
-        }
-
         for ev in today_events:
             dur = float(ev.get("duration_sec", 0.0))
             if dur <= 0:
@@ -1706,17 +1714,6 @@ def _build_live_status_payload(user_id: str, goal_hours: float, schedule_ai: boo
             lvl = int(ev.get("productivity_level", 0))
             key = (label, app_n, cat_n, lvl)
             grouped[key] = grouped.get(key, 0.0) + dur
-
-            try:
-                hr = datetime.fromisoformat(ev["start_time"].replace("Z", "+00:00")).astimezone(DEFAULT_TZ).hour
-                if lvl > 0:
-                    hourly_map[hr]["focus_min"] += dur / 60.0
-                elif lvl < 0:
-                    hourly_map[hr]["distracting_min"] += dur / 60.0
-                else:
-                    hourly_map[hr]["neutral_min"] += dur / 60.0
-            except ValueError:
-                pass
 
         total_sec = max(pulse_info["total_active_sec"], 1.0)
         top_activities = [
@@ -1732,15 +1729,12 @@ def _build_live_status_payload(user_id: str, goal_hours: float, schedule_ai: boo
             for k, sec in sorted(grouped.items(), key=lambda item: item[1], reverse=True)[:15]
         ]
 
-        hourly_buckets = [
-            {
-                "hour": h,
-                "focus_min": round(vals["focus_min"], 2),
-                "neutral_min": round(vals["neutral_min"], 2),
-                "distracting_min": round(vals["distracting_min"], 2),
-            }
-            for h, vals in sorted(hourly_map.items())
-        ]
+        hourly_buckets = aggregate_hourly_buckets_for_date(
+            user_all_events,
+            target_date=today_local,
+            tz_name=tz_name,
+        )
+        ctx_flow = extract_context_transitions(today_events, tz_name=tz_name)
 
         perms = dict(repo.permissions_by_user.get(user_id, {}))
         hb_meta = repo.last_heartbeat_meta.get(user_id)
@@ -1809,6 +1803,9 @@ def _build_live_status_payload(user_id: str, goal_hours: float, schedule_ai: boo
             "focus_score": fscore.total_score,
             "focus_band": fscore.band_label,
             "goal_pace_message": goal_pace_message,
+            "goal_pace_detail": pace_info["goal_pace_detail"],
+            "avg_session_min": avg_sess_min,
+            "longest_session_min": avg_info["longest_session_min"],
             "total_active_sec": pulse_info["total_active_sec"],
             "focus_work_sec": pulse_info["focus_work_sec"],
             "neutral_sec": pulse_info["neutral_sec"],
@@ -1825,6 +1822,8 @@ def _build_live_status_payload(user_id: str, goal_hours: float, schedule_ai: boo
             },
             "top_activities": top_activities,
             "hourly_buckets": hourly_buckets,
+            "context_transitions": ctx_flow["transitions"],
+            "timeline_segments": ctx_flow["timeline_segments"],
             "context_switches": switches,
         }
         ft_now = repo.get_focustime_state(user_id, now_utc)
@@ -2551,7 +2550,7 @@ def get_daily_analytics(
     pulse = calculate_productivity_pulse(user_events)
     tab_switches = sum(int(e.get("tab_switches", 0)) for e in user_events)
     study_hours = pulse["focus_work_sec"] / 3600.0
-    avg_sess_min = (pulse["focus_work_sec"] / 60.0 / len(user_events)) if user_events else 0.0
+    avg_sess_min = compute_real_avg_session_min(user_events)["avg_session_min"]
 
     score = calculate_focus_score(
         study_hours=study_hours,
@@ -2567,9 +2566,94 @@ def get_daily_analytics(
         "total_active_sec": pulse["total_active_sec"],
         "productivity_pulse": pulse["pulse_score"],
         "study_hours": round(study_hours, 2),
+        "avg_session_min": avg_sess_min,
         "tab_switches": tab_switches,
         "focus_score": score.total_score,
         "focus_band": score.band_label,
+    }
+
+
+@app.get("/api/v1/analytics/trends")
+def get_multiday_analytics_trends(
+    request: Request,
+    user_id: str = Query(default="local_user"),
+    days: int = Query(default=14, ge=1, le=90),
+    goal_hours: float = Query(default=4.0, gt=0.0, le=16.0),
+) -> dict[str, Any]:
+    """Return multi-day trend series, chronotype profile, adaptive Goal Pace & context-switch flow."""
+    uid = resolve_effective_user_id(user_id, _auth_for(request))
+    repo.ensure_user_loaded(uid, persistence_store)
+
+    now_utc = datetime.now(timezone.utc)
+    now_local = now_utc.astimezone(DEFAULT_TZ)
+    tz_name = getattr(DEFAULT_TZ, "key", "Asia/Ho_Chi_Minh") or "Asia/Ho_Chi_Minh"
+    start_utc = (
+        datetime.combine(now_local.date(), datetime.min.time(), tzinfo=DEFAULT_TZ) - timedelta(days=days)
+    ).astimezone(timezone.utc)
+
+    by_key: dict[str, dict[str, Any]] = {}
+    if persistence_store is not None:
+        try:
+            db_events = persistence_store.fetch_user_events(
+                uid,
+                start_iso=start_utc.isoformat(),
+                end_iso=(now_utc + timedelta(days=1)).isoformat(),
+                limit=20000,
+            )
+            for ev in db_events:
+                k = str(ev.get("idempotency_key") or f"{ev.get('start_time')}|{ev.get('title')}")
+                by_key[k] = ev
+        except Exception:  # noqa: BLE001
+            pass
+
+    for k, ev in list(repo.events_by_key.items()):
+        if ev.get("user_id") == uid:
+            by_key[k] = dict(ev)
+
+    with repo.lock_for_user(uid):
+        open_sess = repo.open_sessions.get(uid)
+        if open_sess is not None:
+            by_key[open_sess["idempotency_key"]] = {
+                "idempotency_key": open_sess["idempotency_key"],
+                "user_id": uid,
+                "source": open_sess["source"],
+                "app_name": open_sess["app_name"],
+                "domain": open_sess["domain"],
+                "title": open_sess["title"],
+                "category": open_sess["category"],
+                "productivity_level": open_sess["productivity_level"],
+                "start_time": open_sess["start_dt"].isoformat(),
+                "end_time": open_sess["end_dt"].isoformat(),
+                "duration_sec": round(float(open_sess["duration_sec"]), 2),
+                "tab_switches": 0,
+            }
+
+    all_events = list(by_key.values())
+    trend = build_multiday_trend(
+        all_events,
+        end_date=now_local.date(),
+        days=days,
+        goal_hours=goal_hours,
+        tz_name=tz_name,
+    )
+    today_focus_hours = trend["daily_series"][-1]["focus_hours"] if trend["daily_series"] else 0.0
+    pace_info = compute_adaptive_goal_pace(
+        now_local=now_local,
+        focus_work_hours=today_focus_hours,
+        goal_hours=goal_hours,
+        historical_events=all_events,
+        tz_name=tz_name,
+    )
+    ctx_flow = extract_context_transitions(all_events, tz_name=tz_name)
+    return {
+        "user_id": uid,
+        **trend,
+        "goal_pace_message": pace_info["goal_pace_message"],
+        "goal_pace_detail": pace_info["goal_pace_detail"],
+        "chronotype_profile": pace_info["chronotype_profile"],
+        "context_transitions": ctx_flow["transitions"],
+        "leak_count": ctx_flow["leak_count"],
+        "recovery_count": ctx_flow["recovery_count"],
     }
 
 

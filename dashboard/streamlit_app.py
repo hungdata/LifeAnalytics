@@ -40,6 +40,11 @@ from data_pipeline.collector.web_sources_client import (  # noqa: E402
     parse_calendar_ics,
     parse_study_csv,
 )
+from ml_engine.analytics.behavioral_analytics import (  # noqa: E402
+    build_multiday_trend,
+    compute_real_avg_session_min,
+    extract_context_transitions,
+)
 from ml_engine.analytics.web_stats import (  # noqa: E402
     build_7x24_study_heatmap,
     summarize_web_behavior,
@@ -1588,6 +1593,26 @@ def fetch_live_status(
     return None
 
 
+def fetch_analytics_trends(
+    backend_url: str,
+    goal_hours: float,
+    user_id: str = "local_user",
+    days: int = 14,
+    timeout: float = 4.0,
+) -> dict[str, Any] | None:
+    try:
+        resp = _http.get(
+            f"{backend_url}/api/v1/analytics/trends",
+            params={"user_id": user_id, "goal_hours": goal_hours, "days": days},
+            timeout=timeout,
+        )
+        if resp.ok:
+            return resp.json()
+    except requests.RequestException:
+        pass
+    return None
+
+
 def trigger_focustime(
     backend_url: str,
     start: bool,
@@ -2093,12 +2118,13 @@ def render_today_tab(
         goal_sec = max(1.0, daily_goal_hours * 3600.0)
         focus_sec = float(today["focus_work_sec"])
         prog_pct = min(100.0, (focus_sec / goal_sec) * 100.0)
+        total_act_sec = float(today.get("total_active_sec") or 0.0)
         raw_pace = str(today.get("goal_pace_message", "On pace"))
-        pace_msg = html.escape(vi_pace(raw_pace))
+        pace_detail = today.get("goal_pace_detail") or {}
+        pace_msg = "Chưa có dữ liệu" if total_act_sec <= 0 else html.escape(vi_pace(raw_pace))
         blocks_html = build_16_blocks_html(focus_sec, daily_goal_hours)
         block_min = int(round((daily_goal_hours * 60.0) / 16.0))
 
-        total_act_sec = float(today.get("total_active_sec") or 0.0)
         pulse_num = float(today["productivity_pulse"])
         pulse_val = f"{pulse_num:.0f} / 100"
         pulse_band = html.escape(vi_pulse_band(today["pulse_band"]))
@@ -2118,11 +2144,21 @@ def render_today_tab(
         )
         focus_dur = fmt_duration(focus_sec)
         dist_shifts = f"{today.get('distraction_shifts_per_hour', 0.0):.1f}/h"
-        sess_done = f"{today.get('focus_sessions_completed', 0)} phiên hoàn tất"
+        avg_sess_val = float(today.get("avg_session_min") or 0.0)
+        sess_done = (
+            f"{today.get('focus_sessions_completed', 0)} phiên · TB {avg_sess_val:.0f}p"
+            if avg_sess_val > 0
+            else f"{today.get('focus_sessions_completed', 0)} phiên hoàn tất"
+        )
         comm_shifts = f"{today.get('comm_shifts_per_hour', 0.0):.1f}/h"
         ctx_switches = f"{today['context_switches']} lần chuyển cửa sổ"
         dist_dur = fmt_duration(today["distracting_sec"])
-        f_score = f"Điểm tập trung {today['focus_score']:.1f}"
+        f_score = "Điểm tập trung --" if total_act_sec <= 0 else f"Điểm tập trung {today['focus_score']:.1f}"
+        if total_act_sec > 0 and pace_detail.get("mode") in {"chronotype", "blended"}:
+            chrono_lbl = html.escape(str(pace_detail.get("chronotype_label") or ""))
+            pace_sub = f"{pace_msg} ({chrono_lbl})" if chrono_lbl else pace_msg
+        else:
+            pace_sub = pace_msg
 
         detected_os = detect_desktop_os_platform(cur, perms)
         default_desktop_app = "Màn hình chính Windows" if detected_os == "windows" else "Màn hình chính macOS"
@@ -2195,7 +2231,7 @@ def render_today_tab(
                 <div class="dw-ledger-cell">
                   <div class="dw-ledger-label">Giờ tập trung sâu</div>
                   <div class="dw-ledger-value">{focus_dur}</div>
-                  <div class="{pace_note_cls}">{pace_msg}</div>
+                  <div class="{pace_note_cls}">{pace_sub}</div>
                 </div>
                 <div class="dw-ledger-cell">
                   <div class="dw-ledger-label">Rời mạch mỗi giờ</div>
@@ -2380,6 +2416,7 @@ def render_analytics_and_coach_tab(
 
     live_status = fetch_live_status(backend_url, daily_goal_hours, user_id=active_user_id)
     live_top = live_status["today"]["top_activities"] if live_status else []
+    live_timeline = (live_status["today"].get("timeline_segments") or []) if live_status else []
 
     with st.expander("Đồng bộ thêm lịch học & hoạt động GitHub (.ics, .csv, GitHub)", expanded=False):
         col_gh, col_up = st.columns(2)
@@ -2413,18 +2450,33 @@ def render_analytics_and_coach_tab(
                     st.warning("Tệp `.csv` cần có cột `title`, `start_ts` và `duration_min`.")
 
     combined_sessions: list[dict[str, Any]] = list(st.session_state["web_events"])
-    for item in live_top:
-        combined_sessions.append(
-            {
-                "app_name": item["app_name"],
-                "title": item["name"],
-                "category": item["category"],
-                "productivity_level": item["productivity_level"],
-                "duration_sec": item["duration_sec"],
-                "start_ts": datetime.now(timezone.utc).isoformat(),
-                "tab_switches": 0,
-            }
-        )
+    if live_timeline:
+        for seg in live_timeline:
+            combined_sessions.append(
+                {
+                    "app_name": seg.get("app_name", "Web"),
+                    "title": seg.get("label", "Hoạt động"),
+                    "category": seg.get("category", "Other"),
+                    "productivity_level": int(seg.get("productivity_level", 0)),
+                    "duration_sec": float(seg.get("duration_sec", 0.0)),
+                    "start_ts": seg.get("start_iso", datetime.now(timezone.utc).isoformat()),
+                    "end_ts": seg.get("end_iso", datetime.now(timezone.utc).isoformat()),
+                    "tab_switches": 0,
+                }
+            )
+    else:
+        for item in live_top:
+            combined_sessions.append(
+                {
+                    "app_name": item["app_name"],
+                    "title": item["name"],
+                    "category": item["category"],
+                    "productivity_level": item["productivity_level"],
+                    "duration_sec": item["duration_sec"],
+                    "start_ts": datetime.now(timezone.utc).isoformat(),
+                    "tab_switches": 0,
+                }
+            )
 
     if combined_sessions:
         heatmap_sessions: list[dict[str, Any]] = list(st.session_state["web_events"])
@@ -2452,13 +2504,9 @@ def render_analytics_and_coach_tab(
 
         pulse_res = calculate_productivity_pulse(combined_sessions)
         summary = summarize_web_behavior(heatmap_sessions, tz_name=DEFAULT_TIMEZONE)
-        prod_durs = [
-            float(s.get("duration_sec") or 0.0)
-            for s in combined_sessions
-            if int(s.get("productivity_level") or (2 if s.get("category") in {"Coding", "Education"} else 0)) > 0
-            and float(s.get("duration_sec") or 0.0) > 0
-        ]
-        real_avg_sess_min = round((sum(prod_durs) / len(prod_durs)) / 60.0, 1) if prod_durs else 0.0
+        real_avg_sess_min = compute_real_avg_session_min(combined_sessions)["avg_session_min"]
+        if not st.session_state["web_events"] and live_status and live_status["today"].get("avg_session_min") is not None:
+            real_avg_sess_min = float(live_status["today"]["avg_session_min"])
         score_res = calculate_focus_score(
             study_hours=pulse_res["focus_work_sec"] / 3600.0,
             study_goal_hours=daily_goal_hours,
@@ -2509,6 +2557,177 @@ def render_analytics_and_coach_tab(
             yaxis=dict(autorange="reversed"),
         )
         st.plotly_chart(fig_heat, use_container_width=True)
+
+        # Stage 5 Behavioral Visual Analytics: Context-Switch Sankey & Multi-Day Trends
+        ctx_flow = extract_context_transitions(combined_sessions, tz_name=DEFAULT_TIMEZONE)
+        transitions = (
+            (live_status["today"].get("context_transitions") or [])
+            if (live_status and not st.session_state["web_events"] and live_status["today"].get("context_transitions"))
+            else ctx_flow["transitions"]
+        )
+        st.markdown(
+            '<h3 class="dw-section-heading">Luồng chuyển dịch ngữ cảnh (Context-Switch Flow)</h3>',
+            unsafe_allow_html=True,
+        )
+        if transitions:
+            nodes_list: list[str] = []
+            node_idx: dict[str, int] = {}
+            for tr in transitions[:15]:
+                src_node = f"Từ: {tr['source']}"
+                tgt_node = f"Sang: {tr['target']}"
+                for nm in (src_node, tgt_node):
+                    if nm not in node_idx:
+                        node_idx[nm] = len(nodes_list)
+                        nodes_list.append(nm)
+            link_colors = []
+            for tr in transitions[:15]:
+                ttype = tr.get("transition_type", "other")
+                if ttype == "distraction_leak":
+                    link_colors.append("rgba(217, 45, 75, 0.45)")
+                elif ttype == "recovery":
+                    link_colors.append("rgba(19, 138, 99, 0.40)")
+                elif ttype == "productive_shift":
+                    link_colors.append("rgba(29, 99, 237, 0.40)")
+                else:
+                    link_colors.append("rgba(148, 163, 184, 0.35)")
+            fig_sankey = go.Figure(
+                go.Sankey(
+                    node=dict(
+                        pad=14,
+                        thickness=16,
+                        line=dict(color="#E1EAF3", width=0.8),
+                        label=nodes_list,
+                        color=["#1D63ED" if n.startswith("Từ:") else "#334155" for n in nodes_list],
+                    ),
+                    link=dict(
+                        source=[node_idx[f"Từ: {tr['source']}"] for tr in transitions[:15]],
+                        target=[node_idx[f"Sang: {tr['target']}"] for tr in transitions[:15]],
+                        value=[max(1, int(tr.get("count", 1))) for tr in transitions[:15]],
+                        color=link_colors,
+                    ),
+                )
+            )
+            style_daylight_figure(
+                fig_sankey,
+                height=310,
+                title_text="Dòng chuyển đổi từ tác vụ nguồn sang đích (đỏ: trượt sang xao nhãng)",
+                margin_right=24,
+            )
+            st.plotly_chart(fig_sankey, use_container_width=True)
+
+            tr_df = pd.DataFrame(
+                [
+                    {
+                        "Tác vụ trước": tr["source"],
+                        "Chuyển sang": tr["target"],
+                        "Loại chuyển dịch": (
+                            "Trượt sang xao nhãng"
+                            if tr.get("transition_type") == "distraction_leak"
+                            else (
+                                "Quay lại tập trung"
+                                if tr.get("transition_type") == "recovery"
+                                else (
+                                    "Chuyển việc hiệu quả"
+                                    if tr.get("transition_type") == "productive_shift"
+                                    else "Khác"
+                                )
+                            )
+                        ),
+                        "Số lần": int(tr.get("count", 0)),
+                        "Thời lượng đích": fmt_duration(float(tr.get("target_duration_sec", 0.0))),
+                    }
+                    for tr in transitions[:10]
+                ]
+            )
+            st.dataframe(tr_df, use_container_width=True, hide_index=True)
+        else:
+            st.caption("Chưa đủ chuỗi chuyển tiếp giữa các ứng dụng/tab để vẽ biểu đồ luồng.")
+
+        trend_data = fetch_analytics_trends(
+            backend_url,
+            daily_goal_hours,
+            user_id=active_user_id,
+            days=14,
+        ) or build_multiday_trend(
+            combined_sessions,
+            days=14,
+            goal_hours=daily_goal_hours,
+            tz_name=DEFAULT_TIMEZONE,
+        )
+        trend_summary = trend_data.get("summary") or {}
+        daily_series = trend_data.get("daily_series") or []
+        pace_detail_t = trend_data.get("goal_pace_detail") or {}
+
+        st.markdown(
+            '<h3 class="dw-section-heading">Xu hướng 14 ngày &amp; Nhịp độ Cá nhân (Chronotype)</h3>',
+            unsafe_allow_html=True,
+        )
+        tc1, tc2, tc3, tc4 = st.columns(4)
+        tc1.metric(
+            "TB Tập trung 7 ngày",
+            f"{float(trend_summary.get('mean_focus_hours_7d', 0.0)):.1f}h/ngày",
+            f"{float(trend_summary.get('focus_hours_delta_7d', 0.0)):+.1f}h so với 7 ngày trước",
+        )
+        tc2.metric(
+            "Focus Score TB 7 ngày",
+            f"{float(trend_summary.get('mean_focus_score_7d', 0.0)):.1f} / 100",
+        )
+        tc3.metric(
+            "Số ngày đạt mục tiêu",
+            f"{int(trend_summary.get('goal_met_days', 0))} / {int(trend_summary.get('active_days', 0))} ngày",
+        )
+        tc4.metric(
+            "Nhịp sinh học (Chronotype)",
+            str(pace_detail_t.get("chronotype_label") or "Chưa đủ lịch sử"),
+            (
+                f"Đạt {float(pace_detail_t.get('actual_hours', 0.0)):.1f}h / kỳ vọng {float(pace_detail_t.get('expected_hours_by_now', 0.0)):.1f}h"
+                if pace_detail_t
+                else None
+            ),
+        )
+
+        if daily_series:
+            fig_trend = go.Figure()
+            x_dates = [row["date"][5:] for row in daily_series]
+            fig_trend.add_trace(
+                go.Bar(
+                    x=x_dates,
+                    y=[row["focus_hours"] for row in daily_series],
+                    name="Giờ tập trung",
+                    marker_color="#1D63ED",
+                )
+            )
+            fig_trend.add_trace(
+                go.Bar(
+                    x=x_dates,
+                    y=[row["distracting_hours"] for row in daily_series],
+                    name="Giờ xao nhãng",
+                    marker_color="#D92D4B",
+                )
+            )
+            fig_trend.add_trace(
+                go.Scatter(
+                    x=x_dates,
+                    y=[row["focus_score"] for row in daily_series],
+                    name="Focus Score",
+                    yaxis="y2",
+                    mode="lines+markers",
+                    line=dict(color="#138A63", width=2.5),
+                )
+            )
+            style_daylight_figure(
+                fig_trend,
+                height=300,
+                title_text="Đối sánh Tập trung / Xao nhãng và Focus Score theo ngày",
+                margin_right=48,
+            )
+            fig_trend.update_layout(
+                barmode="group",
+                yaxis=dict(title="Giờ"),
+                yaxis2=dict(title="Focus Score", overlaying="y", side="right", range=[0, 105]),
+                legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+            )
+            st.plotly_chart(fig_trend, use_container_width=True)
 
         if st.session_state["web_events"]:
             with st.expander(f"Các phiên lịch học & GitHub đã đồng bộ ({len(st.session_state['web_events'])})"):
